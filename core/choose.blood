@@ -1,0 +1,116 @@
+namespace kiln.choose
+
+/// A machine that could do a build, as the server knows it at this moment.
+@derive(Show)
+pub struct Machine {
+    /// "" for the machine that asks.
+    pub name: str
+    /// The machine that asks. It can always build for itself.
+    pub is_client: bool = false
+    /// Why it takes no build of anybody now, or "".
+    pub closed: str = ""
+    pub image: str = ""
+    pub rusts: Vec<str> = []
+    pub targets: Vec<str> = []
+    pub cores: u64
+    /// How many processes want a core, over the last minute.
+    pub load: f64
+    /// Builds that were sent there and that its load does not show yet.
+    pub coming: u64 = 0
+    /// How long a build would wait there before it starts.
+    pub wait_seconds: f64 = 0.0
+    /// When the build should be finished there.
+    pub finish_seconds: f64 = 0.0
+}
+
+/// What a build needs from a machine.
+@derive(Show)
+pub struct Needs {
+    /// As `kiln.toml` names it, without the version.
+    pub image: str
+    pub rust: str
+    pub target: str
+    /// The machine that keeps this build's folder.
+    pub home: Option<str> = .None
+    /// How long this build took from nothing, when that is known.
+    pub fresh_seconds: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub enum Choice {
+    On(str)
+    /// The machine that asks builds for itself, because of this.
+    Here(str)
+    /// No worker can take the build, because of this. The machine that asks has to do it, but does not become its home.
+    Nowhere(str)
+}
+
+fn describe_closed(closed: str) -> str {
+    match closed {
+        "has just started" => "is still starting"
+        "has too little memory" => "is low on memory"
+        "has too little disk" => "is low on disk space"
+        "does not answer" => "is offline"
+        "gave this build up" => "could not finish this build"
+        "cannot be reached from this machine" => "could not be reached from this machine"
+        _ => closed.clone()
+    }
+}
+
+/// Why a machine cannot do a build, or "".
+fn refusal(m: Machine, needs: Needs) -> str {
+    if m.is_client { return "" }
+    if !m.closed.is_empty() { return "${m.name} ${describe_closed(m.closed)}" }
+    if !m.image.starts_with("${needs.image}-") { return "${m.name} does not have image ${needs.image}" }
+    if !m.rusts.contains(needs.rust) { return "${m.name} does not have Rust ${needs.rust}" }
+    if !m.targets.contains(needs.target) { return "${m.name} does not support target ${needs.target}" }
+    ""
+}
+
+/// How busy a machine is: 1.0 means that every core has work. A build that it has not started yet will take all
+/// cores.
+pub fn busyness(m: Machine) -> f64 { m.load / std.num.max(m.cores, 1).to_f64() + m.coming.to_f64() }
+
+/// A machine that has all of the build's crates has nothing to compile, so several can be equal.
+fn is_better(a: Machine, b: Machine) -> bool {
+    if a.finish_seconds == b.finish_seconds { busyness(a) < busyness(b) } else { a.finish_seconds < b.finish_seconds }
+}
+
+/// The least busy machine among those that `choose` may pick. The log names it, to compare.
+pub fn least_busy(needs: Needs, machines: Vec<Machine>) -> Choice {
+    let same = machines.clone()
+    for m in mut same { m.finish_seconds = 0.0 }
+    choose(needs, same)
+}
+
+/// Picks the machine for a build. A build stays at its home, where it compiles only what changed. It leaves a home
+/// that cannot take it, or where it would wait for longer than it takes from nothing, when another machine should finish
+/// it sooner. A build without a home goes where it should be finished first.
+pub fn choose(needs: Needs, machines: Vec<Machine>) -> Choice {
+    let able: Vec<Machine> = []
+    let refusals: Vec<str> = []
+    for m in machines {
+        let why = refusal(m, needs)
+        if why.is_empty() { able.push(m.clone()) } else { refusals.push(why) }
+    }
+    let is_client_home = needs.home == .Some("")
+    if able.is_empty() || able.len() == 1 && able[0].is_client && !is_client_home {
+        return .Nowhere(if refusals.is_empty() { "No workers are online" } else { std.text.join(refusals, "; ") })
+    }
+
+    let best: Option<Machine> = .None
+    for m in able {
+        if needs.home is .Some(home) {
+            if m.name == home {
+                let waits_too_long = if needs.fresh_seconds is .Some(fresh) { m.wait_seconds > fresh } else { false }
+                if !waits_too_long { return if m.is_client { .Here("This machine already holds the warm build folder") } else { .On(m.name.clone()) } }
+            }
+        }
+        if best is .Some(b) { if !is_better(m, b) { continue } }
+        best = .Some(m.clone())
+    }
+    match best {
+        .Some(b) => if b.is_client { .Here("This machine is expected to finish faster") } else { .On(b.name) }
+        .None => .Nowhere("No workers are online")
+    }
+}

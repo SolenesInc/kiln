@@ -1,0 +1,528 @@
+namespace kiln.cli
+
+@derive(Copy, Eq, Show)
+enum WorkerHealth {
+    Ready
+    Full
+    SoftClosed
+    HardClosed
+    Offline
+}
+
+struct WorkerView {
+    name: str
+    health: WorkerHealth
+    active: u64
+    places: u64
+    cached: u64
+    status_text: str
+}
+
+fn active_count_for(builds: Vec<kiln.wire.BuildLine>, worker_name: str) -> u64 {
+    let n: u64 = 0
+    for b in builds {
+        if b.worker == worker_name && b.state != "waiting" { n += 1 }
+    }
+    n
+}
+
+fn hard_closed_text(reason: str) -> str {
+    match reason {
+        "has just started" => "Starting up."
+        "has too little memory" => "Low memory. Not taking builds."
+        "has too little disk" => "Low disk space. Not taking builds."
+        _ => "Unavailable (${safe_text(reason)})."
+    }
+}
+
+/// Evaluates worker state in strict precedence: offline, starting/memory/disk hard closure,
+/// CPU soft closure (own and landing builds only), slot saturation, then ready.
+fn classify_worker(w: kiln.wire.WorkerLine, builds: Vec<kiln.wire.BuildLine>) -> WorkerView {
+    let active = active_count_for(builds, w.name)
+    let places = w.beat.places
+    let cached = w.results
+    let name = safe_text(w.name)
+
+    if !w.answers {
+        let status_text = if cached > 0 { "Offline. Last known cache." } else { "Offline." }
+        return WorkerView { name, health: .Offline, active, places, cached, status_text }
+    }
+    if !w.beat.hard_closed.is_empty() {
+        return WorkerView { name, health: .HardClosed, active, places, cached, status_text: hard_closed_text(w.beat.hard_closed) }
+    }
+    if !w.beat.closed.is_empty() {
+        // Older workers may populate only `closed` for startup/memory/disk.
+        if w.beat.closed == "has just started" || w.beat.closed == "has too little memory" || w.beat.closed == "has too little disk" {
+            return WorkerView { name, health: .HardClosed, active, places, cached, status_text: hard_closed_text(w.beat.closed) }
+        }
+        let status_text = if w.beat.closed == "is busy with other work" {
+            "Busy with other work. Own and landing builds only."
+        } else {
+            "Paused (${safe_text(w.beat.closed)})."
+        }
+        return WorkerView { name, health: .SoftClosed, active, places, cached, status_text }
+    }
+    if places > 0 && active >= places {
+        return WorkerView { name, health: .Full, active, places, cached, status_text: "Full" }
+    }
+    WorkerView { name, health: .Ready, active, places, cached, status_text: "Ready" }
+}
+
+fn styled_worker_status(v: WorkerView, o: Options) -> str {
+    match v.health {
+        .Ready => style_green(o, v.status_text)
+        .Full | .SoftClosed => style_yellow(o, v.status_text)
+        .HardClosed | .Offline => style_red(o, v.status_text)
+    }
+}
+
+fn active_slot_text(v: WorkerView) -> str {
+    if v.health == .Offline { "—" } else { "${v.active} of ${v.places}" }
+}
+
+fn format_build_command(b: kiln.wire.BuildLine, max_cmd: u64) -> str {
+    let raw_cmd = safe_text(b.command)
+    if b.machine == "warm" && raw_cmd.starts_with("warm ") {
+        raw_cmd = raw_cmd[5..raw_cmd.len()].clone()
+        if !raw_cmd.starts_with("cargo ") && raw_cmd != "cargo" { raw_cmd = "cargo $raw_cmd" }
+    }
+    if max_cmd > 0 { truncate_cols(raw_cmd, max_cmd) } else { raw_cmd }
+}
+
+fn format_build_meta(b: kiln.wire.BuildLine, waiting: bool) -> str {
+    let parts: Vec<str> = []
+    if b.priority != "user" && !b.priority.is_empty() { parts.push("[${safe_text(b.priority)}]") }
+    if b.machine != "warm" { parts.push("from ${safe_text(b.machine)}") }
+    if !b.worker.is_empty() {
+        let prep = if waiting { "for" } else { "on" }
+        parts.push("$prep ${safe_text(b.worker)}")
+    }
+    let where_str = std.text.join(parts, " ")
+    if where_str.is_empty() { format_elapsed(b.seconds) } else { "$where_str · ${format_elapsed(b.seconds)}" }
+}
+
+fn format_build_summary(b: kiln.wire.BuildLine, waiting: bool, max_cmd: u64) -> str {
+    let cmd = format_build_command(b, max_cmd)
+    let prio = if b.priority != "user" && !b.priority.is_empty() { " [${safe_text(b.priority)}]" } else { "" }
+    let from = if b.machine == "warm" { "" } else { " from ${safe_text(b.machine)}" }
+    let prep = if waiting { "for" } else { "on" }
+    let dest = if b.worker.is_empty() { "" } else { " $prep ${safe_text(b.worker)}" }
+    "$cmd$prio$from$dest · ${format_elapsed(b.seconds)}"
+}
+
+struct RoleAccess {
+    role: str
+    approved: bool
+    zone: str
+    pending_count: u64
+}
+
+struct MachineAccess {
+    name: str
+    roles: Vec<RoleAccess>
+}
+
+/// Groups access records by machine name without collapsing distinct client/worker roles
+/// or hiding a pending replacement alongside an already-approved role.
+fn group_access(machines: Vec<kiln.wire.MachineLine>) -> Vec<MachineAccess> {
+    let out: Vec<MachineAccess> = []
+    for m in machines {
+        let name = safe_text(m.name)
+        let role = safe_text(m.role)
+        let zone = safe_text(m.zone)
+        let is_pending = !m.code.is_empty()
+
+        let found_m: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].name == name { found_m = .Some(i); break }
+        }
+        let m_idx = match found_m {
+            .Some(idx) => idx
+            .None => {
+                out.push(MachineAccess { name, roles: [] })
+                out.len() - 1
+            }
+        }
+        let found_r: Option<u64> = .None
+        for j in 0..out[m_idx].roles.len() {
+            if out[m_idx].roles[j].role == role { found_r = .Some(j); break }
+        }
+        match found_r {
+            .Some(j) => {
+                if is_pending {
+                    out[m_idx].roles[j].pending_count += 1
+                } else {
+                    out[m_idx].roles[j].approved = true
+                    if !zone.is_empty() { out[m_idx].roles[j].zone = zone }
+                }
+            }
+            .None => {
+                out[m_idx].roles.push(RoleAccess {
+                    role
+                    approved: !is_pending
+                    zone: if is_pending { "" } else { zone }
+                    pending_count: if is_pending { 1 } else { 0 }
+                })
+            }
+        }
+    }
+    out
+}
+
+fn format_role_access(r: RoleAccess, show_zone: bool, o: Options) -> str {
+    let state = if r.approved && r.pending_count > 0 {
+        let rep = if r.pending_count == 1 { "pending replacement" } else { "${r.pending_count} pending replacements" }
+        "${style_green(o, "approved")}, ${style_yellow(o, rep)}"
+    } else if r.approved {
+        style_green(o, "approved")
+    } else if r.pending_count == 1 {
+        style_yellow(o, "pending approval")
+    } else {
+        style_yellow(o, "${r.pending_count} pending requests")
+    }
+    if show_zone && r.approved && !r.zone.is_empty() {
+        "${r.role} ($state, zone ${r.zone})"
+    } else {
+        "${r.role} ($state)"
+    }
+}
+
+fn unique_approved_zones(groups: Vec<MachineAccess>) -> Vec<str> {
+    let zones: Vec<str> = []
+    for g in groups {
+        for r in g.roles {
+            if r.approved && !r.zone.is_empty() && !zones.contains(r.zone) {
+                zones.push(r.zone.clone())
+            }
+        }
+    }
+    zones
+}
+
+fn render_summary(views: Vec<WorkerView>, active_builds: u64, waiting_reqs: u64) -> str {
+    let ready: u64 = 0
+    let online: u64 = 0
+    for v in views {
+        if v.health != .Offline { online += 1 }
+        if v.health == .Ready { ready += 1 }
+    }
+    let total = views.len()
+
+    let work_line = if active_builds == 0 && waiting_reqs == 0 {
+        "No builds in progress. Nothing queued."
+    } else if active_builds > 0 && waiting_reqs == 0 {
+        "${plural(active_builds, "build", "builds")} in progress. Nothing waiting."
+    } else if active_builds == 0 {
+        "No builds in progress. ${plural(waiting_reqs, "request", "requests")} waiting."
+    } else {
+        "${plural(active_builds, "build", "builds")} in progress. ${plural(waiting_reqs, "request", "requests")} waiting."
+    }
+
+    let worker_line = if total == 0 {
+        "No workers registered."
+    } else if ready == total {
+        "${plural(ready, "worker", "workers")} ready for builds."
+    } else if ready > 0 {
+        "$ready of $total workers ready for regular builds."
+    } else if online > 0 {
+        "No free workers for regular builds."
+    } else if total == 1 {
+        "The worker is offline."
+    } else {
+        "All $total workers are offline."
+    }
+
+    "$work_line\n$worker_line\n"
+}
+
+fn render_workers_compact(views: Vec<WorkerView>, o: Options) -> str {
+    if views.is_empty() {
+        return "To add a Linux worker, run: kiln worker join <SERVER>\n"
+    }
+    let any_issue = for v in views {
+        if v.health != .Ready { break true }
+    } else {
+        false
+    }
+
+    if o.is_narrow() {
+        let out = "${style_bold(o, "Workers")}\n"
+        for v in views {
+            out.push("  ${style_bold(o, v.name)}\n")
+            out.push("    Active: ${active_slot_text(v)} · Cached: ${v.cached}\n")
+            if any_issue || v.health != .Ready {
+                out.push("    Status: ${styled_worker_status(v, o)}\n")
+            }
+        }
+        return out
+    }
+
+    if !any_issue {
+        let rows: Vec<Vec<str>> = []
+        for v in views {
+            rows.push([v.name.clone(), active_slot_text(v), "${v.cached}"])
+        }
+        return render_table(["Workers", "Active builds", "Cached builds"], rows, o)
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for v in views {
+        rows.push([v.name.clone(), active_slot_text(v), "${v.cached}", styled_worker_status(v, o)])
+    }
+    render_table(["Worker", "Active", "Cached", "Status"], rows, o)
+}
+
+fn render_workers_verbose(s: kiln.wire.Status, views: Vec<WorkerView>, o: Options) -> str {
+    let out = "${style_bold(o, "Workers")}\n"
+    if views.is_empty() {
+        out.push("  None registered. To add a Linux worker, run: kiln worker join <SERVER>\n")
+        return out
+    }
+    for i in 0..s.workers.len() {
+        let w = s.workers[i]
+        let v = views[i]
+        if i > 0 { out.push("\n") }
+        out.push("  ${style_bold(o, v.name)}  ${styled_worker_status(v, o)}\n")
+        out.push("    Active builds: ${active_slot_text(v)} · Cached builds: ${v.cached}\n")
+        let res_prefix = if w.answers { "Resources" } else { "Last reported" }
+        if o.is_narrow() {
+            out.push("    $res_prefix: ${w.beat.cores} cores · load ${tenths(w.beat.load)}\n")
+            out.push("    Free: ${w.beat.free_memory_gb} GB memory · ${w.beat.free_disk_gb} GB disk\n")
+        } else {
+            out.push("    $res_prefix: ${w.beat.cores} cores · load ${tenths(w.beat.load)} · ${w.beat.free_memory_gb} GB free memory · ${w.beat.free_disk_gb} GB free disk\n")
+        }
+        let speed_text = if w.speed > 0.0 {
+            "${tenths(w.speed)}x (relative to recent average)"
+        } else {
+            "unknown (no recent fresh builds)"
+        }
+        out.push("    Speed: $speed_text\n")
+        let rusts = if w.beat.rusts.is_empty() { "none" } else { safe_text(std.text.join(w.beat.rusts, ", ")) }
+        let tgt_labels: Vec<str> = []
+        for t in w.beat.targets { tgt_labels.push(format_target(t)) }
+        let targets = if tgt_labels.is_empty() { "none" } else { std.text.join(tgt_labels, ", ") }
+        out.push("    Image: ${safe_text(w.beat.image)}\n")
+        out.push("    Rust: $rusts · Targets: $targets\n")
+    }
+    out
+}
+
+fn render_activity(builds: Vec<kiln.wire.BuildLine>, verbose: bool, o: Options) -> str {
+    let running: Vec<kiln.wire.BuildLine> = []
+    let waiting: Vec<kiln.wire.BuildLine> = []
+    for b in builds {
+        if b.state == "waiting" { waiting.push(b.clone()) } else { running.push(b.clone()) }
+    }
+    if running.is_empty() && waiting.is_empty() { return "" }
+
+    let out = ""
+    let narrow = o.is_narrow()
+    let max_cmd: u64 = if verbose { 0 } else if narrow { if o.width > 8 { o.width - 6 } else { 24 } } else { 48 }
+
+    if narrow {
+        if !running.is_empty() {
+            out.push("${style_bold(o, "Active")}\n")
+            for b in running {
+                let tag = if b.state == "yours" { "Assigned" } else { "Running" }
+                out.push("  $tag · ${format_build_meta(b, false)}\n")
+                out.push("    ${format_build_command(b, max_cmd)}\n")
+            }
+        }
+        if !waiting.is_empty() {
+            if !running.is_empty() { out.push("\n") }
+            out.push("${style_bold(o, "Waiting")}\n")
+            for b in waiting {
+                out.push("  ${format_build_meta(b, true)}\n")
+                out.push("    ${format_build_command(b, max_cmd)}\n")
+            }
+        }
+        return out
+    }
+
+    let indent = if verbose { "  " } else { "" }
+    for b in running {
+        let label = if b.state == "yours" { "Assigned" } else { "Running" }
+        out.push("$indent${pad_right(style_bold(o, label), 11)}${format_build_summary(b, false, max_cmd)}\n")
+    }
+    for b in waiting {
+        out.push("$indent${pad_right(style_bold(o, "Waiting"), 11)}${format_build_summary(b, true, max_cmd)}\n")
+    }
+    out
+}
+
+fn render_problems(s: kiln.wire.Status, o: Options) -> (str, bool) {
+    let pending_access: u64 = 0
+    for m in s.machines { if !m.code.is_empty() { pending_access += 1 } }
+
+    let warm_failed: u64 = 0
+    let warm_check_err: u64 = 0
+    for r in s.warm {
+        if r.status == "failed" {
+            warm_failed += 1
+        } else if r.status == "error" || !r.error.is_empty() {
+            warm_check_err += 1
+        }
+    }
+
+    let out = ""
+    let mentioned_verbose = false
+    if pending_access > 0 {
+        let line = "${plural(pending_access, "access request", "access requests")} pending. See kiln status --verbose."
+        out.push("${style_yellow(o, line)}\n")
+        mentioned_verbose = true
+    }
+    let warm_total = warm_failed + warm_check_err
+    if warm_total > 0 {
+        let line = if warm_failed > 0 && warm_check_err == 0 {
+            "${plural(warm_failed, "warm build", "warm builds")} failed. See kiln warm list."
+        } else if warm_failed == 0 {
+            "${plural(warm_check_err, "warm build", "warm builds")} could not check for changes. See kiln warm list."
+        } else {
+            "${plural(warm_total, "warm build", "warm builds")} have errors. See kiln warm list."
+        }
+        out.push("${style_red(o, line)}\n")
+    }
+    (out, mentioned_verbose)
+}
+
+fn render_access_verbose(machines: Vec<kiln.wire.MachineLine>, o: Options) -> str {
+    let groups = group_access(machines)
+    let zones = unique_approved_zones(groups)
+    let header = if zones.len() == 1 {
+        "Access (cache trust group: ${zones[0]})"
+    } else {
+        "Access (zones are cache trust groups)"
+    }
+    let show_zone = zones.len() != 1
+    let out = "${style_bold(o, header)}\n"
+    if groups.is_empty() {
+        out.push("  No approved or pending computers.\n")
+        return out
+    }
+    let any_pending = false
+    for g in groups {
+        for r in g.roles { if r.pending_count > 0 { any_pending = true } }
+    }
+
+    if o.is_narrow() {
+        for g in groups {
+            out.push("  ${style_bold(o, g.name)}\n")
+            for r in g.roles {
+                out.push("    ${format_role_access(r, show_zone, o)}\n")
+            }
+        }
+    } else {
+        let name_w: u64 = 0
+        for g in groups {
+            let w = visible_width(g.name)
+            if w > name_w { name_w = w }
+        }
+        for g in groups {
+            let parts: Vec<str> = []
+            for r in g.roles { parts.push(format_role_access(r, show_zone, o)) }
+            out.push("  ${pad_right(g.name, name_w)}  ${std.text.join(parts, ", ")}\n")
+        }
+    }
+    if any_pending {
+        out.push("\n  Verify each pending code directly with the requester before running: kiln approve <CODE>\n")
+    }
+    out
+}
+
+fn render_homes_verbose(homes: Vec<kiln.wire.HomeLine>, o: Options) -> str {
+    let out = "${style_bold(o, "Build folders")}\n"
+    if homes.is_empty() {
+        out.push("  None recorded yet.\n")
+        return out
+    }
+    for h in homes {
+        let loc = "${safe_text(h.machine)}:${safe_text(h.worktree)}"
+        let prof = safe_text(h.profile)
+        let tgt = format_target(h.target)
+        let host = if h.worker.is_empty() { "${safe_text(h.machine)} (local)" } else { safe_text(h.worker) }
+        let age = format_ago(h.idle_seconds)
+        if o.is_narrow() {
+            out.push("  $loc\n")
+            out.push("    $prof · $tgt · on $host · $age\n")
+        } else {
+            out.push("  $loc  $prof · $tgt · on $host · $age\n")
+        }
+    }
+    out
+}
+
+/// Renders `kiln status` using explicit display options and version context.
+priv fn render_status_for(s: kiln.wire.Status, verbose: bool, o: Options, local_ver: str, updater_available: bool) -> str {
+    let views: Vec<WorkerView> = []
+    for w in s.workers { views.push(classify_worker(w, s.builds)) }
+
+    let active_builds: u64 = 0
+    let waiting_reqs: u64 = 0
+    for b in s.builds {
+        if b.state == "waiting" { waiting_reqs += 1 } else { active_builds += 1 }
+    }
+
+    let advice = match kiln.version.newer_server_release(local_ver, s.server_version, updater_available) {
+        .Some(ver) => kiln.version.status_advice(ver)
+        .None => ""
+    }
+
+    let out = render_summary(views, active_builds, waiting_reqs)
+    out.push("\n")
+
+    if !verbose {
+        out.push(render_workers_compact(views, o))
+        let activity = render_activity(s.builds, false, o)
+        if !activity.is_empty() {
+            out.push("\n")
+            out.push(activity)
+        }
+        let (problems, mentioned_verbose) = render_problems(s, o)
+        if !problems.is_empty() {
+            out.push("\n")
+            out.push(problems)
+        }
+        if !advice.is_empty() {
+            out.push("\n$advice\n")
+        }
+        if !mentioned_verbose {
+            out.push("\n${style_dim(o, "Run kiln status --verbose for client access and worker details.")}\n")
+        }
+        return out
+    }
+
+    out.push(render_workers_verbose(s, views, o))
+    let activity = render_activity(s.builds, true, o)
+    if !activity.is_empty() {
+        if o.is_narrow() {
+            out.push("\n")
+        } else {
+            out.push("\n${style_bold(o, "Activity")}\n")
+        }
+        out.push(activity)
+    }
+    out.push("\n")
+    out.push(render_access_verbose(s.machines, o))
+    if !s.warm.is_empty() {
+        out.push("\n${style_bold(o, "Warm builds")}\n")
+        out.push(render_warm_lines(s.warm, false, o))
+    }
+    if !s.homes.is_empty() {
+        out.push("\n")
+        out.push(render_homes_verbose(s.homes, o))
+    }
+    if !advice.is_empty() {
+        out.push("\n$advice\n")
+    }
+    out
+}
+
+/// Renders `kiln status` using explicit display options.
+pub fn render_status_with(s: kiln.wire.Status, verbose: bool, o: Options) -> str {
+    render_status_for(s, verbose, o, kiln.version.current(), kiln.version.UPDATER_AVAILABLE)
+}
+
+/// Renders `kiln status` with default plain-text options.
+pub fn render_status(s: kiln.wire.Status, verbose: bool) -> str {
+    render_status_with(s, verbose, Options {})
+}

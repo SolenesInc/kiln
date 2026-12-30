@@ -1,0 +1,41 @@
+namespace kiln.worker
+
+/// Reads from mbx's records how long each crate took to compile. mbx adds a line for each compile.
+pub struct Timings {
+    /// How far each record was read.
+    read: Map<str, u64>
+}
+
+/// 1 MB has the records of some 1,800 compiles. A report comes every 3 s, so this keeps up with every build.
+const AT_ONCE: u64 = 1_000_000
+
+@derive(std.Json)
+struct Observed { kind: str = "", name: str = "", key: str = "", outcome: str = "", run_ms: u64 = 0 }
+
+pub fn Timings.start() -> Timings { Timings { read: Map.new() } }
+
+/// The compiles since the last call.
+pub fn Timings.next(mut t: Timings, s: Setup) -> Vec<kiln.wire.Timed> needs { std.sys.Fs } {
+    let out: Vec<kiln.wire.Timed> = []
+    for zone in names("${s.folder}/zones") ?? [] {
+        let path = "${zone_dir(s, zone)}/mbx/scheduler/observations.jsonl"
+        let from = t.read.lookup(path) ?? 0
+        let bytes = std.bytes.Bytes.new()
+        try {
+            // mbx starts the file again when it is long.
+            if std.sys.Fs.stat(path)?.len < from { from = 0 }
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.read_at(fd, from, AT_ONCE, mut bytes)?
+        } catch { std.sys.IoError { .. } => continue }
+        let end = bytes.len()
+        while end > 0 && bytes.view_of()[end - 1] != '\n' { end -= 1 }
+        t.read.insert(path, from + end)
+        for line in std.text.from_utf8_lossy(bytes.view_of()[0..end]).lines() {
+            let o = try { std.json.decode<Observed>(line)? } catch { _ => continue }
+            if o.kind != "compile" || o.outcome != "success" || o.name == "build_script_build" { continue }
+            out.push(kiln.wire.Timed { name: o.name.clone(), mode: kiln.estimate.mode_of(o.key), ms: o.run_ms })
+        }
+    }
+    out
+}

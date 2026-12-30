@@ -1,0 +1,149 @@
+namespace kiln.worker
+
+/// What other programs leave of the machine for builds.
+@derive(Copy)
+pub struct Room {
+    pub cores: u64
+    /// Cores that are idle or that this worker's own builds use.
+    pub free_cores: f64
+    pub free_memory_gb: f64
+    pub free_disk_gb: f64
+}
+
+/// The worker closes when others leave it fewer cores than this, and opens again when they have left it twice as
+/// many for a minute. Measured on a 24-core x86-64 Linux host on 29 December 2026, over 15 s each: 12 to 20 free cores beside
+/// typical interactive work, and 0 to 2 for minutes while a heavy build compiled.
+pub fn least_cores_of(cores: u64) -> f64 { cores.to_f64() / 6.0 }
+
+const QUIET_SECONDS: f64 = 60.0
+/// One rustc on a large binary used up to 1.2 GB, sixteen at once 12 GB (28 December 2026).
+const GB_PER_JOB: f64 = 1.2
+const GB_LEFT_TO_OTHERS: f64 = 2.0
+const GB_TOO_LITTLE_MEMORY: f64 = 1.0
+const GB_DISK_TO_OPEN: f64 = 20.0
+const GB_DISK_TOO_LITTLE: f64 = 5.0
+
+/// Soft vs hard closure state of a worker.
+/// - `hard_closed`: memory or disk is below safe limits (or worker just started). Blocks ALL builds, including own-machine and landing builds.
+/// - `soft_closed`: CPU free cores below `least_cores` (`cores / 6`). Blocks and yields remote/warm builds,
+///   while own-machine and `landing`-priority builds still run without being bounced by CPU load from other work.
+@derive(Eq, Show)
+pub struct RoomState {
+    pub hard_closed: str
+    pub soft_closed: str
+}
+
+pub fn RoomState.closed(s: RoomState) -> str {
+    if !s.hard_closed.is_empty() { s.hard_closed.clone() } else { s.soft_closed.clone() }
+}
+
+/// Evaluates hard (memory/disk) and soft (CPU) closure independently, each with hysteresis so
+/// the worker does not flap every few seconds and a soft CPU spike never hides low memory/disk
+/// or bounces a `landing` build.
+pub fn room_state(room: Room, least_cores: f64, is_cpu_open: bool, is_hard_open: bool, quiet_seconds: f64) -> RoomState {
+    let (memory, disk) = if is_hard_open { (GB_TOO_LITTLE_MEMORY, GB_DISK_TOO_LITTLE) } else { (GB_LEFT_TO_OTHERS + GB_PER_JOB, GB_DISK_TO_OPEN) }
+    let hard_closed = if room.free_memory_gb < memory {
+        "has too little memory"
+    } else if room.free_disk_gb < disk {
+        "has too little disk"
+    } else {
+        ""
+    }
+    let cores = if is_cpu_open { least_cores } else { 2.0 * least_cores }
+    let soft_closed = if room.free_cores < cores || (!is_cpu_open && quiet_seconds < QUIET_SECONDS) {
+        "is busy with other work"
+    } else {
+        ""
+    }
+    RoomState { hard_closed, soft_closed }
+}
+
+@derive(Copy)
+struct Counted { idle_us: u64, own_us: u64, at_ns: u64 }
+
+/// Looks at the machine every few seconds. It tells its own work from that of others by its cgroup, so the worker
+/// has one of its own.
+pub struct Watch {
+    cgroup: str
+    folder: str
+    cores: u64
+    least_cores: f64
+    /// The last looks, so that a peak of a few seconds closes nothing.
+    counted: Vec<Counted>
+    quiet_seconds: f64
+    is_cpu_open: bool
+    is_hard_open: bool
+}
+
+/// The free cores are an average over this time, or a little more.
+const WINDOW_NS: u64 = 12_000_000_000
+
+/// The worker's cgroup, when no other program is in it.
+pub fn own_cgroup() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let line = ((try std.sys.Fs.read_text("/proc/self/cgroup")).ok() ?? "").trim()
+    if !line.starts_with("0::/") { return .None }
+    let cgroup = "/sys/fs/cgroup${line[3..line.len()]}"
+    for pid in ((try std.sys.Fs.read_text("$cgroup/cgroup.procs")).ok() ?? "").lines() {
+        if !pid.is_empty() && pid != "${std.sys.Process.pid()}" { return .None }
+    }
+    .Some(cgroup)
+}
+
+pub fn Watch.start(cgroup: str, folder: str, cores: u64, least_cores: f64) -> Watch {
+    Watch { cgroup: cgroup.clone(), folder: folder.clone(), cores, least_cores, counted: [], quiet_seconds: QUIET_SECONDS, is_cpu_open: false, is_hard_open: false }
+}
+
+/// What the machine has now, and its soft/hard closure state.
+pub fn Watch.look(mut w: Watch) -> (Room, RoomState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = Counted { idle_us: idle_us(text_of("/proc/stat")), own_us: number_after(text_of("${w.cgroup}/cpu.stat"), "usage_usec"), at_ns: std.sys.Clock.now() }
+    w.counted.push(now)
+    while w.counted.len() > 2 && w.counted[1].at_ns + WINDOW_NS <= now.at_ns { w.counted = w.counted.slice(1, w.counted.len()) }
+    let before = w.counted[0]
+    let passed_us = (now.at_ns - before.at_ns).to_f64() / 1000.0
+    let free = (now.idle_us - std.num.min(before.idle_us, now.idle_us) + now.own_us - std.num.min(before.own_us, now.own_us)).to_f64()
+    let room = Room {
+        cores: w.cores
+        free_cores: if passed_us > 0.0 { std.f64.min(free / passed_us, w.cores.to_f64()) } else { 0.0 }
+        free_memory_gb: number_after(text_of("/proc/meminfo"), "MemAvailable:").to_f64() / 1_048_576.0
+        free_disk_gb: free_disk_gb(w.folder)
+    }
+    if w.counted.len() > 1 {
+        let last = w.counted[w.counted.len() - 2]
+        // Looks that span less than the window say little, so a short peak at the start does not cost a minute.
+        if room.free_cores >= 2.0 * w.least_cores { w.quiet_seconds += (now.at_ns - last.at_ns).to_f64() / 1e9 } else if passed_us * 1000.0 >= WINDOW_NS.to_f64() { w.quiet_seconds = 0.0 }
+    }
+    // The first look has nothing to compare with.
+    if passed_us == 0.0 {
+        return (room, RoomState { hard_closed: "has just started", soft_closed: "" })
+    }
+    let st = room_state(room, w.least_cores, w.is_cpu_open, w.is_hard_open, w.quiet_seconds)
+    w.is_hard_open = st.hard_closed.is_empty()
+    w.is_cpu_open = st.soft_closed.is_empty()
+    (room, st)
+}
+
+/// The time that all cores were idle. Time that a virtual machine's host took is not idle.
+pub fn idle_us(stat: str) -> u64 {
+    let words = std.text.split_whitespace(if stat.is_empty() { "" } else { stat.lines()[0] })
+    if words.len() < 6 { return 0 }
+    // idle and waiting for a disk, in hundredths of a second
+    ((std.num.parse_u64(words[4]) ?? 0) + (std.num.parse_u64(words[5]) ?? 0)) * 10_000
+}
+
+fn number_after(text: str, name: str) -> u64 {
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() >= 2 && words[0] == name { return std.num.parse_u64(words[1]) ?? 0 }
+    }
+    0
+}
+
+fn free_disk_gb(folder: str) -> f64 needs { std.sys.Process } {
+    let c = std.sys.command("stat")
+    c.args = ["--file-system", "--format", "%a %S", folder.clone()]
+    let words = std.text.split_whitespace(try { std.sys.Process.run(c)?.stdout } catch { _ => return 0.0 })
+    if words.len() < 2 { return 0.0 }
+    (std.num.parse_f64(words[0]) ?? 0.0) * (std.num.parse_f64(words[1]) ?? 0.0) / 1_073_741_824.0
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }

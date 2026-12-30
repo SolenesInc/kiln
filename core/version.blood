@@ -1,0 +1,81 @@
+namespace kiln.version
+
+/// Whether `kiln update` is available in this build.
+/// Release builds compare the server version and advise running `kiln update` when a newer
+/// stable release is available; plain `"dev"` builds never emit update advice.
+pub const UPDATER_AVAILABLE: bool = true
+
+/// A parsed stable release version `MAJOR.MINOR.PATCH` (strict ASCII decimal components,
+/// no leading zeros on multi-digit parts, no pre-release or build metadata).
+@derive(Copy, Eq, Show)
+pub struct Stable {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub fn Stable.text(v: Stable) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+pub fn Stable.cmp(a: Stable, b: Stable) -> Ordering {
+    if a.major != b.major { return if a.major < b.major { .Less } else { .Greater } }
+    if a.minor != b.minor { return if a.minor < b.minor { .Less } else { .Greater } }
+    if a.patch != b.patch { return if a.patch < b.patch { .Less } else { .Greater } }
+    .Equal
+}
+
+pub fn Stable.is_newer_than(a: Stable, b: Stable) -> bool {
+    a.cmp(b) == .Greater
+}
+
+fn parse_component(part: str) -> Option<u64> {
+    if part.is_empty() || part.len() > 20 { return .None }
+    if part.len() > 1 && part.byte(0) == '0' { return .None }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    (try std.num.parse_u64(part)).ok()
+}
+
+/// Parses a strict stable release version `MAJOR.MINOR.PATCH`.
+/// Returns `None` for empty strings, `"dev"`, pre-releases, leading `"v"`, whitespace,
+/// leading zeros, overflow, or malformed inputs.
+pub fn parse_stable(raw: str) -> Option<Stable> {
+    let parts = raw.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = parse_component(parts[0]) else { return .None }
+    let .Some(minor) = parse_component(parts[1]) else { return .None }
+    let .Some(patch) = parse_component(parts[2]) else { return .None }
+    .Some(Stable { major, minor, patch })
+}
+
+/// The compiled version string of this kiln binary (`"dev"` for plain `blood build`,
+/// `"X.Y.Z"` for clean packaged releases).
+pub fn current() -> str { RELEASE.clone() }
+
+/// Single-line output for `kiln --version` / `kiln version`.
+pub fn format_cli_version(ver: str = RELEASE) -> str {
+    "kiln $ver\n"
+}
+
+/// Returns the newer stable server release when this build can advise an update, or `None`
+/// when updates are unavailable, either side is not a valid stable release (including `"dev"`,
+/// empty, or malformed values), or the server is not strictly newer numerically.
+pub fn newer_server_release(local_ver: str, server_ver: str, updater_available: bool = UPDATER_AVAILABLE) -> Option<Stable> {
+    if !updater_available { return .None }
+    let .Some(local) = parse_stable(local_ver) else { return .None }
+    let .Some(server) = parse_stable(server_ver) else { return .None }
+    if server.is_newer_than(local) { .Some(server) } else { .None }
+}
+
+/// Advisory sentence shown in `kiln status` when a newer server release is available.
+pub fn status_advice(server: Stable) -> str {
+    "Server ${server.text()} is newer. Run kiln update to update this client."
+}
+
+/// Concise Cargo reminder message (passed to `Output.kiln`) when a newer server release is available.
+pub fn cargo_advice(server: Stable) -> str {
+    "Server ${server.text()} is newer. Run kiln update."
+}

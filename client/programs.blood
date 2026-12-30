@@ -1,0 +1,659 @@
+namespace kiln.client
+
+const MAC: str = "aarch64-apple-darwin"
+
+/// 5 GB: measured on a 9-binary workspace (2,266 inputs / 3,120 MB duplicated per build,
+/// 29 Dec 2026): warm-up + 10 edits used 743 MB (604 MB unique + 13.9 MB per edit), so 5 GB holds
+/// several crates and projects before oldest-used pruning runs.
+pub const UNPACKED_LIMIT: u64 = 5_000_000_000
+
+/// Read-only mode (0444) for cached unpacked link inputs so stray writes fail instead of silently
+/// corrupting shared inputs. Atomic rename and unlink still work because the parent dir is 0755.
+const UNPACKED_MODE: u32 = 292
+
+/// 8 parallel linkers (`clamp(cores / 2, 1, 8)`): measured on a 9-binary workspace
+/// (250 ms simulated `ld` per binary, 16-core x86-64 Linux host, 29 Dec 2026): 8 workers cut `linking_ms` from
+/// 6,388 ms (serial) to 573 ms (11.1x) while keeping half of local cores free for `ld` threads
+/// and the user's machine (on a 10-core Apple silicon Mac `cores / 2 = 5`).
+const MAX_LINK_WORKERS: u64 = 8
+
+/// Skip deleting an unpacked entry in `prune_unpacked` if another kiln process touched it within
+/// the last 60 s (measured: parallel test-binary linking finishes in < 1 s; a large release
+/// link took 3.6-10.8 s).
+const PRUNE_GRACE_NS: i64 = 60_000_000_000
+
+/// Client-local Mach-O `-sectcreate` embedding configured via `KILN_MAC_LINK_SECTCREATE`.
+/// Never sent to the server or worker.
+@derive(Eq, Show)
+pub struct MacSectCreate {
+    /// Target binary name to embed into, or "" for any non-test binary.
+    pub bin: str
+    pub segment: str
+    pub section: str
+    pub path: str
+    /// SHA-256 of `path`'s contents at read time, folded into the local linked-program stamp.
+    pub sha256: str
+}
+
+fn hash_regular_file(path: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    let real = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: cannot open $path ($kind)" }
+    }
+    let st = try { std.sys.Fs.lstat(real)? } catch {
+        std.sys.IoError { kind, .. } => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: cannot stat $path ($kind)" }
+    }
+    if st.kind != .File {
+        fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: $path is not a regular file" }
+    }
+    try { kiln.pieces.sha256_file(real)? } catch {
+        std.sys.IoError { kind, .. } => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: failed reading $path ($kind)" }
+    }
+}
+
+/// Parses and validates `KILN_MAC_LINK_SECTCREATE` (`<bin>:<seg>:<sect>:<abs_path>` or `<seg>:<sect>:<abs_path>`).
+/// Fails loudly (`Fatal`) on invalid syntax, unsafe identifiers, or missing/non-regular file.
+pub fn parse_mac_sectcreate(raw: str) -> MacSectCreate needs { std.sys.Fs } fails { Fatal } {
+    let c1 = try { raw.find(":")? } catch { _ => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: expected <bin>:<segment>:<section>:<abs_path> or <segment>:<section>:<abs_path>" } }
+    let c2 = try { raw.find_from(":", c1 + 1)? } catch { _ => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: expected <bin>:<segment>:<section>:<abs_path> or <segment>:<section>:<abs_path>" } }
+    let bin = ""
+    let segment = ""
+    let section = ""
+    let path = ""
+    if c2 + 1 < raw.len() && raw.byte(c2 + 1) == '/' {
+        segment = raw[0..c1].clone()
+        section = raw[c1 + 1..c2].clone()
+        path = raw[c2 + 1..raw.len()].clone()
+    } else {
+        let c3 = try { raw.find_from(":", c2 + 1)? } catch { _ => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: expected <bin>:<segment>:<section>:<abs_path> or <segment>:<section>:<abs_path>" } }
+        bin = raw[0..c1].clone()
+        segment = raw[c1 + 1..c2].clone()
+        section = raw[c2 + 1..c3].clone()
+        path = raw[c3 + 1..raw.len()].clone()
+    }
+    if !bin.is_empty() && !kiln.wire.is_name(bin) {
+        fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: invalid binary name '$bin'" }
+    }
+    if !kiln.mac_link.is_macho_ident(segment) {
+        fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: invalid segment '$segment' (1-16 ASCII alphanumeric/_ chars)" }
+    }
+    if !kiln.mac_link.is_macho_ident(section) {
+        fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: invalid section '$section' (1-16 ASCII alphanumeric/_ chars)" }
+    }
+    if !path.starts_with("/") || path.contains("\0") {
+        fail Fatal { why: "KILN_MAC_LINK_SECTCREATE: path '$path' must be an absolute path" }
+    }
+    let sha256 = hash_regular_file(path)?
+    MacSectCreate { bin, segment, section, path, sha256 }
+}
+
+/// Reads `KILN_MAC_LINK_SECTCREATE` from the client's local environment only.
+pub fn read_mac_sectcreate() -> Option<MacSectCreate> needs { std.sys.Env, std.sys.Fs } fails { Fatal } {
+    let raw = std.sys.Env.var("KILN_MAC_LINK_SECTCREATE") ?? ""
+    if raw.is_empty() { return .None }
+    .Some(parse_mac_sectcreate(raw)?)
+}
+
+fn sectcreate_for(sc: Option<MacSectCreate>, p: kiln.wire.Program) -> Option<MacSectCreate> {
+    let .Some(s) = sc else { return .None }
+    if p.is_test { return .None }
+    if !s.bin.is_empty() && p.name != s.bin { return .None }
+    .Some(s.clone())
+}
+
+/// The places in the target folder where a program belongs.
+/// When `--target <triple>` was explicitly passed, matches `cargo --target <triple>` layout
+/// (`<triple>/<profile>/<name>`) without overwriting host outputs. Otherwise, a Mac program
+/// lives at both `<profile>/<name>` (where local Mac builds put it) and `aarch64-apple-darwin/<profile>/<name>`.
+pub fn places_for(program: kiln.wire.Program, explicit_target: Option<str> = .None) -> Vec<str> {
+    if explicit_target is .Some(t) {
+        if kiln.wire.within(t, program.path).is_some() {
+            return [program.path.clone()]
+        }
+        return ["$t/${program.path}"]
+    }
+    if kiln.wire.within(MAC, program.path) is .Some(short) {
+        [short, program.path.clone()]
+    } else {
+        [program.path.clone()]
+    }
+}
+
+/// Where people find a program.
+pub fn place(target_dir: str, program: kiln.wire.Program, explicit_target: Option<str> = .None) -> str {
+    "$target_dir/${places_for(program, explicit_target)[0]}"
+}
+
+/// Programs from `programs` that are not already in place on disk.
+pub fn pending_programs(
+    target_dir: str
+    programs: Vec<kiln.wire.Program>
+    explicit_target: Option<str> = .None
+    sectcreate: Option<MacSectCreate> = .None
+    cores: u64 = 1
+) -> Vec<kiln.wire.Program> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<kiln.wire.Program> = []
+    for p in programs {
+        if !is_in_place(target_dir, p, explicit_target, sectcreate, cores) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Every file that `pending` programs need from the worker.
+pub fn needed_for(pending: Vec<kiln.wire.Program>) -> Vec<kiln.wire.File> {
+    let out: Vec<kiln.wire.File> = []
+    for p in pending {
+        if p.kit is .Some(kit) { for f in kit.inputs { out.push(f.clone()) } } else { out.push(kiln.wire.File { path: p.path.clone(), size: p.size, pieces: p.pieces.clone() }) }
+    }
+    out
+}
+
+fn note_path(target_dir: str, rel: str) -> str { "$target_dir/kiln/linked/${kiln.wire.sum(std.bytes.of_str(rel))}" }
+
+fn placed_note_path(target_dir: str, rel: str) -> str { "$target_dir/kiln/placed/${kiln.wire.sum(std.bytes.of_str(rel))}" }
+
+fn pieces_key(pieces: Vec<str>) -> str {
+    if pieces.len() == 1 { pieces[0].clone() } else { kiln.wire.sum(std.bytes.of_str(std.text.join(pieces, "\n"))) }
+}
+
+fn placed_stamp_of(at: std.sys.Stat) -> str {
+    "${at.dev} ${at.inode} ${at.len} ${at.modified.ns} ${at.changed.ns} ${at.mode}"
+}
+
+fn content_of(path: str, cores: u64 = 1) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = std.num.min(std.num.max(cores / 2, 1), kiln.pieces.MAX_PIECE_WORKERS)
+    let c = try { kiln.pieces.describe_parallel(path, workers)? } catch { _ => return "" }
+    std.text.join(c.pieces, " ")
+}
+
+fn kit_name(kit: kiln.wire.Kit) -> str { kiln.wire.sum(std.bytes.of_str(std.json.encode(kit))) }
+
+fn kit_stamp(kit: kiln.wire.Kit, sc: Option<MacSectCreate>) -> str {
+    let base = kit_name(kit)
+    match sc {
+        .None => base
+        .Some(s) => kiln.wire.sum(std.bytes.of_str("$base\nsectcreate\n${s.segment}\n${s.section}\n${s.sha256}"))
+    }
+}
+
+fn same_inode(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = try { std.sys.Fs.lstat(a)? } catch { _ => return false }
+    let sb = try { std.sys.Fs.lstat(b)? } catch { _ => return false }
+    sa.kind == .File && sb.kind == .File && sa.dev == sb.dev && sa.inode == sb.inode && sa.len == sb.len
+}
+
+fn other_places_match(target_dir: str, dests: Vec<str>, main_rel: str, main_path: str, content: str, cores: u64 = 1) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    for at in dests {
+        if at == main_rel { continue }
+        let other = "$target_dir/$at"
+        if !same_inode(main_path, other) && content_of(other, cores) != content { return false }
+    }
+    true
+}
+
+/// Whether the program's files hold what this result says. A linked program has no checksum in the result,
+/// so a note says which kit (and optional local `-sectcreate` content) it came from and what the linker wrote.
+/// A plain binary also keeps a tiny stat stamp note so same-size edits and unchanged `Kept` hits skip
+/// hashing multi-hundred-MB ELFs while still catching out-of-band tampering and same-tick writes.
+pub fn is_in_place(
+    target_dir: str
+    p: kiln.wire.Program
+    explicit_target: Option<str> = .None
+    sectcreate: Option<MacSectCreate> = .None
+    cores: u64 = 1
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let dests = places_for(p, explicit_target)
+    let main_rel = dests[dests.len() - 1].clone()
+    let main_path = "$target_dir/$main_rel"
+    let sc = sectcreate_for(sectcreate, p)
+    let want = if p.kit is .Some(kit) {
+        // Read the tiny kit-id note first so edited binaries skip hashing 50-150 MB of old output.
+        let note = (try std.sys.Fs.read_text(note_path(target_dir, main_rel))).ok() ?? ""
+        let prefix = "${kit_stamp(kit, sc)}\n"
+        if !note.starts_with(prefix) { return false }
+        let rest = note[prefix.len()..note.len()].clone()
+        if rest.is_empty() { return false }
+        rest
+    } else {
+        let st = try { std.sys.Fs.lstat(main_path)? } catch { _ => return false }
+        if st.kind != .File || st.len != p.size { return false }
+        if p.executable && st.mode != 0 && (st.mode & 64) == 0 { return false }
+        let want_key = pieces_key(p.pieces)
+        let cur_stamp = placed_stamp_of(st)
+        let note = (try std.sys.Fs.read_text(placed_note_path(target_dir, main_rel))).ok() ?? ""
+        if !note.is_empty() {
+            let lines = note.lines()
+            if lines.len() >= 2 && lines[1] == cur_stamp {
+                if lines[0] != want_key {
+                    // Disk still holds an earlier binary placed by kiln; skip hashing on same-size edits.
+                    return false
+                }
+                let cutoff_ns = std.sys.Clock.wall().ns - FRESH_WINDOW_NS
+                if is_stat_stable(cutoff_ns, st) {
+                    let all_linked = true
+                    for at in dests {
+                        if at != main_rel && !same_inode(main_path, "$target_dir/$at") {
+                            all_linked = false
+                            break
+                        }
+                    }
+                    if all_linked { return true }
+                }
+            }
+        }
+        std.text.join(p.pieces, " ")
+    }
+    let content = content_of(main_path, cores)
+    content == want && other_places_match(target_dir, dests, main_rel, main_path, content, cores)
+}
+
+/// Stable 64-hex content key for a link-kit input file.
+fn input_content_key(f: kiln.wire.File) -> str {
+    if f.pieces.len() == 1 { f.pieces[0].clone() } else { kiln.wire.sum(std.bytes.of_str(std.text.join(f.pieces, "\n"))) }
+}
+
+/// Preserves the linker filename and extension (e.g. `.rlib`, `.o`, `.a`) while stripping the
+/// per-invocation `<n>-` prefix that `mac-link` adds, so identical inputs across binaries share
+/// one unpacked file.
+fn cached_leaf(path: str) -> str {
+    let i: u64 = 0
+    while i < path.len() && path.byte(i) >= '0' && path.byte(i) <= '9' { i += 1 }
+    if i > 0 && i + 1 < path.len() && path.byte(i) == '-' {
+        let rest = path[i + 1..path.len()].clone()
+        if kiln.wire.is_inside(rest) && !rest.contains("/") && !rest.starts_with(".") { return rest }
+    }
+    path.clone()
+}
+
+fn unpacked_file_path(unpacked_dir: str, f: kiln.wire.File) -> str {
+    let key = input_content_key(f)
+    let leaf = cached_leaf(f.path)
+    "$unpacked_dir/${key[0..2]}/$key/$leaf"
+}
+
+fn unpacked_stamp_path(entry_dir: str, leaf: str) -> str {
+    "$entry_dir/.stamp-${kiln.wire.sum(std.bytes.of_str(leaf))}"
+}
+
+fn stamp_of(at: std.sys.Stat) -> str {
+    "${at.dev} ${at.inode} ${at.len} ${at.modified.ns} ${at.changed.ns}"
+}
+
+/// Checks whether a cached unpacked input is still intact. Detects missing files, symlinks,
+/// truncation, out-of-band modifications (via recorded dev/inode/size/mtime/ctime stamp), and
+/// same-tick same-size corruption within the 2-second racily-clean window.
+fn is_unpacked_valid(file_path: str, stamp_path: str, f: kiln.wire.File, cutoff_ns: i64) -> bool needs { std.sys.Fs } {
+    let at = try { std.sys.Fs.lstat(file_path)? } catch { _ => return false }
+    if at.kind != .File || at.len != f.size { return false }
+    let saved = (try std.sys.Fs.read_text(stamp_path)).ok() ?? ""
+    if saved != stamp_of(at) { return false }
+    if !is_stat_stable(cutoff_ns, at) {
+        let c = try { kiln.pieces.describe(file_path)? } catch { _ => return false }
+        if c.size != f.size || c.pieces != f.pieces { return false }
+    }
+    true
+}
+
+/// Ensures `f` is unpacked and intact under `unpacked_dir`. Returns `(path, did_unpack)`.
+fn ensure_unpacked(store: kiln.pieces.Store, unpacked_dir: str, f: kiln.wire.File, cutoff_ns: i64) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    let key = input_content_key(f)
+    let leaf = cached_leaf(f.path)
+    let entry_dir = "$unpacked_dir/${key[0..2]}/$key"
+    let file_path = "$entry_dir/$leaf"
+    let stamp_path = unpacked_stamp_path(entry_dir, leaf)
+    if is_unpacked_valid(file_path, stamp_path, f, cutoff_ns) {
+        let _ = try std.sys.Fs.set_times(entry_dir, .Now, .Now)
+        return (file_path, false)
+    }
+    std.sys.Fs.make_dir_all(entry_dir)?
+    kiln.pieces.write_file_mode(store, f.pieces, file_path, UNPACKED_MODE)?
+    let at = std.sys.Fs.lstat(file_path)?
+    std.sys.Fs.write_atomic(stamp_path, std.bytes.of_str(stamp_of(at)))?
+    let _ = try std.sys.Fs.set_times(entry_dir, .Now, .Now)
+    (file_path, true)
+}
+
+/// Validates every pending Mac link kit's arguments against the strict `kiln.mac_link` allowlist
+/// and checks that every referenced `IN/<name>` / `FILELIST/<name>` exists in `kit.inputs`,
+/// before fetching pieces or invoking `cc`. Fails loudly (`Fatal`) without falling back to local cargo.
+pub fn check_pending_kits(pending: Vec<kiln.wire.Program>) fails { Fatal } {
+    for p in pending {
+        if p.kit is .Some(kit) {
+            let parsed = try { kiln.mac_link.parse_args(kit.args)? } catch {
+                kiln.wire.Refused { why } => fail Fatal { why }
+            }
+            let known: Set<str> = Set.new()
+            for f in kit.inputs { let _ = known.insert(f.path.clone()) }
+            for item in parsed {
+                let need = match item {
+                    .Input(name) | .LinkerInput(name) | .Filelist(name) => name.clone()
+                    .Literal(_) | .LinkerLiteral(_) => continue
+                }
+                if !known.contains(need) {
+                    fail Fatal { why: "Mac link kit is missing input $need" }
+                }
+            }
+        }
+    }
+}
+
+/// Validates every unpacked `FILELIST/<name>` member of every pending kit before Phase 2 spawns any `cc`,
+/// so a disallowed or missing filelist entry stops the whole batch without invoking `cc` on sibling binaries.
+fn check_unpacked_filelists(unpacked_dir: str, pending: Vec<kiln.wire.Program>) needs { std.sys.Fs } fails { Fatal } {
+    for p in pending {
+        let .Some(kit) = p.kit else { continue }
+        let input_paths: Map<str, str> = Map.new()
+        for f in kit.inputs { input_paths.insert(f.path.clone(), unpacked_file_path(unpacked_dir, f)) }
+        let parsed = try { kiln.mac_link.parse_args(kit.args)? } catch {
+            kiln.wire.Refused { why } => fail Fatal { why }
+        }
+        for item in parsed {
+            let .Filelist(list_name) = item else { continue }
+            let .Some(cached_list) = input_paths.lookup(list_name) else {
+                fail Fatal { why: "Mac link kit is missing input $list_name" }
+            }
+            let text = try { std.sys.Fs.read_text(cached_list)? } catch {
+                std.sys.IoError { path, kind } => fail Fatal { why: "Could not read link kit filelist $path ($kind)" }
+                std.Malformed { .. } => fail Fatal { why: "Mac link kit filelist $list_name is not valid UTF-8" }
+            }
+            for line in text.lines() {
+                if line.is_empty() { continue }
+                if !kiln.mac_link.is_kit_leaf(line) || !kiln.mac_link.is_linkable_input(line) {
+                    fail Fatal { why: "disallowed Mac linker filelist entry '$line'" }
+                }
+                if input_paths.lookup(line).is_none() {
+                    fail Fatal { why: "Mac link kit is missing input $line" }
+                }
+            }
+        }
+    }
+}
+
+@derive(Show, Eq)
+enum PlaceErr { Local(str), Fatal(str) }
+
+/// Puts every pending program in its place, whole or not at all. Unpacks shared link-kit inputs
+/// once into `unpacked_dir` and links multiple Mac programs in parallel. Returns whether any
+/// link-kit input was newly unpacked (so the caller can prune `unpacked_dir`).
+pub fn put_programs_pending(
+    store: kiln.pieces.Store
+    unpacked_dir: str
+    target_dir: str
+    pending: Vec<kiln.wire.Program>
+    cores: u64
+    explicit_target: Option<str> = .None
+    sectcreate: Option<MacSectCreate> = .None
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Local, Fatal } {
+    if pending.is_empty() { return false }
+    check_pending_kits(pending)?
+    let workers = std.num.min(std.num.max(cores / 2, 1), MAX_LINK_WORKERS)
+    let cutoff_ns = std.sys.Clock.wall().ns - FRESH_WINDOW_NS
+
+    // Phase 1: deduplicate and ensure every unique kit input in parallel before linking starts,
+    // so concurrent linkers never race on the same unpacked file.
+    let unique: Vec<kiln.wire.File> = []
+    let seen_inputs: Set<str> = Set.new()
+    for p in pending {
+        if p.kit is .Some(kit) {
+            for f in kit.inputs {
+                let id = "${input_content_key(f)}/${cached_leaf(f.path)}"
+                if seen_inputs.insert(id) { unique.push(f.clone()) }
+            }
+        }
+    }
+    let unpacked_any = false
+    if !unique.is_empty() {
+        let unpack_res = std.tasks.all_n<bool, Local>(unique.len(), workers, { i =>
+            try {
+                let (_, did) = ensure_unpacked(store, unpacked_dir, unique[i], cutoff_ns)?
+                .Ok(did)
+            } catch {
+                std.sys.IoError { path, kind } => .Err(local("Could not write $path ($kind)"))
+                kiln.wire.Refused { why } => .Err(Local { why })
+            }
+        })
+        match unpack_res {
+            .Ok(flags) => for d in flags { if d { unpacked_any = true } }
+            .Err(e) => fail e
+        }
+    }
+
+    // Validate unpacked FILELIST contents for all kits before any `cc` runs.
+    check_unpacked_filelists(unpacked_dir, pending)?
+
+    // Pre-create target/note parent folders once before parallel placement.
+    try {
+        let has_kit = false
+        let has_plain = false
+        for p in pending {
+            if p.kit.is_some() { has_kit = true } else { has_plain = true }
+            for at in places_for(p, explicit_target) {
+                let parent = std.path.parent("$target_dir/$at") ?? ""
+                if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+            }
+        }
+        if has_kit { std.sys.Fs.make_dir_all("$target_dir/kiln/linked")? }
+        if has_plain { std.sys.Fs.make_dir_all("$target_dir/kiln/placed")? }
+    } catch {
+        std.sys.IoError { path, kind } => fail local("Could not write $path ($kind)")
+    }
+
+    // Phase 2: link/place programs in parallel with bounded concurrency.
+    // Divide the worker budget across concurrent programs so total in-flight piece buffers stay <= 64 MB.
+    let piece_workers = std.num.max(workers / pending.len(), 1)
+    let place_res = std.tasks.all_n<u8, PlaceErr>(pending.len(), workers, { i =>
+        try {
+            place_one(store, unpacked_dir, target_dir, pending[i], explicit_target, sectcreate, piece_workers)?
+            .Ok(0)
+        } catch {
+            Local { why } => .Err(.Local(why))
+            Fatal { why } => .Err(.Fatal(why))
+        }
+    })
+    match place_res {
+        .Ok(_) => unpacked_any
+        .Err(.Local(why)) => fail Local { why }
+        .Err(.Fatal(why)) => fail Fatal { why }
+    }
+}
+
+fn place_one(
+    store: kiln.pieces.Store
+    unpacked_dir: str
+    target_dir: str
+    p: kiln.wire.Program
+    explicit_target: Option<str>
+    sectcreate: Option<MacSectCreate>
+    piece_workers: u64
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Local, Fatal } {
+    try {
+        let dests = places_for(p, explicit_target)
+        let main_rel = dests[dests.len() - 1].clone()
+        let to = "$target_dir/$main_rel"
+        if p.kit is .Some(kit) {
+            link_cached(unpacked_dir, target_dir, main_rel, p, kit, sectcreate_for(sectcreate, p))?
+        } else {
+            kiln.pieces.write_file_parallel(store, p.pieces, to, p.executable, piece_workers)?
+        }
+        for at in dests {
+            if at == main_rel { continue }
+            let other = "$target_dir/$at"
+            let (pid, nonce) = std.sys.Fs.temp_seed(std.path.file_name(other) ?? "program")
+            let part = "$other.kiln-part-$pid-$nonce"
+            let _ = try std.sys.Fs.remove_tree(part)
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(to), std.path.OsPath.from_str(part))?
+                std.sys.Fs.rename(part, other)?
+            } catch {
+                e => {
+                    let _ = try std.sys.Fs.remove_tree(part)
+                    fail e
+                }
+            }
+        }
+        if p.kit.is_none() {
+            // Record the stamp after all secondary hard links exist because POSIX link(2) updates st_ctime.
+            let at = std.sys.Fs.lstat(to)?
+            std.sys.Fs.write_atomic(placed_note_path(target_dir, main_rel), std.bytes.of_str("${pieces_key(p.pieces)}\n${placed_stamp_of(at)}"))?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail local("Could not write $path ($kind)")
+        kiln.wire.Refused { why } => fail Local { why }
+        Local { why } => fail Local { why }
+        Fatal { why } => fail Fatal { why }
+    }
+}
+
+/// Parses a link kit's arguments against the `kiln.mac_link` allowlist and rewrites them into
+/// concrete `cc` arguments against `input_paths`, materializing rewritten `FILELIST/<name>` files
+/// under `dir`. Rejects any unknown option or invalid value with `Fatal`.
+fn link_args(dir: str, kit: kiln.wire.Kit, input_paths: Map<str, str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Local, Fatal } {
+    let parsed = try { kiln.mac_link.parse_args(kit.args)? } catch {
+        kiln.wire.Refused { why } => fail Fatal { why }
+    }
+    let args: Vec<str> = []
+    let filelist_idx: u64 = 0
+    for item in parsed {
+        match item {
+            .Literal(tok) => args.push(tok.clone())
+            .Input(name) => {
+                let .Some(cached) = input_paths.lookup(name) else { fail Fatal { why: "Mac link kit is missing input $name" } }
+                args.push(cached)
+            }
+            .LinkerLiteral(tok) => {
+                args.push("-Xlinker")
+                args.push(tok.clone())
+            }
+            .LinkerInput(name) => {
+                let .Some(cached) = input_paths.lookup(name) else { fail Fatal { why: "Mac link kit is missing input $name" } }
+                args.push("-Xlinker")
+                args.push(cached)
+            }
+            .Filelist(list_name) => {
+                let .Some(cached_list) = input_paths.lookup(list_name) else { fail Fatal { why: "Mac link kit is missing input $list_name" } }
+                let text = try { std.sys.Fs.read_text(cached_list)? } catch {
+                    std.sys.IoError { path, kind } => fail local("Could not read link kit filelist $path ($kind)")
+                    std.Malformed { .. } => fail Fatal { why: "Mac link kit filelist $list_name is not valid UTF-8" }
+                }
+                filelist_idx += 1
+                let list_out = "$dir/filelist-$filelist_idx"
+                let rewritten = ""
+                for line in text.lines() {
+                    if line.is_empty() { continue }
+                    if !kiln.mac_link.is_kit_leaf(line) || !kiln.mac_link.is_linkable_input(line) {
+                        fail Fatal { why: "disallowed Mac linker filelist entry '$line'" }
+                    }
+                    let .Some(entry_cached) = input_paths.lookup(line) else { fail Fatal { why: "Mac link kit is missing input $line" } }
+                    rewritten.push(entry_cached)
+                    rewritten.push("\n")
+                }
+                std.sys.write_text(list_out, rewritten)?
+                args.push("-Xlinker")
+                args.push("-filelist")
+                args.push("-Xlinker")
+                args.push(list_out)
+            }
+        }
+    }
+    args
+}
+
+/// Links a program from its kit using pre-unpacked inputs in `unpacked_dir` and this Mac's own
+/// linker and SDK, which never leave the Mac.
+fn link_cached(
+    unpacked_dir: str
+    target_dir: str
+    main_rel: str
+    p: kiln.wire.Program
+    kit: kiln.wire.Kit
+    sc: Option<MacSectCreate>
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, Local, Fatal } {
+    let note = note_path(target_dir, main_rel)
+    let (pid, nonce) = std.sys.Fs.temp_seed(p.name)
+    let dir = "$note.link-$pid-$nonce"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all("$dir/cwd")?
+    std.sys.Fs.make_dir_all("$dir/lists")?
+    std.sys.Fs.make_dir_all("$dir/out")?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let dir_abs = std.sys.Fs.resolve(dir)?
+    let unpacked_abs = std.sys.Fs.resolve(unpacked_dir)?
+
+    let input_paths: Map<str, str> = Map.new()
+    for f in kit.inputs { input_paths.insert(f.path.clone(), unpacked_file_path(unpacked_abs, f)) }
+
+    let c = std.sys.command("cc")
+    // Run `cc` in a guaranteed-empty directory so `@rpath/...`, `@loader_path/...`, and
+    // `@executable_path/...` tokens can never match a file in the user's checkout and trigger
+    // clang/ld `@file` response-file expansion.
+    c.cwd = "$dir_abs/cwd"
+    c.args = link_args("$dir_abs/lists", kit, input_paths)?
+    if sc is .Some(s) {
+        c.args.push("-Xlinker")
+        c.args.push("-sectcreate")
+        c.args.push("-Xlinker")
+        c.args.push(s.segment.clone())
+        c.args.push("-Xlinker")
+        c.args.push(s.section.clone())
+        c.args.push("-Xlinker")
+        c.args.push(s.path.clone())
+    }
+    // The linker writes the program's file name into its signature, so the name is right from the start.
+    let made = "$dir_abs/out/${std.path.file_name(main_rel) ?? "program"}"
+    c.args.push("-o")
+    c.args.push(made.clone())
+    try { let _ = std.sys.Process.run(c)? } catch {
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            if detail.is_empty() {
+                fail local("Local Mac link failed for ${p.name}")
+            } else {
+                fail local("Local Mac link failed for ${p.name}: $detail")
+            }
+        }
+        std.sys.IoError { .. } => fail local("Could not run cc to link ${p.name}. Install Xcode Command Line Tools")
+    }
+    let content = content_of(made)
+    std.sys.Fs.rename(made, "$target_dir/$main_rel")?
+    std.sys.Fs.write_atomic(note, std.bytes.of_str("${kit_stamp(kit, sc)}\n$content"))?
+}
+
+struct UnpackedEntry { path: str, size: u64, used: i64 }
+
+/// Removes the oldest-used unpacked input folders until `unpacked_dir` holds at most `limit` bytes.
+/// Re-stats each entry before removal and skips entries touched within `PRUNE_GRACE_NS` so a
+/// concurrent kiln process linking against an entry it just refreshed is never raced.
+pub fn prune_unpacked(unpacked_dir: str, limit: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(unpacked_dir)? { return false }
+    let grace_cutoff = std.sys.Clock.wall().ns - PRUNE_GRACE_NS
+    let all: Vec<UnpackedEntry> = []
+    let total: u64 = 0
+    for shelf in std.sys.Fs.list(unpacked_dir)? {
+        let shelf_path = "$unpacked_dir/${shelf.name}"
+        let shelf_st = try { std.sys.Fs.lstat(shelf_path)? } catch { _ => continue }
+        if shelf_st.kind != .Dir { continue }
+        for entry in std.sys.Fs.list(shelf_path)? {
+            let entry_path = "$shelf_path/${entry.name}"
+            let entry_st = try { std.sys.Fs.lstat(entry_path)? } catch { _ => continue }
+            if entry_st.kind != .Dir { continue }
+            let size: u64 = 0
+            for f in (try std.sys.Fs.list(entry_path)).ok() ?? [] {
+                if (try std.sys.Fs.lstat("$entry_path/${f.name}")).ok() is .Some(fs) { size += fs.len }
+            }
+            total += size
+            all.push(UnpackedEntry { path: entry_path, size, used: entry_st.modified.ns })
+        }
+    }
+    if total <= limit { return false }
+    all.sort_by { a, b => a.used.cmp(b.used) }
+    let removed = false
+    for e in all {
+        if total <= limit { break }
+        // Re-check mtime right before deletion to avoid evicting an entry touched by a concurrent build.
+        let fresh = try { std.sys.Fs.lstat(e.path)? } catch { _ => continue }
+        if fresh.modified.ns >= grace_cutoff { continue }
+        let _ = try std.sys.Fs.remove_tree(e.path)
+        total = if total > e.size { total - e.size } else { 0 }
+        removed = true
+    }
+    removed
+}

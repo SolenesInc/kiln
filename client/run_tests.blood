@@ -1,0 +1,249 @@
+namespace kiln.client
+
+/// Fake `std.sys.Env` layer so `config_paths`, `runtime_env`, and `merge_child_env` can be tested
+/// deterministically with controlled inherited variables without mutating the test runner's process env.
+layer MapEnv(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for (k, v) in vars { if k == name { return .Some(v.clone()) } }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for (k, v) in vars {
+            if k == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(v)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for (k, v) in vars {
+            let kb = std.bytes.Bytes.new()
+            kb.push_str(k)
+            let vb = std.bytes.Bytes.new()
+            vb.push_str(v)
+            out.push(std.sys.EnvEntryBytes { key: kb, value: vb })
+        }
+        out
+    }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+fn env_to_map(entries: Vec<str>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for e in entries {
+        if (try e.find("=")).ok() is .Some(eq) {
+            m.insert(e[0..eq].clone(), e[eq + 1..e.len()].clone())
+        }
+    }
+    m
+}
+
+test "config_paths orders ancestors before CARGO_HOME, deduplicates HOME/.cargo, and resolves relative CARGO_HOME" {
+    provide { MapEnv([("HOME", "/home/u"), ("CARGO_HOME", "/tmp/ch")]) } {
+        let paths = config_paths("/home/u/work/proj")
+        assert paths[0] == "/home/u/work/proj/.cargo/config"
+        assert paths[1] == "/home/u/work/proj/.cargo/config.toml"
+        assert paths[2] == "/home/u/work/.cargo/config"
+        assert paths[3] == "/home/u/work/.cargo/config.toml"
+        assert paths[paths.len() - 2] == "/tmp/ch/config"
+        assert paths[paths.len() - 1] == "/tmp/ch/config.toml"
+    }
+
+    // Empty CARGO_HOME falls back to $HOME/.cargo and is deduplicated when already in the ancestor chain.
+    provide { MapEnv([("HOME", "/home/u"), ("CARGO_HOME", "")]) } {
+        let paths = config_paths("/home/u/work/proj")
+        let count: u64 = 0
+        for p in paths { if p == "/home/u/.cargo/config.toml" { count += 1 } }
+        assert count == 1
+        // Appears in its ancestor position (before /.cargo), not duplicated at the end.
+        assert paths[paths.len() - 1] == "/.cargo/config.toml"
+    }
+
+    // Relative CARGO_HOME resolves against `dir` and normalizes `.` / `..`.
+    provide { MapEnv([("HOME", "/home/u"), ("CARGO_HOME", "rel_ch/")]) } {
+        let paths = config_paths("/work/proj")
+        assert paths[paths.len() - 2] == "/work/proj/rel_ch/config"
+        assert paths[paths.len() - 1] == "/work/proj/rel_ch/config.toml"
+    }
+    provide { MapEnv([("HOME", "/home/u"), ("CARGO_HOME", ".")]) } {
+        let paths = config_paths("/work/proj")
+        assert paths[paths.len() - 2] == "/work/proj/config"
+        assert paths[paths.len() - 1] == "/work/proj/config.toml"
+        assert config_base_dir(paths[paths.len() - 1]) == "/work"
+    }
+}
+
+test "runtime_env matches Cargo legacy filename, nested table merging, force, inherited empty, and relative paths" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-run-env-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home = "$root/home"
+        let ch = "$root/cargo_home"
+        let parent = "$root/parent"
+        let proj = "$parent/proj"
+        let _ = try std.sys.Fs.make_dir_all("$proj/.cargo")
+        let _ = try std.sys.Fs.make_dir_all("$parent/.cargo")
+        let _ = try std.sys.Fs.make_dir_all(home)
+        let _ = try std.sys.Fs.make_dir_all(ch)
+
+        let _ = try std.sys.write_text(
+            "$ch/config.toml"
+            "[env]\nNESTED = \"from-ch\"\nCH_REL = { value = \"ch_assets/a\", relative = true }\n"
+        )
+        let _ = try std.sys.write_text(
+            "$parent/.cargo/config.toml"
+            "[env]\nNESTED = \"from-parent\"\nMERGE_FORCE = { value = \"from-parent\", force = true }\nMERGE_UNFORCE = { value = \"from-parent\", force = true }\nMERGE_REL_CHILD_VAL = { value = \"p_a\", relative = true }\nMERGE_REL_PARENT_VAL = { value = \"p_b\" }\nPARTIAL_FORCE = { value = \"p_only\" }\n"
+        )
+        let _ = try std.sys.write_text(
+            "$proj/.cargo/config.toml"
+            "[env]\nRUST_MIN_STACK = \"8388608\"\nNESTED = \"from-proj\"\nINHERIT_PLAIN = \"from-cfg\"\nINHERIT_EMPTY = \"from-cfg\"\nINHERIT_FORCED = { value = \"from-cfg\", force = true }\nMERGE_FORCE = { value = \"from-proj\" }\nMERGE_UNFORCE = { value = \"from-proj\", force = false }\nMERGE_REL_CHILD_VAL = { value = \"c_a\" }\nMERGE_REL_PARENT_VAL = { relative = true }\nPARTIAL_FORCE = { force = true }\nREL_EMPTY = { value = \"\", relative = true }\nREL_ABS = { value = \"/abs/x\", relative = true }\nREL_DOTDOT = { value = \"../sib/f\", relative = true }\n"
+        )
+
+        let inherited: Vec<(str, str)> = [
+            ("HOME", home.clone())
+            ("CARGO_HOME", ch.clone())
+            ("INHERIT_PLAIN", "kept")
+            ("INHERIT_EMPTY", "")
+            ("INHERIT_FORCED", "replaced")
+            ("MERGE_FORCE", "replaced")
+            ("MERGE_UNFORCE", "kept")
+            ("PARTIAL_FORCE", "replaced")
+        ]
+        provide { MapEnv(inherited.clone()) } {
+            let resolved = try { runtime_env(proj, config_paths(proj))? } catch { _ => { assert false; return } }
+            let m = env_to_map(resolved)
+            assert m.lookup("RUST_MIN_STACK") == .Some("8388608")
+            assert m.lookup("NESTED") == .Some("from-proj")
+            assert m.lookup("INHERIT_PLAIN") is .None
+            assert m.lookup("INHERIT_EMPTY") is .None
+            assert m.lookup("INHERIT_FORCED") == .Some("from-cfg")
+            assert m.lookup("MERGE_FORCE") == .Some("from-proj")
+            assert m.lookup("MERGE_UNFORCE") is .None
+            assert m.lookup("MERGE_REL_CHILD_VAL") == .Some("$proj/c_a")
+            assert m.lookup("MERGE_REL_PARENT_VAL") == .Some("$parent/p_b")
+            assert m.lookup("PARTIAL_FORCE") == .Some("p_only")
+            assert m.lookup("REL_EMPTY") == .Some("$proj/")
+            assert m.lookup("REL_ABS") == .Some("/abs/x")
+            assert m.lookup("REL_DOTDOT") == .Some("$proj/../sib/f")
+            assert m.lookup("CH_REL") == .Some("$root/ch_assets/a")
+
+            // Invocation from `parent` (e.g. --manifest-path proj/Cargo.toml) must NOT read `proj/.cargo/config.toml`.
+            let from_parent = try { runtime_env(parent, config_paths(parent))? } catch { _ => { assert false; return } }
+            let mp = env_to_map(from_parent)
+            assert mp.lookup("RUST_MIN_STACK") is .None
+            assert mp.lookup("NESTED") == .Some("from-parent")
+            assert mp.lookup("MERGE_FORCE") == .Some("from-parent")
+        }
+
+        // Legacy `.cargo/config` completely shadows `.cargo/config.toml` in the same directory.
+        let _ = try std.sys.write_text("$proj/.cargo/config", "[env]\nLEGACY_ONLY = \"yes\"\nNESTED = \"from-legacy\"\n")
+        provide { MapEnv(inherited) } {
+            let resolved = try { runtime_env(proj, config_paths(proj))? } catch { _ => { assert false; return } }
+            let m = env_to_map(resolved)
+            assert m.lookup("LEGACY_ONLY") == .Some("yes")
+            assert m.lookup("NESTED") == .Some("from-legacy")
+            assert m.lookup("RUST_MIN_STACK") is .None
+        }
+    }
+}
+
+test "runtime_env fails Local on unsupported or unreadable configs without leaking secret values" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-run-bad-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let parent = "$root/parent"
+        let proj = "$parent/proj"
+        let ch = "$root/ch"
+        let _ = try std.sys.Fs.make_dir_all("$proj/.cargo")
+        let _ = try std.sys.Fs.make_dir_all("$parent/.cargo")
+        let _ = try std.sys.Fs.make_dir_all(ch)
+        let secret = "SECRET_NEVER_IN_ERROR_TEXT_777"
+        let env: Vec<(str, str)> = [("HOME", root.clone()), ("CARGO_HOME", ch.clone())]
+
+        provide { MapEnv(env) } {
+            // 1. Top-level `include` is unsupported -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "include = [\"extra.toml\"]\n[env]\nS = \"$secret\"\n")
+            let r1 = try runtime_env(proj, config_paths(proj))
+            assert r1.is_err()
+            if r1 is .Err(Local { why }) { assert !why.contains(secret) }
+
+            // 2. String vs table conflict across nested configs -> fail Local.
+            let _ = try std.sys.write_text("$parent/.cargo/config.toml", "[env]\nCONFLICT = { value = \"p\", force = true }\n")
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env]\nCONFLICT = \"c\"\nS = \"$secret\"\n")
+            let r2 = try runtime_env(proj, config_paths(proj))
+            assert r2.is_err()
+            if r2 is .Err(Local { why }) { assert !why.contains(secret) }
+            let _ = try std.sys.Fs.remove("$parent/.cargo/config.toml")
+
+            // 3. Table missing `value` -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env]\nNO_VAL = { force = true }\n")
+            assert (try runtime_env(proj, config_paths(proj))).is_err()
+
+            // 4. Unknown field in [env.<key>] table -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env]\nBAD = { value = \"$secret\", extra = 1 }\n")
+            let r4 = try runtime_env(proj, config_paths(proj))
+            assert r4.is_err()
+            if r4 is .Err(Local { why }) { assert !why.contains(secret) }
+
+            // 5. Invalid key containing '=' -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env]\n\"A=B\" = \"$secret\"\n")
+            let r5 = try runtime_env(proj, config_paths(proj))
+            assert r5.is_err()
+            if r5 is .Err(Local { why }) { assert !why.contains(secret) }
+
+            // 6. Invalid TOML -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env\nbroken = \"$secret\"\n")
+            let r6 = try runtime_env(proj, config_paths(proj))
+            assert r6.is_err()
+            if r6 is .Err(Local { why }) { assert !why.contains(secret) }
+
+            // 7. Legacy `.cargo/config` is a directory (even when config.toml is valid) -> fail Local.
+            let _ = try std.sys.write_text("$proj/.cargo/config.toml", "[env]\nOK = \"1\"\n")
+            let _ = try std.sys.Fs.make_dir_all("$proj/.cargo/config")
+            assert (try runtime_env(proj, config_paths(proj))).is_err()
+            let _ = try std.sys.Fs.remove_tree("$proj/.cargo/config")
+
+            // 8. Unreadable config file -> fail Local.
+            chmod("$proj/.cargo/config.toml", "000")
+            let r8 = try runtime_env(proj, config_paths(proj))
+            chmod("$proj/.cargo/config.toml", "644")
+            assert r8.is_err()
+        }
+    }
+}
+
+test "merge_child_env preserves inherited env and lets package variables beat forced [env]" {
+    provide { MapEnv([("KEEP", "1"), ("CARGO_PKG_NAME", "old"), ("RUST_MIN_STACK", "old")]) } {
+        let overrides: Vec<str> = [
+            "RUST_MIN_STACK=8388608"
+            "CARGO_PKG_NAME=wrong-from-config"
+            "CARGO_PKG_NAME=real-pkg"
+            "CARGO_BIN_EXE_app=/tmp/target/debug/app"
+        ]
+        let m = env_to_map(merge_child_env(overrides))
+        assert m.lookup("KEEP") == .Some("1")
+        assert m.lookup("RUST_MIN_STACK") == .Some("8388608")
+        assert m.lookup("CARGO_PKG_NAME") == .Some("real-pkg")
+        assert m.lookup("CARGO_BIN_EXE_app") == .Some("/tmp/target/debug/app")
+    }
+}
+
+test "become_with_env returns 127 on missing executable without mutating process env" {
+    provide { std.sys.Host } {
+        provide { kiln.machine.Native } {
+            let sentinel = "KILN_BECOME_TEST_NEVER_MUTATE"
+            assert std.sys.Env.var(sentinel) is .None
+            let code = kiln.machine.become_with_env(["/nonexistent/kiln-missing-binary-check"], ["$sentinel=mutated"])
+            assert code == 127
+            assert std.sys.Env.var(sentinel) is .None
+        }
+    }
+}

@@ -1,0 +1,39 @@
+namespace kiln.estimate
+
+/// How long a crate without history takes, by the size of its packed source, in ms for each KB. From mbx's records
+/// of 28 December 2026 on an Apple silicon Mac and two x86-64 Linux hosts (56 to 269 crates for each mode and machine). The median error
+/// is a factor 2, and the first build replaces the guess.
+pub fn first_guess_ms(mode: str, size: u64) -> f64 {
+    let ms_per_kb = match mode { "check" => 6.0, "debug" => 7.0, _ => 15.0 }
+    size.to_f64() / 1000.0 * ms_per_kb
+}
+
+/// How long the crates of a build take on a machine. They compile side by side on the free cores, and the longest one
+/// takes its time however many cores there are. The pace corrects this for the machine: it is learned from how long
+/// builds took there.
+pub fn compiling_seconds(crates_ms: Vec<f64>, free_cores: f64, pace: f64) -> f64 {
+    let total = 0.0
+    let longest = 0.0
+    for ms in crates_ms {
+        total += ms
+        longest = std.f64.max(longest, ms)
+    }
+    (longest + total / std.f64.max(free_cores, 1.0)) / 1000.0 * pace
+}
+
+/// How long a build waits for a place, when these builds are before it and need so many more seconds.
+pub fn waiting_seconds(left: Vec<f64>, places: u64) -> f64 {
+    if left.len() < places { return 0.0 }
+    let total = 0.0
+    for s in left { total += s }
+    total / std.num.max(places, 1).to_f64()
+}
+
+/// Moves what was learned towards what happened now. One odd build changes it by less than a third.
+pub fn learn(known: Option<f64>, seen: f64) -> f64 { if known is .Some(k) { k * 0.7 + seen * 0.3 } else { seen } }
+
+/// From the name that mbx gives a compile: `syn [compile emit=link,metadata crate-type=lib opt0 lto-default ...]`.
+pub fn mode_of(key: str) -> str {
+    for word in std.text.split_whitespace(key) { if word.starts_with("emit=") && !word.contains("link") { return "check" } }
+    if key.contains(" opt0 ") { "debug" } else { "release" }
+}

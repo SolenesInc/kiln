@@ -1,0 +1,96 @@
+namespace kiln.client
+
+/// The crates that a command needs, for the server's estimate: the chosen packages and everything they depend on.
+pub fn crates_of(m: Metadata, chosen: Vec<Package>, tests: bool, root: str, files: Vec<kiln.wire.File>) -> Vec<kiln.wire.Crate> needs { std.sys.Fs } {
+    let packages: Map<str, u64> = Map.new()
+    for i in 0..m.packages.len() { packages.insert(m.packages[i].id.clone(), i) }
+    let nodes: Map<str, u64> = Map.new()
+    for i in 0..m.resolve.nodes.len() { nodes.insert(m.resolve.nodes[i].id.clone(), i) }
+
+    let uses: Map<str, Vec<str>> = Map.new()
+    let next: Vec<str> = []
+    for p in chosen { next.push(p.id.clone()) }
+    let first = next.len()
+    let at: u64 = 0
+    while at < next.len() {
+        let id = next[at].clone()
+        at += 1
+        if uses.contains(id) { continue }
+        let used: Vec<str> = []
+        if nodes.lookup(id) is .Some(i) {
+            for d in m.resolve.nodes[i].deps {
+                let is_needed = false
+                for k in d.dep_kinds { if k.kind != .Some("dev") || tests && at <= first { is_needed = true } }
+                if is_needed { used.push(d.pkg.clone()) }
+            }
+        }
+        for u in used { next.push(u.clone()) }
+        uses.insert(id, used)
+    }
+
+    let own: Map<str, str> = Map.new()
+    let out: Vec<kiln.wire.Crate> = []
+    let ids: Vec<str> = []
+    for id in uses.keys_view() {
+        let .Some(i) = packages.lookup(id) else { continue }
+        let c = describe_crate(m.packages[i], root, files)
+        if !c.files.is_empty() { own.insert(id.clone(), c.files.clone()) }
+        out.push(c)
+        ids.push(id.clone())
+    }
+    let marks: Map<str, str> = Map.new()
+    for i in 0..out.len() { if !out[i].files.is_empty() { out[i].id = mark(ids[i], own, uses, mut marks) } }
+    out
+}
+
+/// A checksum of a crate of the project and of all crates of the project that it uses.
+fn mark(id: str, own: Map<str, str>, uses: Map<str, Vec<str>>, mut marks: Map<str, str>) -> str {
+    if marks.lookup(id) is .Some(m) { return m }
+    let .Some(text) = own.lookup(id) else { return "" }
+    // Tests of two crates may use each other.
+    marks.insert(id.clone(), text.clone())
+    for u in uses.lookup(id) ?? [] { text.push(mark(u, own, uses, mut marks)) }
+    let m = short_sum(text)
+    marks.insert(id.clone(), m.clone())
+    m
+}
+
+fn short_sum(text: str) -> str { kiln.wire.sum(std.bytes.of_str(text))[0..16].clone() }
+
+fn lower_bound(files: Vec<kiln.wire.File>, target: str) -> u64 {
+    let lo: u64 = 0
+    let hi = files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(files[mid].path, target) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn describe_crate(p: Package, root: str, files: Vec<kiln.wire.File>) -> kiln.wire.Crate needs { std.sys.Fs } {
+    let name = p.name.replace("-", "_")
+    let dir = std.path.parent(p.manifest_path) ?? ""
+    let .Some(inside) = kiln.wire.within(root, dir) else {
+        // Cargo keeps the package that it unpacked to registry/src/<registry>/<package>.
+        let packed = "${dir.replace("/registry/src/", "/registry/cache/")}.crate"
+        return kiln.wire.Crate { name, id: p.version.clone(), size: try { std.sys.Fs.stat(packed)?.len } catch { _ => 0 } }
+    }
+    let size: u64 = 0
+    let content = ""
+    if inside.is_empty() {
+        for f in files {
+            size += f.size
+            for piece in f.pieces { content.push(piece) }
+        }
+    } else {
+        let prefix = "$inside/"
+        let i = lower_bound(files, prefix)
+        while i < files.len() && files[i].path.starts_with(prefix) {
+            size += files[i].size
+            for piece in files[i].pieces { content.push(piece) }
+            i += 1
+        }
+    }
+    // Source packs to about a fifth.
+    kiln.wire.Crate { name, id: "", size: size / 5, files: short_sum(content) }
+}

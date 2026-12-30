@@ -1,0 +1,24 @@
+namespace kiln.client
+
+test "Kiln route lines match agreed grammar in plain and colored output" {
+    assert format_status_line(false, "Kiln", "Building on forge") == "        Kiln Building on forge\n"
+    assert format_status_line(false, "Kiln", "Using cached build from foundry") == "        Kiln Using cached build from foundry\n"
+    assert format_status_line(true, "Kiln", "Building on forge") == "        \u{1b}[1m\u{1b}[92mKiln\u{1b}[0m Building on forge\n"
+    assert format_status_line(true, "Kiln", "Using cached build from foundry") == "        \u{1b}[1m\u{1b}[92mKiln\u{1b}[0m Using cached build from foundry\n"
+    assert plain(format_status_line(true, "Kiln", "Building on forge")) == "        Kiln Building on forge\n"
+    assert plain(format_status_line(true, "Kiln", "Using cached build from foundry")) == "        Kiln Using cached build from foundry\n"
+}
+
+test "local fallback formatting preserves identifiers, adds terminal punctuation, and honors silent passthrough" {
+    assert format_local_line(false, "") == ""
+    assert format_local_line(false, "   ") == ""
+    assert format_local_line(false, "No workers are online") == "        Kiln Building locally. No workers are online. Result is not cached.\n"
+    assert format_local_line(false, "No workers are online.") == "        Kiln Building locally. No workers are online. Result is not cached.\n"
+    assert format_local_line(false, "box is busy with other work") == "        Kiln Building locally. box is busy with other work. Result is not cached.\n"
+    assert format_local_line(true, "No workers are online") == "        \u{1b}[1m\u{1b}[92mKiln\u{1b}[0m Building locally. No workers are online. Result is not cached.\n"
+}
+
+test "fatal error formatting preserves kiln prefix and respects color" {
+    assert format_error_line(false, "KILN_MAC_LINK_SECTCREATE: bad value") == "error: kiln: KILN_MAC_LINK_SECTCREATE: bad value.\n"
+    assert format_error_line(true, "KILN_MAC_LINK_SECTCREATE: bad value") == "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: kiln: KILN_MAC_LINK_SECTCREATE: bad value.\n"
+}

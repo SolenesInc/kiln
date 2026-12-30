@@ -1,0 +1,139 @@
+namespace kiln.cli
+
+fn display_cargo_command(raw: str) -> str {
+    let s = safe_text(raw)
+    if s.is_empty() { return "cargo" }
+    if s == "cargo" || s.starts_with("cargo ") { s } else { "cargo $s" }
+}
+
+fn env_var_names(pairs: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for p in pairs {
+        let name = if (try p.find("=")).ok() is .Some(eq) { p[0..eq].clone() } else { p.clone() }
+        let clean = safe_text(name)
+        if !clean.is_empty() { names.push(clean) }
+    }
+    names
+}
+
+fn warm_state_phrase(r: kiln.wire.WarmLine, built: str, o: Options) -> str {
+    let on_worker = if r.worker.is_empty() { "" } else { " on ${safe_text(r.worker)}" }
+    match r.status {
+        "pending" => style_dim(o, "Waiting for first check")
+        "waiting" => style_yellow(o, "Waiting for a worker")
+        "queued" => style_yellow(o, "Queued$on_worker")
+        "building" => {
+            let verb = if built.is_empty() { "Building" } else { "Updating" }
+            style_yellow(o, "$verb$on_worker")
+        }
+        "ready" => {
+            if !built.is_empty() {
+                style_green(o, "Cached $built$on_worker")
+            } else {
+                style_green(o, "Ready$on_worker")
+            }
+        }
+        "failed" => style_red(o, "Build failed$on_worker")
+        "error" => style_red(o, "Check failed")
+        other => safe_text("$other$on_worker")
+    }
+}
+
+fn warm_error_line(r: kiln.wire.WarmLine, o: Options) -> str {
+    let raw = safe_text(redact_urls_in_text(r.error))
+    if r.status == "ready" || r.status == "error" {
+        let detail = if raw.is_empty() || raw == "ref lookup failed" { "" } else { " ($raw)" }
+        return style_yellow(o, "Could not check for changes$detail. An admin can retry with kiln warm poll.")
+    }
+    let detail = if raw.is_empty() { "warm build failed" } else { raw }
+    style_red(o, "Error: $detail. An admin can retry with kiln warm poll.")
+}
+
+/// Shared renderer for warm build entries, reused by `kiln warm list` and `kiln status --verbose`.
+pub fn render_warm_lines(refs: Vec<kiln.wire.WarmLine>, verbose: bool, o: Options) -> str {
+    let out = ""
+    let narrow = o.is_narrow()
+    for idx in 0..refs.len() {
+        let r = refs[idx]
+        if idx > 0 { out.push("\n") }
+        let id_tag = "#${r.id}"
+        let pad = std.text.repeat(" ", id_tag.len() + 2)
+        let repo_ref = "${repo_short_name(r.repo)}/${safe_text(r.r#ref)}"
+        let dir = safe_text(r.dir)
+        let target_label = format_target(r.target)
+        let cmd = display_cargo_command(r.command)
+        let req_sha = short_sha(r.commit)
+        let built_sha = short_sha(r.built_commit)
+        let state_text = warm_state_phrase(r, built_sha, o)
+
+        if narrow {
+            out.push("${style_bold(o, id_tag)}  ${style_bold(o, repo_ref)}\n")
+            let loc = if dir.is_empty() { target_label.clone() } else { "$dir · $target_label" }
+            out.push("$pad$loc\n")
+            out.push("$pad$cmd\n")
+            out.push("$pad$state_text\n")
+        } else {
+            let head = if dir.is_empty() { "$repo_ref · $target_label" } else { "$repo_ref · $dir · $target_label" }
+            out.push("${style_bold(o, id_tag)}  $head\n")
+            out.push("$pad$cmd · $state_text\n")
+        }
+
+        // Show requested vs cached commits whenever they differ (stale cache, building, failed, or never built yet).
+        if !r.commit.is_empty() && r.commit != r.built_commit {
+            if !built_sha.is_empty() {
+                out.push("${pad}Requested $req_sha · Cached $built_sha\n")
+            } else {
+                out.push("${pad}Requested $req_sha · No cached build yet\n")
+            }
+        } else if r.status != "ready" && !built_sha.is_empty() {
+            out.push("${pad}Cached $built_sha\n")
+        }
+
+        if !r.error.is_empty() {
+            out.push("$pad${warm_error_line(r, o)}\n")
+        }
+
+        if verbose {
+            let safe_repo = safe_text(redact_url(r.repo))
+            let poll_str = format_elapsed(r.poll_seconds)
+            if narrow {
+                out.push("${pad}Repo: $safe_repo\n")
+                out.push("${pad}Target: ${safe_text(r.target)} · Poll: every $poll_str\n")
+            } else {
+                out.push("${pad}Repo: $safe_repo · Target: ${safe_text(r.target)} · Poll: every $poll_str\n")
+            }
+            if !r.commit.is_empty() || !r.built_commit.is_empty() {
+                let latest = if r.commit.is_empty() { "none" } else { safe_text(r.commit) }
+                let cached = if r.built_commit.is_empty() { "none" } else { safe_text(r.built_commit) }
+                out.push("${pad}Latest commit: $latest\n")
+                out.push("${pad}Cached commit: $cached\n")
+            }
+            if !r.env.is_empty() {
+                let names = env_var_names(r.env)
+                out.push("${pad}Env vars: ${std.text.join(names, ", ")} (values hidden)\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn render_warm_list(list: kiln.wire.WarmList, verbose: bool, o: Options) -> str {
+    if list.refs.is_empty() {
+        return "No warm builds configured.\nRun kiln warm add --help to see how to keep a branch warm.\n"
+    }
+    render_warm_lines(list.refs, verbose, o)
+}
+
+pub fn render_warm_added(id: u64, repo: str, r#ref: str, target: str) -> str {
+    let label = "${repo_short_name(repo)}/${safe_text(r#ref)}"
+    let tgt = format_target(target)
+    "Saved warm build #$id ($label, $tgt).\nWorkers check it on the next heartbeat. Run kiln warm poll to check right away.\n"
+}
+
+pub fn render_warm_removed(id: u64) -> str {
+    "Removed warm build #$id. Any queued or running warm build for it will stop.\n"
+}
+
+pub fn render_warm_polled() -> str {
+    "Scheduled a check for all warm builds on the next worker heartbeat.\nFailed warm builds will be retried. Run kiln warm list to check progress.\n"
+}

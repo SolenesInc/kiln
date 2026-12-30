@@ -1,0 +1,164 @@
+namespace kiln.mac_link
+
+fn parse_err(args: Vec<str>) -> str {
+    match try parse_args(args) {
+        .Ok(_) => ""
+        .Err(kiln.wire.Refused { why }) => why
+    }
+}
+
+test "parse_args accepts Mac kit arguments and rewrites -Wl, and -Xlinker to linker tokens" {
+    let args: Vec<str> = [
+        "IN/1-main.o"
+        "IN/2-libstd.rlib"
+        "IN/3-libnative_demo.a"
+        "FILELIST/4-filelist"
+        "-arch", "arm64"
+        "-mmacosx-version-min=11.0.0"
+        "-nodefaultlibs"
+        "-dynamiclib"
+        "-install_name", "@rpath/libdemo.dylib"
+        "-compatibility_version", "1.0.0"
+        "-current_version", "1.2.3"
+        "-Wl,-dead_strip"
+        "-Wl,-rpath,@executable_path/../Frameworks"
+        "-Wl,-exported_symbols_list", "-Wl,IN/5-syms.txt"
+        "-Xlinker", "-order_file", "-Xlinker", "IN/6-order.txt"
+        "-Xlinker", "-force_load", "-Xlinker", "IN/7-libwhole.a"
+        "-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__demo_sync", "-Xlinker", "IN/8-sync.bin"
+        "-Wl,-sectcreate,__TEXT,__info_plist,IN/9-Info.plist"
+        "-Xlinker", "IN/10-extra.o"
+        "-framework", "CoreFoundation"
+        "-weak_framework", "UniformTypeIdentifiers"
+        "-lSystem"
+        "-lc++"
+        "-l", "iconv"
+        "-weak-lsqlite3"
+        "-u", "_kiln_entry"
+        "-undefined", "dynamic_lookup"
+    ]
+    let got = try { parse_args(args)? } catch { _ => { assert false; return } }
+    assert got == [
+        .Input("1-main.o")
+        .Input("2-libstd.rlib")
+        .Input("3-libnative_demo.a")
+        .Filelist("4-filelist")
+        .Literal("-arch"), .Literal("arm64")
+        .Literal("-mmacosx-version-min=11.0.0")
+        .Literal("-nodefaultlibs")
+        .Literal("-dynamiclib")
+        .Literal("-install_name"), .Literal("@rpath/libdemo.dylib")
+        .Literal("-compatibility_version"), .Literal("1.0.0")
+        .Literal("-current_version"), .Literal("1.2.3")
+        .LinkerLiteral("-dead_strip")
+        .LinkerLiteral("-rpath"), .LinkerLiteral("@executable_path/../Frameworks")
+        .LinkerLiteral("-exported_symbols_list"), .LinkerInput("5-syms.txt")
+        .LinkerLiteral("-order_file"), .LinkerInput("6-order.txt")
+        .LinkerLiteral("-force_load"), .LinkerInput("7-libwhole.a")
+        .LinkerLiteral("-sectcreate"), .LinkerLiteral("__DATA"), .LinkerLiteral("__demo_sync"), .LinkerInput("8-sync.bin")
+        .LinkerLiteral("-sectcreate"), .LinkerLiteral("__TEXT"), .LinkerLiteral("__info_plist"), .LinkerInput("9-Info.plist")
+        .LinkerInput("10-extra.o")
+        .Literal("-framework"), .Literal("CoreFoundation")
+        .Literal("-weak_framework"), .Literal("UniformTypeIdentifiers")
+        .Literal("-lSystem")
+        .Literal("-lc++")
+        .Literal("-l"), .Literal("iconv")
+        .Literal("-weak-lsqlite3")
+        .Literal("-u"), .Literal("_kiln_entry")
+        .Literal("-undefined"), .Literal("dynamic_lookup")
+    ]
+}
+
+test "parse_args rejects plugin loads directly, through -Xlinker, and through -Wl, naming the option" {
+    // Direct compiler/linker plugin flags (including -l flag-smuggling into Apple ld)
+    let e1 = parse_err(["-Xclang", "-load", "-Xclang", "IN/1-evil.dylib", "IN/2-main.o"])
+    assert e1.contains("-Xclang")
+
+    let e2 = parse_err(["-fplugin=IN/1-evil.dylib", "IN/2-main.o"])
+    assert e2.contains("-fplugin=IN/1-evil.dylib")
+
+    let e3 = parse_err(["-fpass-plugin=IN/1-evil.dylib", "IN/2-main.o"])
+    assert e3.contains("-fpass-plugin=IN/1-evil.dylib")
+
+    let e3b = parse_err(["-lto_library", "IN/1-evil.dylib", "IN/2-main.o"])
+    assert e3b.contains("-lto_library")
+
+    let e3c = parse_err(["-l", "to_library", "IN/1-evil.dylib", "IN/2-main.o"])
+    assert e3c.contains("-l") && e3c.contains("to_library")
+
+    let e3d = parse_err(["-load", "IN/1-evil.dylib", "IN/2-main.o"])
+    assert e3d.contains("-load")
+
+    let e3e = parse_err(["-load_hidden", "IN/1-evil.a", "IN/2-main.o"])
+    assert e3e.contains("-load_hidden")
+
+    let e3f = parse_err(["-lazy_library", "IN/1-evil.dylib", "IN/2-main.o"])
+    assert e3f.contains("-lazy_library")
+
+    let e3g = parse_err(["-ld64", "IN/2-main.o"])
+    assert e3g.contains("-ld64")
+
+    let e3h = parse_err(["-l", "d64", "IN/2-main.o"])
+    assert e3h.contains("-l") && e3h.contains("d64")
+
+    // Two-token -weak-l causes Apple cc to treat the second token as a positional file; only joined -weak-l<lib> is allowed.
+    let e3i = parse_err(["-weak-l", "machine.c", "IN/2-main.o"])
+    assert e3i.contains("-weak-l")
+
+    let e3j = parse_err(["-no_pie", "IN/2-main.o"])
+    assert e3j.contains("-no_pie")
+
+    // Through -Xlinker
+    let e4 = parse_err(["IN/2-main.o", "-Xlinker", "-lto_library", "-Xlinker", "IN/1-evil.dylib"])
+    assert e4.contains("-lto_library")
+
+    let e5 = parse_err(["IN/2-main.o", "-Xlinker", "--plugin", "-Xlinker", "IN/1-evil.dylib"])
+    assert e5.contains("--plugin")
+
+    let e6 = parse_err(["IN/2-main.o", "-Xlinker", "-load", "-Xlinker", "IN/1-evil.dylib"])
+    assert e6.contains("-load")
+
+    // Through -Wl, (standalone and piggybacked after a valid flag)
+    let e7 = parse_err(["IN/2-main.o", "-Wl,-lto_library,IN/1-evil.dylib"])
+    assert e7.contains("-lto_library")
+
+    let e8 = parse_err(["IN/2-main.o", "-Wl,-dead_strip,-lto_library,IN/1-evil.dylib"])
+    assert e8.contains("-lto_library")
+
+    let e9 = parse_err(["IN/2-main.o", "-Wl,--plugin,IN/1-evil.dylib"])
+    assert e9.contains("--plugin")
+
+    let e10 = parse_err(["IN/2-main.o", "-Wl,-load,IN/1-evil.dylib"])
+    assert e10.contains("-load")
+}
+
+test "parse_args rejects source inputs, search paths, host paths, response files, and malformed values" {
+    assert parse_err(["IN/1-evil.c"]).contains("IN/1-evil.c")
+    assert parse_err(["IN/1-bad\n.o"]).contains("IN/1-bad")
+    assert parse_err(["IN/1-evil.cpp"]).contains("IN/1-evil.cpp")
+    assert parse_err(["-Xlinker", "IN/1-evil.c"]).contains("IN/1-evil.c")
+    assert parse_err(["-L/tmp/evil"]).contains("-L/tmp/evil")
+    assert parse_err(["-L", "/tmp/evil"]).contains("-L")
+    assert parse_err(["-F/tmp/evil"]).contains("-F/tmp/evil")
+    assert parse_err(["/etc/passwd"]).contains("/etc/passwd")
+    assert parse_err(["@/etc/passwd"]).contains("@/etc/passwd")
+    assert parse_err(["-o", "/tmp/out"]).contains("-o")
+    assert parse_err(["-B/tmp/bin"]).contains("-B/tmp/bin")
+    assert parse_err(["-fuse-ld=/tmp/ld"]).contains("-fuse-ld=/tmp/ld")
+    assert parse_err(["-arch", "sparc"]).contains("-arch")
+    assert parse_err(["-arch"]).contains("-arch")
+    assert parse_err(["-mmacosx-version-min=11.0.0;id"]).contains("-mmacosx-version-min")
+    assert parse_err(["-framework", "../Evil"]).contains("-framework")
+    assert parse_err(["-l../evil"]).contains("-l../evil")
+    assert parse_err(["-l", "-load"]).contains("-l")
+    assert parse_err(["-Xlinker", "-rpath", "-Xlinker", "/tmp/evil"]).contains("-rpath")
+    assert parse_err(["-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__s", "-Xlinker", "/etc/passwd"]).contains("-sectcreate")
+    assert parse_err(["-Xlinker", "-exported_symbols_list", "-Xlinker", "/etc/passwd"]).contains("-exported_symbols_list")
+    assert parse_err(["-Xlinker", "-force_load", "-Xlinker", "IN/1-evil.dylib"]).contains("-force_load")
+    assert parse_err(["-install_name", "@rpath/../escape.dylib"]).contains("-install_name")
+    assert parse_err(["-Xlinker"]).contains("-Xlinker")
+    assert parse_err(["-Wl,"]).contains("-Wl,")
+    assert parse_err(["-Wl,-dead_strip,"]).contains("-Wl,-dead_strip,")
+    assert parse_err(["-Xlinker", "-Xlinker"]).contains("-Xlinker")
+    assert parse_err(["-Xlinker", "-filelist", "-Xlinker", "/etc/passwd"]).contains("-filelist")
+}

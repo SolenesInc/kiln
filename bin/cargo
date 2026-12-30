@@ -1,0 +1,133 @@
+#!/bin/sh
+# Stands before the real cargo in PATH. In a project with a kiln.toml it hands the command to kiln, and
+# everywhere else it becomes the next cargo in PATH, so nothing changes there.
+# May be executed directly (from a checkout or extracted archive) or sourced by the stable launcher
+# installed at <prefix>/bin/cargo with _kiln_launcher_active defined and _kiln_pinned_bin pinned.
+if command -v _kiln_launcher_active >/dev/null 2>&1; then
+    here=$_kiln_pinned_bin
+    entry=$_kiln_entry
+    lbin=$_kiln_lbin
+else
+    entry=$0
+    lbin=
+    _kiln_link=$0
+    case "$_kiln_link" in
+        */*) ;;
+        *) _kiln_link=$(command -v -- "$_kiln_link" 2>/dev/null || printf '%s' "$_kiln_link") ;;
+    esac
+    _kiln_hops=0
+    # 40 hops matches Linux SYMLOOP_MAX to stop cyclic symlinks cleanly.
+    while [ -L "$_kiln_link" ] && [ "$_kiln_hops" -lt 40 ]; do
+        case "$_kiln_link" in
+            */*) _kiln_ldir=${_kiln_link%/*}; [ -z "$_kiln_ldir" ] && _kiln_ldir=/ ;;
+            *) _kiln_ldir=. ;;
+        esac
+        _kiln_target=$(readlink "$_kiln_link") || break
+        case "$_kiln_target" in
+            /*) _kiln_link=$_kiln_target ;;
+            *) _kiln_link=$_kiln_ldir/$_kiln_target ;;
+        esac
+        _kiln_hops=$((_kiln_hops + 1))
+    done
+    case "$_kiln_link" in
+        */*) _kiln_hdir=${_kiln_link%/*}; [ -z "$_kiln_hdir" ] && _kiln_hdir=/ ;;
+        *) _kiln_hdir=. ;;
+    esac
+    here=$(CDPATH= cd -- "$_kiln_hdir" 2>/dev/null && pwd -P) || here=$_kiln_hdir
+fi
+
+rest=
+_kiln_noglob=0
+case "$-" in *f*) _kiln_noglob=1 ;; esac
+set -f
+_kiln_old_ifs=${IFS-__UNSET__}
+IFS=:
+for dir in $PATH; do
+    _kiln_cand=${dir:-.}/cargo
+    if [ "$_kiln_cand" -ef "$entry" ] || [ "$_kiln_cand" -ef "$here/cargo" ]; then
+        continue
+    fi
+    if [ -n "$lbin" ] && [ "$_kiln_cand" -ef "$lbin/cargo" ]; then
+        continue
+    fi
+    rest=${rest:+$rest:}$dir
+done
+if [ "$_kiln_old_ifs" = "__UNSET__" ]; then unset IFS; else IFS=$_kiln_old_ifs; fi
+[ "$_kiln_noglob" = 0 ] && set +f
+next=$(PATH=$rest command -v cargo) || { echo "kiln: could not find cargo in PATH outside $here; install Rust or add cargo to PATH" >&2; exit 127; }
+
+at=$PWD
+mp=
+prev=
+for arg in "$@"; do
+    if [ "$prev" = --manifest-path ]; then mp=$arg; break; fi
+    case "$arg" in
+        --) break ;;
+        --manifest-path=*) mp=${arg#--manifest-path=}; break ;;
+        --manifest-path) prev=--manifest-path ;;
+        *) prev= ;;
+    esac
+done
+if [ -n "$mp" ]; then
+    mp_dir=${mp%/*}
+    [ "$mp_dir" = "$mp" ] && mp_dir=.
+    case "$mp_dir" in
+        /*) ;;
+        *) mp_dir=$PWD/$mp_dir ;;
+    esac
+    if [ -d "$mp_dir" ]; then
+        at=$(CDPATH= cd -- "$mp_dir" 2>/dev/null && pwd -P) || at=$PWD
+    fi
+fi
+while [ -n "$at" ]; do
+    if [ -f "$at/kiln.toml" ]; then
+        if [ "${KILN:-}" = local ]; then
+            case "${1:-}" in
+                build|b|check|c|clippy|run|r|test|t)
+                    sub=$1
+                    quiet=0
+                    color=auto
+                    skip=0
+                    want_color=0
+                    first=1
+                    for arg in "$@"; do
+                        if [ "$first" = 1 ]; then first=0; continue; fi
+                        if [ "$want_color" = 1 ]; then color=$arg; want_color=0; continue; fi
+                        if [ "$skip" = 1 ]; then skip=0; continue; fi
+                        case "$arg" in
+                            --) break ;;
+                            -q|--quiet) quiet=1 ;;
+                            --color) want_color=1 ;;
+                            --color=*) color=${arg#--color=} ;;
+                            -p|--package|--exclude|-F|--features|--profile|--bin|--example|--test|--bench|-j|--jobs|--message-format|--target|--target-dir|--manifest-path)
+                                skip=1 ;;
+                            -*) ;;
+                            *)
+                                case "$sub" in
+                                    run|r) break ;;
+                                esac ;;
+                        esac
+                    done
+                    if [ "$quiet" = 0 ]; then
+                        wish=$color
+                        [ "$wish" = auto ] && wish=${CARGO_TERM_COLOR:-auto}
+                        use_color=0
+                        case "$wish" in
+                            always) use_color=1 ;;
+                            never) use_color=0 ;;
+                            *) [ -t 2 ] && use_color=1 ;;
+                        esac
+                        if [ "$use_color" = 1 ]; then
+                            printf '        \033[1m\033[92mKiln\033[0m Building locally. KILN=local is set. Result is not cached.\n' >&2
+                        else
+                            printf '        Kiln Building locally. KILN=local is set. Result is not cached.\n' >&2
+                        fi
+                    fi ;;
+            esac
+            break
+        fi
+        PATH=$rest KILN_CARGO=$next exec "$here/kiln" cargo "$@"
+    fi
+    at=${at%/*}
+done
+PATH=$rest exec "$next" "$@"

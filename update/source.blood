@@ -1,0 +1,583 @@
+namespace kiln.update
+
+/// Maximum HTTP redirects followed for a single release request.
+/// Measured: GitHub release asset downloads take 1 redirect (`github.com` -> `objects.githubusercontent.com`);
+/// 5 bounds redirect chains and loops well above real release traffic.
+pub const MAX_REDIRECTS: u64 = 5
+
+/// Maximum bytes accepted from a GitHub Releases API response.
+/// Measured: a release with 3 assets is ~4 KiB; 1 MiB leaves >250x headroom while bounding memory.
+pub const MAX_API_JSON_BYTES: u64 = 1_048_576
+
+/// Stall detection thresholds for curl (`--speed-limit` / `--speed-time`): replaces a fixed
+/// wall-clock `--max-time` cap (which killed healthy 5 MB downloads slower than ~42 KB/s) so any
+/// slow but moving transfer finishes while a stuck transfer aborts cleanly. 30 s matches curl's
+/// standard window and exceeds TCP 4-retransmit recovery (~15 s) and real GitHub API/CDN TTFB.
+pub const DOWNLOAD_SPEED_LIMIT_BPS: u64 = 1_024
+pub const DOWNLOAD_SPEED_TIME_SECS: u64 = 30
+
+/// Production GitHub Releases API base URL for `SolenesInc/kiln`.
+pub const GITHUB_RELEASES_API: str = "https://api.github.com/repos/SolenesInc/kiln/releases"
+
+/// Validated `--from` source location.
+@derive(Eq, Show)
+pub enum FromTarget {
+    Https { archive_url: str, sums_url: str, asset_name: str }
+    File { archive_path: str, sums_path: str, asset_name: str }
+}
+
+/// Validated GitHub release response (resolved once; archive and sums belong to the same release).
+@derive(Eq, Show)
+pub struct ResolvedRelease {
+    pub version: str
+    pub archive_url: str
+    pub sums_url: str
+}
+
+/// Rejects control characters, whitespace, NUL, and fragments in any URL.
+fn check_url_chars(raw: str) fails { UpdateError } {
+    if raw.is_empty() { fail UpdateError { why: "URL cannot be empty" } }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b == 127 {
+            fail UpdateError { why: "URL contains whitespace or control characters" }
+        }
+        if b == '#' {
+            fail UpdateError { why: "URL fragments (#...) are not allowed" }
+        }
+    }
+}
+
+/// Extracts the ASCII lowercase host (without port) from an `https://` URL, rejecting missing hosts,
+/// embedded credentials (`user:pass@`), non-HTTPS schemes, and malformed authority sections.
+pub fn parse_https_host(url: str) -> str fails { UpdateError } {
+    check_url_chars(url)?
+    let lower_scheme = if url.len() >= 8 { kiln.wire.ascii_lower(url[0..8].clone()) } else { "" }
+    if lower_scheme != "https://" {
+        if url.len() >= 7 && kiln.wire.ascii_lower(url[0..7].clone()) == "http://" {
+            fail UpdateError { why: "Plain HTTP URLs are refused. Use https:// or file:///." }
+        }
+        fail UpdateError { why: "Unsupported URL scheme. Use https:// or file:///." }
+    }
+    let rest = url[8..url.len()].clone()
+    let auth_end = rest.len()
+    if (try rest.find("/")).ok() is .Some(i) { auth_end = std.num.min(auth_end, i) }
+    if (try rest.find("?")).ok() is .Some(i) { auth_end = std.num.min(auth_end, i) }
+    let authority = rest[0..auth_end].clone()
+    if authority.is_empty() {
+        fail UpdateError { why: "HTTPS URL is missing a host name" }
+    }
+    if authority.contains("@") {
+        fail UpdateError { why: "Credentials in URLs are not allowed" }
+    }
+    let host_part = if authority.starts_with("[") {
+        let .Some(close) = (try authority.find("]")).ok() else {
+            fail UpdateError { why: "Malformed IPv6 host in HTTPS URL" }
+        }
+        let tail = authority[close + 1..authority.len()].clone()
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { fail UpdateError { why: "Malformed port in HTTPS URL" } }
+            validate_port(tail[1..tail.len()].clone())?
+        }
+        authority[1..close].clone()
+    } else if (try authority.find(":")).ok() is .Some(colon) {
+        validate_port(authority[colon + 1..authority.len()].clone())?
+        authority[0..colon].clone()
+    } else {
+        authority.clone()
+    }
+    if host_part.is_empty() {
+        fail UpdateError { why: "HTTPS URL is missing a host name" }
+    }
+    kiln.wire.ascii_lower(host_part)
+}
+
+fn validate_port(port_str: str) fails { UpdateError } {
+    if port_str.is_empty() { fail UpdateError { why: "Empty port in HTTPS URL" } }
+    let p = try { std.num.parse_u64(port_str)? } catch { _ => fail UpdateError { why: "Invalid port in HTTPS URL" } }
+    if p == 0 || p > 65535 { fail UpdateError { why: "Invalid port in HTTPS URL" } }
+}
+
+/// Hosts allowed when fetching releases and redirects from the GitHub origin (`SolenesInc/kiln`).
+pub fn is_allowed_github_host(host: str) -> bool {
+    let h = kiln.wire.ascii_lower(host)
+    h == "api.github.com"
+        || h == "github.com"
+        || h == "objects.githubusercontent.com"
+        || h == "release-assets.githubusercontent.com"
+        || h == "github-releases.githubusercontent.com"
+}
+
+fn validate_https_url(url: str, github_only: bool) fails { UpdateError } {
+    let host = parse_https_host(url)?
+    if github_only && !is_allowed_github_host(host) {
+        fail UpdateError { why: "Refused untrusted release host" }
+    }
+}
+
+/// Resolves an HTTP `Location` header against `base_url` and validates that the next hop stays
+/// strictly on `https://`, carries no embedded credentials, and obeys `github_only`.
+pub fn resolve_redirect_url(base_url: str, location: str, github_only: bool) -> str fails { UpdateError } {
+    let loc = location.trim()
+    if loc.is_empty() { fail UpdateError { why: "Unsafe redirect (empty Location header)" } }
+    check_url_chars(loc)?
+    let resolved = if loc.starts_with("//") {
+        fail UpdateError { why: "Unsafe redirect (protocol-relative Location)" }
+    } else if loc.starts_with("/") {
+        let rest = base_url[8..base_url.len()]
+        let auth_end = rest.len()
+        if (try rest.find("/")).ok() is .Some(i) { auth_end = std.num.min(auth_end, i) }
+        if (try rest.find("?")).ok() is .Some(i) { auth_end = std.num.min(auth_end, i) }
+        "https://${rest[0..auth_end]}$loc"
+    } else if (try loc.find("://")).ok().is_some() {
+        loc.clone()
+    } else {
+        fail UpdateError { why: "Unsafe redirect (unsupported relative Location)" }
+    }
+    let host = try { parse_https_host(resolved)? } catch {
+        UpdateError { .. } => fail UpdateError { why: "Unsafe redirect (must remain HTTPS without credentials)" }
+    }
+    if github_only && !is_allowed_github_host(host) {
+        fail UpdateError { why: "Unsafe redirect (untrusted host)" }
+    }
+    resolved
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Rejects control bytes (`< 32` or `127`) and malformed `%` escapes while decoding a `file:///` path.
+fn percent_decode_path(raw: str) -> str fails { UpdateError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= raw.len() { fail UpdateError { why: "Malformed percent-encoding in file URL" } }
+            let .Some(hi) = hex_nibble(raw.byte(i + 1)) else { fail UpdateError { why: "Malformed percent-encoding in file URL" } }
+            let .Some(lo) = hex_nibble(raw.byte(i + 2)) else { fail UpdateError { why: "Malformed percent-encoding in file URL" } }
+            let decoded = (hi << 4) | lo
+            if decoded < 32 || decoded == 127 { fail UpdateError { why: "Control character in file URL" } }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { _ => fail UpdateError { why: "Non-UTF-8 path in file URL" } }
+}
+
+/// Parses an absolute `file:///...` URL into a local filesystem path.
+pub fn parse_file_url(url: str) -> str fails { UpdateError } {
+    check_url_chars(url)?
+    let lower = if url.len() >= 7 { kiln.wire.ascii_lower(url[0..7].clone()) } else { "" }
+    if lower != "file://" {
+        fail UpdateError { why: "Unsupported URL scheme. Use https:// or file:///." }
+    }
+    let rest = url[7..url.len()].clone()
+    if (try rest.find("?")).ok().is_some() {
+        fail UpdateError { why: "file:// URLs cannot include query strings" }
+    }
+    if !rest.starts_with("/") {
+        fail UpdateError { why: "file:// URL must be an absolute path starting with file:///" }
+    }
+    let decoded = percent_decode_path(rest)?
+    if !decoded.starts_with("/") || decoded.ends_with("/") {
+        fail UpdateError { why: "file:// URL must name an archive file" }
+    }
+    decoded
+}
+
+/// Validates `--from URL` at entry (before any writes) and derives the adjacent `SHA256SUMS` location.
+pub fn parse_from_url(url: str, platform: Platform) -> FromTarget fails { UpdateError } {
+    check_url_chars(url)?
+    let want_asset = platform.asset_name()
+    let lower7 = if url.len() >= 7 { kiln.wire.ascii_lower(url[0..7].clone()) } else { "" }
+    let lower8 = if url.len() >= 8 { kiln.wire.ascii_lower(url[0..8].clone()) } else { "" }
+
+    if lower7 == "file://" {
+        let path = parse_file_url(url)?
+        let slash = find_last_slash(path)
+        let leaf = path[slash + 1..path.len()].clone()
+        check_asset_name(leaf, platform)?
+        let dir = if slash == 0 { "/" } else { path[0..slash].clone() }
+        let sums = if dir == "/" { "/SHA256SUMS" } else { "$dir/SHA256SUMS" }
+        return .File { archive_path: path, sums_path: sums, asset_name: want_asset }
+    }
+    if lower8 == "https://" {
+        validate_https_url(url, false)?
+        let q_pos = (try url.find("?")).ok()
+        let path_part = match q_pos {
+            .Some(q) => url[0..q]
+            .None => url
+        }
+        let query_part = match q_pos {
+            .Some(q) => url[q..url.len()]
+            .None => ""
+        }
+        let after_scheme = path_part[8..path_part.len()]
+        let .Some(first_slash) = (try after_scheme.find("/")).ok() else {
+            fail UpdateError { why: "--from URL must name a release archive file" }
+        }
+        let slash_in_url = 8 + first_slash
+        let last_slash = find_last_slash(path_part)
+        if last_slash < slash_in_url || last_slash + 1 >= path_part.len() {
+            fail UpdateError { why: "--from URL must name a release archive file" }
+        }
+        let leaf = path_part[last_slash + 1..path_part.len()].clone()
+        check_asset_name(leaf, platform)?
+        let sums_url = "${path_part[0..last_slash + 1]}SHA256SUMS$query_part"
+        return .Https { archive_url: url.clone(), sums_url, asset_name: want_asset }
+    }
+    if lower7 == "http://" {
+        fail UpdateError { why: "Plain HTTP URLs are refused. Use https:// or file:///." }
+    }
+    fail UpdateError { why: "Unsupported --from scheme. Use https:// or file:///." }
+}
+
+fn find_last_slash(s: str) -> u64 {
+    let last: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { last = i }
+    }
+    last
+}
+
+fn check_asset_name(leaf: str, platform: Platform) fails { UpdateError } {
+    let want = platform.asset_name()
+    if leaf != want {
+        if leaf == "kiln-linux-x86_64.tar.gz" || leaf == "kiln-macos-arm64.tar.gz" {
+            fail UpdateError { why: "Wrong platform archive: got $leaf, expected $want for ${platform.os_name()}/${platform.arch_name()}" }
+        }
+        fail UpdateError { why: "Archive filename must be $want for ${platform.os_name()}/${platform.arch_name()}" }
+    }
+}
+
+/// Validates a `--from` URL syntax at CLI parse time (without knowing host platform yet).
+pub fn validate_from_syntax(url: str) fails { UpdateError } {
+    check_url_chars(url)?
+    let lower7 = if url.len() >= 7 { kiln.wire.ascii_lower(url[0..7].clone()) } else { "" }
+    let lower8 = if url.len() >= 8 { kiln.wire.ascii_lower(url[0..8].clone()) } else { "" }
+    if lower7 == "file://" {
+        let _ = parse_file_url(url)?
+        return
+    }
+    if lower8 == "https://" {
+        validate_https_url(url, false)?
+        return
+    }
+    if lower7 == "http://" {
+        fail UpdateError { why: "Plain HTTP URLs are refused. Use https:// or file:///." }
+    }
+    fail UpdateError { why: "Unsupported --from scheme. Use https:// or file:///." }
+}
+
+/// Escapes a string for a quoted `curl --config` value (`\` and `"`).
+fn escape_curl_config_value(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Builds a minimal clean environment for `curl` that blocks `~/.curlrc`, `~/.netrc`, and all
+/// kiln/GitHub credential variables while preserving standard proxy and CA trust variables.
+fn curl_env(empty_home: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+        "HOME=$empty_home"
+        "CURL_HOME=$empty_home"
+        "XDG_CONFIG_HOME=$empty_home"
+    ]
+    for name in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() { env.push("$name=$v") }
+        }
+    }
+    let ca = std.sys.Env.var("CURL_CA_BUNDLE") ?? ""
+    let ssl_ca = std.sys.Env.var("SSL_CERT_FILE") ?? ""
+    if !ca.is_empty() {
+        env.push("CURL_CA_BUNDLE=$ca")
+    } else if !ssl_ca.is_empty() {
+        // Forwarding SSL_CERT_FILE into CURL_CA_BUNDLE ensures both Linux OpenSSL and macOS
+        // LibreSSL/SecureTransport verify certificates against the configured CA bundle.
+        env.push("CURL_CA_BUNDLE=$ssl_ca")
+    }
+    env
+}
+
+/// Parses HTTP status code and optional `Location` header from curl's `-D` header dump file.
+fn parse_response_headers(raw: str) -> (u16, Option<str>) {
+    let status: u16 = 0
+    let location: Option<str> = .None
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("HTTP/") {
+            let parts = trimmed.split(" ")
+            let idx: u64 = 1
+            while idx < parts.len() && parts[idx].is_empty() { idx += 1 }
+            if idx < parts.len() {
+                if (try std.num.parse_u64(parts[idx])).ok() is .Some(code) {
+                    if code <= 999 {
+                        status = code.to_u16()
+                        location = .None
+                    }
+                }
+            }
+            continue
+        }
+        if (try trimmed.find(":")).ok() is .Some(colon) {
+            let name = kiln.wire.ascii_lower(trimmed[0..colon].trim())
+            if name == "location" {
+                location = .Some(trimmed[colon + 1..trimmed.len()].trim().clone())
+            }
+        }
+    }
+    (status, location)
+}
+
+/// Maps a curl exit code and stderr output into a clean user-facing reason without echoing URLs.
+pub fn describe_curl_failure(code: u8, stderr: str) -> str {
+    if code == 28 {
+        if stderr.contains("Operation too slow") {
+            return "download stalled (below $DOWNLOAD_SPEED_LIMIT_BPS bytes/s for $DOWNLOAD_SPEED_TIME_SECS s)"
+        }
+        return "connection timed out"
+    }
+    match code {
+        1 => "unsupported protocol or scheme"
+        3 => "malformed URL"
+        5 => "could not resolve proxy host"
+        6 => "could not resolve host"
+        7 => "could not connect to server"
+        22 => "server returned an HTTP error"
+        35 | 51 | 58 | 60 | 77 => "TLS certificate verification failed"
+        47 => "too many redirects"
+        63 => "download exceeded maximum allowed size"
+        _ => "download failed (curl exit $code)"
+    }
+}
+
+/// Formats a non-2xx HTTP status into a clear user-facing error. For GitHub API requests, HTTP 403
+/// and 429 explain the hourly unauthenticated request limit and suggest trying again later or `--from`.
+pub fn describe_http_error(status: u16, label: str, is_github_api: bool) -> str {
+    if is_github_api && (status == 403 || status == 429) {
+        return "GitHub API request limit reached (HTTP $status): the hourly limit for requests without an account is used up. Try again later or install from a release archive with kiln update --from URL"
+    }
+    if status == 404 {
+        return "Could not find $label (HTTP 404)"
+    }
+    "Could not download $label (HTTP $status)"
+}
+
+/// Downloads `initial_url` to `out_path` via `curl` over HTTPS only, following at most `MAX_REDIRECTS`
+/// hops and validating every redirect target BEFORE connecting. Never passes URLs in `argv`, never
+/// reads `.curlrc` or `.netrc`, never attaches credentials, and never echoes URLs or query strings
+/// in error messages.
+priv fn https_download(
+    initial_url: str
+    out_path: str
+    stage_dir: str
+    max_bytes: u64
+    github_only: bool
+    api_headers: bool
+    label: str
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    validate_https_url(initial_url, github_only)?
+    let empty_home = "$stage_dir/curl-home"
+    if !((try std.sys.Fs.exists(empty_home)).ok() ?? false) {
+        try { std.sys.Fs.create_dir_mode(empty_home, 448)? } catch {
+            std.sys.IoError { .. } => fail UpdateError { why: "Could not prepare download scratch directory" }
+        }
+    }
+
+    let env = curl_env(empty_home)
+    let cur_url = initial_url.clone()
+    let hops: u64 = 0
+
+    loop {
+        let cfg_path = "$stage_dir/curl-$hops.cfg"
+        let hdr_path = "$stage_dir/curl-$hops.hdr"
+        let _ = remove_if_present(cfg_path)
+        let _ = remove_if_present(hdr_path)
+        let _ = remove_if_present(out_path)
+        defer {
+            let _ = remove_if_present(cfg_path)
+            let _ = remove_if_present(hdr_path)
+        }
+
+        // Write URL and headers into a 0600 config file inside the 0700 staging dir so signed URLs
+        // never appear in process argv (`ps` / `/proc/<pid>/cmdline`).
+        let cfg = std.bytes.Bytes.new()
+        cfg.push_str("url = \"${escape_curl_config_value(cur_url)}\"\n")
+        cfg.push_str("user-agent = \"kiln/${kiln.version.current()}\"\n")
+        if api_headers {
+            cfg.push_str("header = \"Accept: application/vnd.github+json\"\n")
+            cfg.push_str("header = \"X-GitHub-Api-Version: 2022-11-28\"\n")
+        }
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cfg_path), .CreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, cfg)?
+        } catch {
+            _ => fail UpdateError { why: "Could not write download request configuration" }
+        }
+
+        let c = std.sys.command("curl")
+        // `-q` MUST be the first argument so curl ignores `~/.curlrc` and `$CURL_HOME/.curlrc`.
+        // `--max-redirs 0` returns 3xx to kiln so every redirect hop is validated before connecting.
+        // `--connect-timeout 15`: TLS handshakes to GitHub complete in < 1 s on healthy links
+        // (15 s bounds stalled TCP/TLS setup).
+        // `--speed-limit 1024 --speed-time 30`: lets slow healthy links finish regardless of total
+        // transfer duration while aborting stalled connections.
+        c.args = [
+            "-q"
+            "--silent"
+            "--show-error"
+            "--globoff"
+            "--proto", "=https"
+            "--proto-redir", "=https"
+            "--max-redirs", "0"
+            "--connect-timeout", "15"
+            "--speed-limit", "$DOWNLOAD_SPEED_LIMIT_BPS"
+            "--speed-time", "$DOWNLOAD_SPEED_TIME_SECS"
+            "--max-filesize", "$max_bytes"
+            "--dump-header", hdr_path.clone()
+            "--output", out_path.clone()
+            "--config", cfg_path.clone()
+        ]
+        c.cwd = "/"
+        c.env = .Some(env.clone())
+
+        let res = try { std.sys.Process.run_status(c)? } catch {
+            _ => fail UpdateError { why: "Could not run curl to download $label" }
+        }
+        let exit_code: u8 = match res.status {
+            .Code { code } => code
+            .Signal { number } => fail UpdateError { why: "Download of $label was interrupted (signal $number)" }
+            .Unknown => fail UpdateError { why: "Download of $label failed unexpectedly" }
+        }
+        if exit_code != 0 {
+            let _ = remove_if_present(out_path)
+            fail UpdateError { why: "Could not download $label (${describe_curl_failure(exit_code, res.stderr)})" }
+        }
+
+        let hdr_text = (try std.sys.Fs.read_text(hdr_path)).ok() ?? ""
+        let (status, loc_opt) = parse_response_headers(hdr_text)
+
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            let _ = remove_if_present(out_path)
+            if hops >= MAX_REDIRECTS {
+                fail UpdateError { why: "Unsafe redirect while downloading $label (too many redirects)" }
+            }
+            let .Some(loc) = loc_opt else {
+                fail UpdateError { why: "Unsafe redirect while downloading $label (missing Location header)" }
+            }
+            cur_url = resolve_redirect_url(cur_url, loc, github_only)?
+            hops += 1
+            continue
+        }
+
+        if status < 200 || status >= 300 {
+            let _ = remove_if_present(out_path)
+            fail UpdateError { why: describe_http_error(status, label, api_headers) }
+        }
+
+        let st = try { std.sys.Fs.stat(out_path)? } catch {
+            _ => fail UpdateError { why: "Download of $label produced no file" }
+        }
+        if st.len > max_bytes {
+            let _ = remove_if_present(out_path)
+            fail UpdateError { why: "Downloaded $label exceeded maximum allowed size" }
+        }
+        return
+    }
+}
+
+@derive(std.Json, Eq, Show)
+struct ApiAsset {
+    name: str
+    browser_download_url: str
+}
+
+@derive(std.Json, Eq, Show)
+struct ApiRelease {
+    tag_name: str
+    draft: bool = false
+    prerelease: bool = false
+    assets: Vec<ApiAsset>
+}
+
+/// Parses a GitHub Releases API JSON response once, ensuring it is a published stable release
+/// containing exactly one matching platform archive and one `SHA256SUMS` asset on trusted HTTPS hosts.
+pub fn parse_github_release(raw: [u8], platform: Platform, expected_version: Option<str>) -> ResolvedRelease fails { UpdateError } {
+    if raw.is_empty() { fail UpdateError { why: "Release metadata response was empty" } }
+    if raw.len() > MAX_API_JSON_BYTES { fail UpdateError { why: "Release metadata response was too large" } }
+    let rel = try { std.json.decode_bytes<ApiRelease>(raw)? } catch {
+        _ => fail UpdateError { why: "Release metadata response was malformed" }
+    }
+    if rel.draft { fail UpdateError { why: "Refused unpublished draft release" } }
+    if rel.prerelease { fail UpdateError { why: "Refused pre-release build" } }
+    if !rel.tag_name.starts_with("v") {
+        fail UpdateError { why: "Release tag must start with 'v'" }
+    }
+    let ver_str = rel.tag_name[1..rel.tag_name.len()].clone()
+    let .Some(parsed_ver) = kiln.version.parse_stable(ver_str) else {
+        fail UpdateError { why: "Release tag is not a valid stable version" }
+    }
+    if expected_version is .Some(want) {
+        if parsed_ver.text() != want {
+            fail UpdateError { why: "Release tag ${rel.tag_name} does not match requested version $want" }
+        }
+    }
+
+    let want_asset = platform.asset_name()
+    let archive_url: Option<str> = .None
+    let sums_url: Option<str> = .None
+    for asset in rel.assets {
+        if asset.name == want_asset {
+            if archive_url.is_some() { fail UpdateError { why: "Release lists duplicate $want_asset assets" } }
+            validate_https_url(asset.browser_download_url, true)?
+            archive_url = .Some(asset.browser_download_url.clone())
+        } else if asset.name == "SHA256SUMS" {
+            if sums_url.is_some() { fail UpdateError { why: "Release lists duplicate SHA256SUMS assets" } }
+            validate_https_url(asset.browser_download_url, true)?
+            sums_url = .Some(asset.browser_download_url.clone())
+        }
+    }
+    let .Some(a_url) = archive_url else {
+        fail UpdateError { why: "Release ${parsed_ver.text()} is missing $want_asset" }
+    }
+    let .Some(s_url) = sums_url else {
+        fail UpdateError { why: "Release ${parsed_ver.text()} is missing SHA256SUMS" }
+    }
+    ResolvedRelease { version: parsed_ver.text(), archive_url: a_url, sums_url: s_url }
+}
+
+/// Resolves the latest stable release from GitHub once and returns its version and asset URLs.
+pub fn resolve_github_latest(platform: Platform, stage_dir: str) -> ResolvedRelease needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let api_file = "$stage_dir/release-api.json"
+    https_download("$GITHUB_RELEASES_API/latest", api_file, stage_dir, MAX_API_JSON_BYTES, true, true, "latest release metadata")?
+    let raw = try { std.sys.Fs.read(api_file)? } catch {
+        _ => fail UpdateError { why: "Could not read downloaded release metadata" }
+    }
+    parse_github_release(raw, platform, .None)?
+}
+
+/// Resolves one explicit stable release version `X.Y.Z` from GitHub once.
+pub fn resolve_github_version(version: str, platform: Platform, stage_dir: str) -> ResolvedRelease needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let api_file = "$stage_dir/release-api.json"
+    https_download("$GITHUB_RELEASES_API/tags/v$version", api_file, stage_dir, MAX_API_JSON_BYTES, true, true, "release v$version metadata")?
+    let raw = try { std.sys.Fs.read(api_file)? } catch {
+        _ => fail UpdateError { why: "Could not read downloaded release metadata" }
+    }
+    parse_github_release(raw, platform, .Some(version.clone()))?
+}

@@ -1,0 +1,434 @@
+namespace kiln.worker
+
+/// Coordinates concurrent external `[[fetch]]` downloads within one worker so two builds
+/// needing the same cached asset never race on staging or duplicate downloads.
+pub struct FetchLocks {
+    active: Set<str>
+}
+
+pub fn FetchLocks.new() -> FetchLocks { FetchLocks { active: Set.new() } }
+
+/// 40 symlink hops (POSIX `SYMLOOP_MAX` on Linux) when resolving chained symlinks inside an unpacked archive.
+const MAX_SYMLINK_HOPS: u64 = 40
+
+/// 100 ms poll while waiting on another build's in-flight download in `FetchLocks`, matching
+/// `run_cmd_until`'s 200 ms `stop()` cadence so preempted builds wake promptly.
+const FETCH_WAIT_MS: i64 = 100
+
+@derive(Copy, Eq, Show)
+enum ArchiveKind { Plain, Tar, TarGz, TarXz }
+
+fn url_path_only(url: str) -> str {
+    let end = url.len()
+    if (try url.find("?")).ok() is .Some(q) { end = std.num.min(end, q) }
+    if (try url.find("#")).ok() is .Some(h) { end = std.num.min(end, h) }
+    url[0..end].clone()
+}
+
+fn archive_kind_of(url: str) -> ArchiveKind {
+    let p = kiln.wire.ascii_lower(url_path_only(url))
+    if p.ends_with(".tar.gz") || p.ends_with(".tgz") { .TarGz }
+    else if p.ends_with(".tar.xz") { .TarXz }
+    else if p.ends_with(".tar") { .Tar }
+    else { .Plain }
+}
+
+/// Ensures owner read/write/execute permissions on `dir` so read-only (`0555`/`0000`) directories
+/// extracted from tarballs can always be inspected and cleaned up without leaking `.tmp-*` trees.
+fn make_owner_accessible(dir: str) needs { std.sys.Process } {
+    let c = std.sys.command("chmod")
+    c.args = ["-R", "u+rwX", "--", dir.clone()]
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+/// Removes abandoned `.tmp-*` fetch staging entries left behind by a previous killed worker run.
+pub fn clean_fetch_temps(folder: str) needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$folder/fetches"
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if e.name.starts_with(".tmp-") {
+            let full = "$dir/${e.name}"
+            make_owner_accessible(full)
+            let _ = try std.sys.Fs.remove_tree(full)
+        }
+    }
+}
+
+fn split_nonempty_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// Checks whether a relative link target starting from a file at `parent_depth` directories below the
+/// unpack root stays strictly inside the unpack root (never crossing above depth 0).
+fn link_escapes_root(parent_depth: u64, link_target: str) -> bool {
+    let depth = parent_depth
+    for seg in link_target.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if depth == 0 { return true }
+            depth -= 1
+        } else {
+            depth += 1
+        }
+    }
+    false
+}
+
+fn validate_tar_entry(entry: kiln.archive.TarEntry, strip_components: u64) fails { kiln.wire.Refused } {
+    let raw_path = entry.path
+    let raw_link = entry.link
+    let typeflag = entry.typeflag
+    // Reject device nodes, FIFOs, and any non-(file|dir|symlink|hardlink) type BEFORE strip_components.
+    let is_reg = typeflag == 0 || typeflag == '0'
+    let is_hard = typeflag == '1'
+    let is_sym = typeflag == '2'
+    let is_dir = typeflag == '5'
+    if !(is_reg || is_hard || is_sym || is_dir) {
+        fail kiln.wire.Refused { why: "tar entry $raw_path has forbidden type ($typeflag)" }
+    }
+    if raw_path.is_empty() || raw_path.contains("\0") {
+        fail kiln.wire.Refused { why: "tar entry has an empty or invalid path" }
+    }
+    if raw_path.starts_with("/") {
+        fail kiln.wire.Refused { why: "tar entry $raw_path uses an absolute path" }
+    }
+    let parts = split_nonempty_parts(raw_path)
+    for part in parts {
+        if part == ".." {
+            fail kiln.wire.Refused { why: "tar entry $raw_path contains '..'" }
+        }
+    }
+    // GNU tar skips entries with <= strip_components raw path components.
+    if parts.len() <= strip_components { return }
+    let stripped = parts.slice(strip_components, parts.len())
+    let clean: Vec<str> = []
+    for part in stripped {
+        if part != "." { clean.push(part.clone()) }
+    }
+    if is_sym {
+        if clean.is_empty() { fail kiln.wire.Refused { why: "tar symlink $raw_path targets unpack root" } }
+        if raw_link.is_empty() || raw_link.contains("\0") || raw_link.starts_with("/") {
+            fail kiln.wire.Refused { why: "tar symlink $raw_path -> $raw_link uses an absolute or invalid target" }
+        }
+        let parent_depth = clean.len() - 1
+        if link_escapes_root(parent_depth, raw_link) {
+            fail kiln.wire.Refused { why: "tar symlink $raw_path -> $raw_link escapes the unpack folder" }
+        }
+    }
+    if is_hard {
+        if clean.is_empty() { fail kiln.wire.Refused { why: "tar hardlink $raw_path targets unpack root" } }
+        if raw_link.is_empty() || raw_link.contains("\0") || raw_link.starts_with("/") {
+            fail kiln.wire.Refused { why: "tar hardlink $raw_path -> $raw_link uses an absolute or invalid target" }
+        }
+        let link_parts = split_nonempty_parts(raw_link)
+        for part in link_parts {
+            if part == ".." {
+                fail kiln.wire.Refused { why: "tar hardlink $raw_path -> $raw_link contains '..'" }
+            }
+        }
+        if link_parts.len() <= strip_components {
+            fail kiln.wire.Refused { why: "tar hardlink $raw_path -> $raw_link escapes after strip_components" }
+        }
+    }
+}
+
+/// Inspects an uncompressed `.tar` file's raw 512-byte headers via `kiln.archive.walk_tar`
+/// BEFORE extraction, rejecting absolute paths, `..`, devices/FIFOs, header/payload desyncs,
+/// and symlinks or hardlinks whose target escapes the unpack directory.
+pub fn inspect_tar_file(tar_path: str, strip_components: u64) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    kiln.archive.walk_tar(tar_path, { entry => validate_tar_entry(entry, strip_components)? })?
+}
+
+/// Resolves a symlink target component-by-component inside `unpack_real` (following intermediate
+/// symlinks up to `MAX_SYMLINK_HOPS`), rejecting any step that escapes `unpack_real`, uses an
+/// absolute link, or loops — even when the final target does not exist (dangling chained symlinks).
+fn verify_symlink_inside(unpack_real: str, start_parts: Vec<str>, link_target: str) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    if link_target.is_empty() || link_target.starts_with("/") {
+        fail kiln.wire.Refused { why: "unpacked symlink uses an absolute or empty target" }
+    }
+    let cur = start_parts.clone()
+    let pending: Vec<str> = []
+    for seg in link_target.split("/") {
+        if !seg.is_empty() && seg != "." { pending.push(seg.clone()) }
+    }
+    let hops: u64 = 0
+    let idx: u64 = 0
+    while idx < pending.len() {
+        let seg = pending[idx].clone()
+        idx += 1
+        if seg == ".." {
+            if cur.is_empty() {
+                fail kiln.wire.Refused { why: "unpacked symlink escapes unpack folder" }
+            }
+            let _ = try cur.pop()
+            continue
+        }
+        cur.push(seg)
+        let candidate = if cur.is_empty() { unpack_real.clone() } else { "$unpack_real/${std.text.join(cur, "/")}" }
+        if (try std.sys.Fs.lstat(candidate)).ok() is .Some(st) {
+            if st.kind == .Symlink {
+                hops += 1
+                if hops > MAX_SYMLINK_HOPS {
+                    fail kiln.wire.Refused { why: "unpacked symlink loop exceeded $MAX_SYMLINK_HOPS hops" }
+                }
+                let next_target = std.sys.Fs.read_link(candidate)?
+                if next_target.is_empty() || next_target.starts_with("/") {
+                    fail kiln.wire.Refused { why: "unpacked symlink chain targets absolute path $next_target" }
+                }
+                let _ = try cur.pop()
+                let next_pending: Vec<str> = []
+                for ns in next_target.split("/") {
+                    if !ns.is_empty() && ns != "." { next_pending.push(ns.clone()) }
+                }
+                for rem in idx..pending.len() { next_pending.push(pending[rem].clone()) }
+                pending = next_pending
+                idx = 0
+            }
+        }
+    }
+}
+
+/// Walks an extracted archive tree: removes any macOS AppleDouble `._*` regular files, rejects
+/// non-(file|dir|symlink) entries, and verifies every symlink (including dangling chained symlinks)
+/// stays strictly inside `unpack_real`.
+fn verify_unpacked_tree(unpack_real: str, rel_parts: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    let cur_dir = if rel_parts.is_empty() { unpack_real.clone() } else { "$unpack_real/${std.text.join(rel_parts, "/")}" }
+    for e in std.sys.Fs.list(cur_dir)? {
+        let full = "$cur_dir/${e.name}"
+        let at = std.sys.Fs.lstat(full)?
+        if at.kind == .File {
+            if e.name.starts_with("._") {
+                std.sys.Fs.remove(full)?
+            }
+        } else if at.kind == .Dir {
+            let next_parts = rel_parts.clone()
+            next_parts.push(e.name.clone())
+            verify_unpacked_tree(unpack_real, next_parts)?
+        } else if at.kind == .Symlink {
+            let target = std.sys.Fs.read_link(full)?
+            verify_symlink_inside(unpack_real, rel_parts, target)?
+        } else {
+            fail kiln.wire.Refused { why: "unpacked entry $full has forbidden file type" }
+        }
+    }
+}
+
+fn decompress_to_tar(kind: ArchiveKind, src: str, dst: str, log: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let prog = match kind { .TarGz => "gzip", .TarXz => "xz", _ => return .Done }
+    let c = std.sys.command(prog)
+    c.args = ["-dc", "--", src.clone()]
+    c.cwd = "/"
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let rc = run_cmd_until(c, dst, log, stop)?
+    let .Some(code) = rc else { return .Stopped }
+    if code != 0 {
+        let why = last_line((try std.sys.Fs.read_text(log)).ok() ?? "")
+        return .Broken("failed to decompress fetch archive ($prog exit $code): $why")
+    }
+    .Done
+}
+
+fn extract_tar_file(tar_path: str, dest_dir: str, strip_components: u64, log: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let c = std.sys.command("tar")
+    let args: Vec<str> = ["--no-same-owner", "--no-same-permissions", "--exclude=._*"]
+    if strip_components > 0 {
+        args.push("--strip-components=$strip_components")
+    }
+    args.push("-xf")
+    args.push(tar_path.clone())
+    args.push("-C")
+    args.push(dest_dir.clone())
+    c.args = args
+    c.cwd = "/"
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let rc = run_cmd_until(c, log, log, stop)?
+    let .Some(code) = rc else { return .Stopped }
+    if code != 0 {
+        let why = last_line((try std.sys.Fs.read_text(log)).ok() ?? "")
+        return .Broken("failed to extract fetch archive (tar exit $code): $why")
+    }
+    .Done
+}
+
+fn curl_download(url: str, allow_http: bool, out_path: str, log_path: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let proto = if allow_http && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        "=http,https"
+    } else {
+        "=https"
+    }
+    let c = std.sys.command("curl")
+    // `--retry 3 --max-time 120`: specified for prebuilt archive fetches (13-22 MB GitHub release assets
+    // download in 1-5 s on healthy links; 120 s bounds hung transfers across retries). `-g` disables URL globbing.
+    c.args = [
+        "-fsSLg"
+        "--retry", "3"
+        "--max-time", "120"
+        "--proto", proto.clone()
+        "--proto-redir", proto
+        "--output", out_path.clone()
+        "--", url.clone()
+    ]
+    c.cwd = "/"
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let rc = run_cmd_until(c, log_path, log_path, stop)?
+    let .Some(code) = rc else { return .Stopped }
+    if code != 0 {
+        let why = last_line((try std.sys.Fs.read_text(log_path)).ok() ?? "")
+        return .Broken("fetch $url failed (curl exit $code): $why")
+    }
+    .Done
+}
+
+fn fetch_cache_key(f: kiln.wire.Fetch, kind: ArchiveKind) -> str {
+    if kind == .Plain { "${f.sha256}-file" } else { "${f.sha256}-s${f.strip_components}" }
+}
+
+fn has_cached_fetch(cache_path: str, kind: ArchiveKind) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(cache_path)).ok() is .Some(st) {
+        if kind == .Plain { st.kind == .File } else { st.kind == .Dir }
+    } else {
+        false
+    }
+}
+
+/// Ensures one `Fetch` is present in `<worker_dir>/fetches/<key>` (`<sha256>-s<strip_components>`
+/// for archives or `<sha256>-file` for plain files), downloading, SHA-256-verifying, safely
+/// inspecting, and atomically committing on a cache miss. Never touches mtimes on cache hits so
+/// incremental cargo builds and link-kit pooling stay warm.
+pub fn ensure_fetch_entry(
+    folder: str
+    allow_http: bool
+    f: kiln.wire.Fetch
+    locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    stop: () -> bool from { stop }
+) -> (End, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fetches_dir = "$folder/fetches"
+    let kind = archive_kind_of(f.url)
+    let key = fetch_cache_key(f, kind)
+    let cache_path = "$fetches_dir/$key"
+    if has_cached_fetch(cache_path, kind) { return (.Done, cache_path) }
+    std.sys.Fs.make_dir_all(fetches_dir)?
+
+    // Serialize concurrent fetches of the same cache key inside this worker while still honoring stop().
+    loop {
+        if stop() { return (.Stopped, "") }
+        let acquired = std.sync.Shared.with_mutex(locks, { mut fl =>
+            if fl.active.contains(key) { false } else { let _ = fl.active.insert(key.clone()); true }
+        })
+        if acquired { break }
+        std.sys.Clock.sleep(std.time.millis(FETCH_WAIT_MS))
+    }
+    defer { std.sync.Shared.with_mutex(locks, { mut fl => let _ = fl.active.remove(key) }) }
+
+    // Re-check after acquiring slot in case another build just committed it.
+    if has_cached_fetch(cache_path, kind) { return (.Done, cache_path) }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("fetch")
+    let stage_root = "$fetches_dir/.tmp-$key-$pid-$nonce"
+    std.sys.Fs.make_dir_all(stage_root)?
+    defer {
+        make_owner_accessible(stage_root)
+        let _ = try std.sys.Fs.remove_tree(stage_root)
+    }
+
+    let dl_path = "$stage_root/download"
+    let curl_log = "$stage_root/curl.log"
+    let dl_end = curl_download(f.url, allow_http, dl_path, curl_log, stop)?
+    if dl_end != .Done { return (dl_end, "") }
+
+    let actual_sha = kiln.pieces.sha256_file(dl_path)?
+    if actual_sha != f.sha256 {
+        return (.Broken("fetch ${f.dest}: sha256 mismatch (expected ${f.sha256}, got $actual_sha)"), "")
+    }
+
+    if kind == .Plain {
+        std.sys.Fs.rename(dl_path, cache_path)?
+        return (.Done, cache_path)
+    }
+
+    let tar_path = if kind == .Tar {
+        dl_path.clone()
+    } else {
+        let out_tar = "$stage_root/archive.tar"
+        let decomp_log = "$stage_root/decompress.log"
+        let d_end = decompress_to_tar(kind, dl_path, out_tar, decomp_log, stop)?
+        if d_end != .Done { return (d_end, "") }
+        out_tar
+    }
+
+    try { inspect_tar_file(tar_path, f.strip_components)? } catch {
+        kiln.wire.Refused { why } => return (.Broken("fetch ${f.dest}: unsafe archive: $why"), "")
+        e => fail e
+    }
+
+    let unpack_dir = "$stage_root/unpacked"
+    std.sys.Fs.make_dir_all(unpack_dir)?
+    let tar_log = "$stage_root/tar.log"
+    let x_end = extract_tar_file(tar_path, unpack_dir, f.strip_components, tar_log, stop)?
+    if x_end != .Done { return (x_end, "") }
+    make_owner_accessible(unpack_dir)
+
+    let unpack_real = std.sys.Fs.resolve(unpack_dir)?
+    try { verify_unpacked_tree(unpack_real, [])? } catch {
+        kiln.wire.Refused { why } => return (.Broken("fetch ${f.dest}: unsafe archive: $why"), "")
+        e => fail e
+    }
+
+    std.sys.Fs.rename(unpack_dir, cache_path)?
+    (.Done, cache_path)
+}
+
+/// Fetches all active `[[fetch]]` entries of a request and prepares their mountpoints in `source`.
+pub fn fetch_external(
+    s: Setup
+    w: Work
+    home: str
+    source: str
+    locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    stop: () -> bool from { stop }
+) -> (End, Vec<Mount>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, kiln.wire.Refused } {
+    if w.request.fetches.is_empty() { return (.Done, []) }
+    let resolved: Vec<(str, str)> = []
+    for f in w.request.fetches {
+        let (end, cache_path) = ensure_fetch_entry(s.folder, s.allow_http_fetch, f, locks, stop)?
+        if end != .Done { return (end, []) }
+        resolved.push((f.dest.clone(), cache_path))
+    }
+    let mount_dests: Vec<str> = []
+    for (dest, _) in resolved { mount_dests.push(dest.clone()) }
+    // Record mountpoints before creating them so an interrupted build still cleans up next run.
+    std.sys.write_text("$home/fetch-mounts.json", std.json.encode(mount_dests))?
+
+    let mounts: Vec<Mount> = []
+    for (dest, cache_path) in resolved {
+        // Verify no existing ancestor of `dest` inside `source` is a symlink or file before creating mountpoints.
+        let at_i: u64 = 0
+        while (try dest.find_from("/", at_i)).ok() is .Some(slash) {
+            let prefix = dest[0..slash].clone()
+            if (try std.sys.Fs.lstat("$source/$prefix")).ok() is .Some(pst) {
+                if pst.kind != .Dir {
+                    fail kiln.wire.Refused { why: "fetch destination $dest crosses non-directory $prefix" }
+                }
+            }
+            at_i = slash + 1
+        }
+        let mp = "$source/$dest"
+        std.sys.Fs.remove_tree(mp)?
+        let cst = std.sys.Fs.lstat(cache_path)?
+        if cst.kind == .Dir {
+            std.sys.Fs.make_dir_all(mp)?
+        } else if cst.kind == .File {
+            std.sys.Fs.make_dir_all(std.path.parent(mp) ?? source)?
+            std.sys.write_text(mp, "")?
+        } else {
+            fail kiln.wire.Refused { why: "cached fetch $dest has unexpected file type" }
+        }
+        mounts.push(Mount { outside: cache_path.clone(), inside: "${w.request.root}/$dest" })
+    }
+    (.Done, mounts)
+}

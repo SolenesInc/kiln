@@ -1,0 +1,278 @@
+namespace kiln.client
+
+/// How cargo's output is shown. The worker always runs with `--color always` and
+/// `--message-format json-diagnostic-rendered-ansi` so every format shares one cache key.
+pub struct Output {
+    pub color: bool
+    pub quiet: bool
+    pub interactive: bool = false
+    pub format: kiln.cargo.MessageFormat = .Human
+    pub root: str = ""
+    pub target_dir: str = ""
+}
+
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 27 && i + 1 < text.len() && text.byte(i + 1) == '[' {
+            i += 2
+            while i < text.len() && !std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+            i += 1
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Strips JSON-escaped ANSI CSI sequences (`\u001b[...<final>`) from a JSON line so
+/// `--message-format=json` emits clean rendered diagnostics without escape codes.
+/// Tracks `\\` escapes so literal `\\u001b[...` text is preserved, and restricts scanning
+/// to CSI parameter (`0x30..=0x3f`) + final (`0x40..=0x7e`, excluding `\`) bytes so an
+/// unterminated `\u001b[` can never consume past a JSON string terminator.
+pub fn plain_json(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\\' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\\' {
+                out.push_byte('\\')
+                out.push_byte('\\')
+                i += 2
+                continue
+            }
+            if i + 6 < text.len()
+                && text.byte(i + 1) == 'u' && text.byte(i + 2) == '0' && text.byte(i + 3) == '0'
+                && text.byte(i + 4) == '1' && (text.byte(i + 5) == 'b' || text.byte(i + 5) == 'B')
+                && text.byte(i + 6) == '['
+            {
+                let j = i + 7
+                while j < text.len() && text.byte(j) >= 0x30 && text.byte(j) <= 0x3f { j += 1 }
+                if j < text.len() && text.byte(j) >= 0x40 && text.byte(j) <= 0x7e && text.byte(j) != '\\' {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+fn json_escape_segment(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn Output.rewrite(o: Output, text: str) -> str {
+    if o.root.is_empty() && o.target_dir.is_empty() { return text.clone() }
+    kiln.wire.rewrite_sandbox_paths(text, o.root, o.target_dir)
+}
+
+pub fn Output.rewrite_json_line(o: Output, line: str) -> str {
+    let rw = if o.root.is_empty() && o.target_dir.is_empty() {
+        line.clone()
+    } else {
+        kiln.wire.rewrite_sandbox_paths(line, json_escape_segment(o.root), json_escape_segment(o.target_dir))
+    }
+    plain_json(rw)
+}
+
+pub fn Output.show(o: Output, text: str) needs { std.sys.Stdio } {
+    let rewritten = o.rewrite(text)
+    let shown = if o.color { rewritten } else { plain(rewritten) }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(shown))
+}
+
+fn show_raw_stderr(o: Output, text: str) needs { std.sys.Stdio } {
+    let shown = if o.color { text.clone() } else { plain(text) }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(shown))
+}
+
+pub fn Output.write_stdout(o: Output, text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// Ensures a non-empty message ends with terminal punctuation without altering case or identifiers.
+pub fn finish_sentence(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    let last = t.byte(t.len() - 1)
+    if last == '.' || last == '!' || last == '?' { t } else { "$t." }
+}
+
+/// Formats one cargo status line: optional leading spaces, a 12-column verb (bold green when colored),
+/// one space, then `text`.
+pub fn format_status_line(color: bool, verb: str, text: str) -> str {
+    let pad = std.text.repeat(" ", if verb.len() < 12 { 12 - verb.len() } else { 0 })
+    let line = "$pad\u{1b}[1m\u{1b}[92m$verb\u{1b}[0m $text\n"
+    if color { line } else { plain(line) }
+}
+
+/// Formats a kiln local-fallback status line, or "" for intentional silent passthrough.
+pub fn format_local_line(color: bool, why: str) -> str {
+    let reason = finish_sentence(why)
+    if reason.is_empty() { return "" }
+    format_status_line(color, "Kiln", "Building locally. $reason Result is not cached.")
+}
+
+/// Formats a fatal kiln error line (shown even under `--quiet`).
+pub fn format_error_line(color: bool, why: str) -> str {
+    let line = "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: kiln: ${finish_sentence(why)}\n"
+    if color { line } else { plain(line) }
+}
+
+/// One of cargo's status lines: a green verb, then the rest.
+pub fn Output.status(o: Output, verb: str, text: str) needs { std.sys.Stdio } {
+    if o.quiet { return }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(format_status_line(o.color, verb, text)))
+}
+
+/// One kiln-owned progress line (`        Kiln <text>`), honoring quiet and color.
+pub fn Output.kiln(o: Output, text: str) needs { std.sys.Stdio } {
+    o.status("Kiln", text)
+}
+
+/// Explains why kiln fell back to local Cargo, honoring quiet and color.
+/// Empty `why` is intentional silent passthrough.
+pub fn Output.kiln_local(o: Output, why: str) needs { std.sys.Stdio } {
+    if o.quiet { return }
+    let line = format_local_line(o.color, why)
+    if !line.is_empty() {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))
+    }
+}
+
+/// Prints a fatal kiln error to stderr, even under `--quiet`.
+pub fn Output.kiln_error(o: Output, why: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(format_error_line(o.color, why)))
+}
+
+const STEPS: [str; 9] = ["Compiling", "Checking", "Finished", "Fresh", "Dirty", "Running", "Downloading", "Downloaded", "Building"]
+
+/// Shows a kept result's stderr output without its steps, because none of them happened now. Warnings stay.
+pub fn Output.show_kept(o: Output, text: str) needs { std.sys.Stdio } {
+    for line in text.lines() {
+        let word = plain(line).trim()
+        let step = word.starts_with("mbx[")
+        for s in STEPS { if plain(line).starts_with("  ") && word.starts_with("$s ") { step = true } }
+        if !step { o.show("$line\n") }
+    }
+}
+
+@derive(std.Json)
+struct MsgHead { reason: str = "" }
+
+@derive(std.Json)
+struct DiagSpan {
+    file_name: str = ""
+    line_start: u64 = 0
+    column_start: u64 = 0
+    is_primary: bool = false
+}
+
+@derive(std.Json)
+struct DiagBody {
+    rendered: Option<str> = .None
+    level: str = ""
+    message: str = ""
+    spans: Vec<DiagSpan> = []
+}
+
+@derive(std.Json)
+struct CompilerMsg { message: DiagBody }
+
+/// Formats a `compiler-message` JSON line in cargo's `short` format.
+pub fn format_short_diagnostic(o: Output, cm: CompilerMsg) -> str {
+    let primary: Option<DiagSpan> = .None
+    for sp in cm.message.spans {
+        if sp.is_primary { primary = .Some(sp.clone()); break }
+    }
+    if primary is .None && !cm.message.spans.is_empty() {
+        primary = .Some(cm.message.spans[0].clone())
+    }
+    if primary is .Some(sp) {
+        return "${o.rewrite(sp.file_name)}:${sp.line_start}:${sp.column_start}: ${cm.message.level}: ${o.rewrite(cm.message.message)}\n"
+    }
+    if cm.message.level == "failure-note" || cm.message.message.is_empty() { return "" }
+    "${cm.message.level}: ${o.rewrite(cm.message.message)}\n"
+}
+
+/// Processes one complete JSON line from cargo's stdout (`messages`).
+/// When `emit_artifacts` is false (during a live build before binaries are placed on disk),
+/// non-diagnostic JSON lines are appended to `deferred` instead of written to stdout immediately.
+pub fn Output.handle_message_line(
+    o: Output
+    line: str
+    mut seen_rendered: Set<str>
+    mut deferred: Vec<str>
+    emit_artifacts: bool
+) needs { std.sys.Stdio } {
+    if !line.starts_with("{") { return }
+    let .Some(head) = (try std.json.decode<MsgHead>(line)).ok() else { return }
+    if head.reason == "compiler-message" {
+        match o.format {
+            .Human | .JsonRenderDiagnostics => {
+                if (try std.json.decode<CompilerMsg>(line)).ok() is .Some(cm) {
+                    if cm.message.rendered is .Some(r) {
+                        if !r.is_empty() && seen_rendered.insert(r.clone()) {
+                            o.show(r)
+                        }
+                    }
+                }
+            }
+            .Short => {
+                if (try std.json.decode<CompilerMsg>(line)).ok() is .Some(cm) {
+                    let s = format_short_diagnostic(o, cm)
+                    if !s.is_empty() && seen_rendered.insert(s.clone()) {
+                        show_raw_stderr(o, s)
+                    }
+                }
+            }
+            .Json => {
+                let out_line = o.rewrite_json_line(line)
+                o.write_stdout("$out_line\n")
+            }
+        }
+        return
+    }
+    // Non-diagnostic JSON lines (`compiler-artifact`, `build-script-executed`, `build-finished`).
+    if o.format == .Json || o.format == .JsonRenderDiagnostics {
+        let out_line = o.rewrite_json_line(line)
+        if emit_artifacts {
+            o.write_stdout("$out_line\n")
+        } else {
+            deferred.push(out_line)
+        }
+    }
+}
+
+/// Emits deferred non-diagnostic JSON lines (after binaries are placed on disk, or on compile failure).
+pub fn Output.flush_deferred(o: Output, deferred: Vec<str>) needs { std.sys.Stdio } {
+    for line in deferred {
+        o.write_stdout("$line\n")
+    }
+}
+
+/// Splits newly arrived `chunk` onto `pending`, emitting every complete `\n`-terminated line
+/// via `each`, and keeping any trailing incomplete line in `pending`.
+pub fn feed_lines(mut pending: str, chunk: str, each: (str) -> () from { each }) {
+    if chunk.is_empty() { return }
+    pending.push(chunk)
+    let start: u64 = 0
+    while (try pending.find_from("\n", start)).ok() is .Some(nl) {
+        each(pending[start..nl].clone())
+        start = nl + 1
+    }
+    if start > 0 {
+        pending = pending[start..pending.len()].clone()
+    }
+}

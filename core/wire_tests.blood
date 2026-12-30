@@ -1,0 +1,216 @@
+namespace kiln.wire
+
+test "two worktrees of the same commit produce the exact same canonical Request key" {
+    let files: Vec<File> = [
+        File { path: "Cargo.toml", size: 10, pieces: ["a${std.text.repeat("0", 63)}"] }
+        File { path: "kiln.toml", size: 22, pieces: ["b${std.text.repeat("0", 63)}"] }
+    ]
+    let r1 = kiln.project.make_request("/tmp/worktree-a", "/tmp/worktree-a/rust", "/tmp/worktree-a/rust", "x86_64-unknown-linux-gnu", "1.100.0", ["build"], [], files.clone())?
+    let r2 = kiln.project.make_request("/workspace/wt-b", "/workspace/wt-b/rust", "/workspace/wt-b/rust", "x86_64-unknown-linux-gnu", "1.100.0", ["build"], [], files)?
+    assert r1 == r2
+    assert r1.root == "/src"
+    assert r1.dir == "/src/rust"
+    assert r1.workspace == "/src/rust"
+    assert r1.target_dir == "/target"
+    assert key(std.bytes.of_str(std.json.encode(r1))) == key(std.bytes.of_str(std.json.encode(r2)))
+}
+
+test "parse_request requires canonical /src and /target and forbids sandbox env overrides" {
+    let ok_req = Request {
+        root: "/src"
+        dir: "/src/rust"
+        workspace: "/src/rust"
+        target_dir: "/target"
+        target: "x86_64-unknown-linux-gnu"
+        rust: "1.100.0"
+        args: ["build"]
+        env: ["DEMO_BUILD_FORMAT=v2", "RUSTFLAGS=-D warnings"]
+        files: []
+    }
+    assert parse_request(std.bytes.of_str(std.json.encode(ok_req)))? == ok_req
+
+    // Non-canonical root or target_dir is refused.
+    let bad_root = ok_req.clone()
+    bad_root.root = "/workspace/proj"
+    bad_root.dir = "/workspace/proj"
+    bad_root.workspace = "/workspace/proj"
+    assert (try parse_request(std.bytes.of_str(std.json.encode(bad_root)))).is_err()
+
+    let bad_target = ok_req.clone()
+    bad_target.target_dir = "/src/target"
+    assert (try parse_request(std.bytes.of_str(std.json.encode(bad_target)))).is_err()
+
+    // Empty or unknown cargo args are refused.
+    let empty_args = ok_req.clone()
+    empty_args.args = []
+    assert (try parse_request(std.bytes.of_str(std.json.encode(empty_args)))).is_err()
+    let bad_sub = ok_req.clone()
+    bad_sub.args = ["publish"]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(bad_sub)))).is_err()
+
+    // Git SHA & safe git arg checks reject option injection and non-hex commits.
+    assert is_git_sha("0123456789abcdef0123456789abcdef01234567")
+    assert !is_git_sha("not-a-sha")
+    assert !is_safe_git_arg("--upload-pack=evil")
+    assert !is_safe_git_arg("repo with space")
+    assert is_safe_git_arg("file:///tmp/repo.git")
+    assert is_safe_git_arg("main")
+
+    // Sandbox-owned env vars (including client-local KILN_MAC_LINK_SECTCREATE) are refused.
+    for forbidden in ["PATH=/evil", "CARGO_HOME=/evil", "HOME=/evil", "MBX_CACHE_DIR=/evil", "KILN_KITS=/evil", "KILN_MAC_LINK_SECTCREATE=demo:__DATA:__s:/tmp/x", "CC_x86_64_unknown_linux_gnu=/evil", "CXX_a=b", "AR_a=b", "SDKROOT=/evil", "CARGO_TARGET_X_LINKER=/evil"] {
+        let bad_env = ok_req.clone()
+        bad_env.env = [forbidden.clone()]
+        assert (try parse_request(std.bytes.of_str(std.json.encode(bad_env)))).is_err()
+    }
+}
+
+test "parse_request validates fetches, key v3 hashes fetches, and allow_http_fetch is loopback-only" {
+    let sum1 = std.text.repeat("a", 64)
+    let sum2 = std.text.repeat("b", 64)
+    let f1 = Fetch { url: "https://example.com/a.tar.gz", sha256: sum1.clone(), dest: "third_party/a", strip_components: 2 }
+    let f2 = Fetch { url: "https://example.com/b.bin", sha256: sum2.clone(), dest: "third_party/b", strip_components: 0 }
+    let base = Request {
+        root: "/src"
+        dir: "/src/rust"
+        workspace: "/src/rust"
+        target_dir: "/target"
+        target: "aarch64-apple-darwin"
+        rust: "1.100.0"
+        args: ["build"]
+        env: []
+        files: [File { path: "rust/Cargo.toml", size: 5, pieces: [sum1.clone()] }]
+        fetches: [f1.clone(), f2.clone()]
+    }
+    let body = std.bytes.of_str(std.json.encode(base))
+    assert parse_request(body)? == base
+
+    // Key v3 incorporates `kiln request 3\n` and changes when fetches change.
+    let v3 = std.crypto.Sha256.new()
+    v3.update(std.bytes.of_str("kiln request 3\n"))
+    v3.update(body)
+    assert key(body) == std.enc.hex_32(v3.finish())
+    let no_fetch = base.clone()
+    no_fetch.fetches = []
+    assert key(body) != key(std.bytes.of_str(std.json.encode(no_fetch)))
+
+    // Loopback HTTP is rejected by default, allowed with allow_http_fetch=true, and non-loopback HTTP is always rejected.
+    let http_local = base.clone()
+    http_local.fetches = [Fetch { url: "http://127.0.0.1:9999/a.tar.gz", sha256: sum1.clone(), dest: "third_party/a" }]
+    let http_local_bytes = std.bytes.of_str(std.json.encode(http_local))
+    assert (try parse_request(http_local_bytes)).is_err()
+    assert parse_request(http_local_bytes, true)? == http_local
+
+    let http_localhost = base.clone()
+    http_localhost.fetches = [Fetch { url: "http://localhost:8080/a.tar.gz", sha256: sum1.clone(), dest: "third_party/a" }]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(http_localhost)))).is_err()
+    assert parse_request(std.bytes.of_str(std.json.encode(http_localhost)), true)? == http_localhost
+
+    for bad_url in [
+        "http://example.com/a.tar.gz"
+        "http://127.0.0.1:80@evil.com/a.tar.gz"
+        "http://localhost:8080@evil.com/a.tar.gz"
+        "http://127.0.0.1:99999/a.tar.gz"
+        "http://127.0.0.1:0/a.tar.gz"
+        "file:///etc/passwd"
+        "-https://example.com/a.tar.gz"
+        "https://example.com/has space.tar.gz"
+        "https://example.com/has\nnewline"
+        "https://"
+        "http://127.0.0.1/no-port"
+    ] {
+        let r = base.clone()
+        r.fetches = [Fetch { url: bad_url.clone(), sha256: sum1.clone(), dest: "third_party/a" }]
+        assert (try parse_request(std.bytes.of_str(std.json.encode(r)), true)).is_err()
+    }
+
+    // Invalid sha256 and forbidden destinations are refused.
+    let bad_sha = base.clone()
+    bad_sha.fetches = [Fetch { url: "https://example.com/a.tar.gz", sha256: std.text.repeat("A", 64), dest: "third_party/a" }]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(bad_sha)))).is_err()
+
+    for bad_dest in ["../escape", "/abs/path", "target", "target/foo", ".git/hooks", "a/.GIT/b", ".env", "sub/.env.local", "a//b", "."] {
+        let r = base.clone()
+        r.fetches = [Fetch { url: "https://example.com/a.tar.gz", sha256: sum1.clone(), dest: bad_dest.clone() }]
+        assert (try parse_request(std.bytes.of_str(std.json.encode(r)))).is_err()
+    }
+
+    // Unsorted, duplicate, or overlapping fetches are refused.
+    let unsorted = base.clone()
+    unsorted.fetches = [f2.clone(), f1.clone()]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(unsorted)))).is_err()
+
+    let overlap = base.clone()
+    overlap.fetches = [
+        Fetch { url: "https://example.com/a.tar.gz", sha256: sum1.clone(), dest: "third_party/a" }
+        Fetch { url: "https://example.com/b.tar.gz", sha256: sum2.clone(), dest: "third_party/a/sub" }
+    ]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(overlap)))).is_err()
+
+    // Collisions with Request.files in either direction are refused.
+    let file_under_fetch = base.clone()
+    file_under_fetch.files = [File { path: "third_party/a/local.a", size: 4, pieces: [sum1.clone()] }]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(file_under_fetch)))).is_err()
+
+    let fetch_under_file = base.clone()
+    fetch_under_file.files = [File { path: "third_party", link: "/etc" }]
+    assert (try parse_request(std.bytes.of_str(std.json.encode(fetch_under_file)))).is_err()
+}
+
+test "rewrite_sandbox_paths maps /src and /target back to client paths without mangling relative paths" {
+    let root = "/workspace/worktree-b"
+    let tgt = "/workspace/worktree-b/custom-target"
+    assert rewrite_sandbox_paths("/src/words/src/lib.rs", root, tgt) == "$root/words/src/lib.rs"
+    assert rewrite_sandbox_paths("path+file:///src/words#0.1.0", root, tgt) == "path+file://$root/words#0.1.0"
+    assert rewrite_sandbox_paths("path+file:///src#0.1.0", root, tgt) == "path+file://$root#0.1.0"
+    assert rewrite_sandbox_paths("--> /src/words/src/lib.rs:3:5", root, tgt) == "--> $root/words/src/lib.rs:3:5"
+    assert rewrite_sandbox_paths("\u{1b}[1m\u{1b}[94m--> \u{1b}[0m/src/lib.rs:1:1", root, tgt) == "\u{1b}[1m\u{1b}[94m--> \u{1b}[0m$root/lib.rs:1:1"
+    assert rewrite_sandbox_paths("words/src/lib.rs and /usr/src/linux and /src-other/a", root, tgt) == "words/src/lib.rs and /usr/src/linux and /src-other/a"
+    assert rewrite_sandbox_paths("\"/target/debug/deps/app-123\"", root, tgt) == "\"$tgt/debug/deps/app-123\""
+    assert rewrite_sandbox_paths("{\"rendered\":\"err\\n/src/a.rs\"}", root, tgt) == "{\"rendered\":\"err\\n$root/a.rs\"}"
+
+    let prog = Program {
+        path: "debug/deps/words-123"
+        package: "path+file:///src/words#0.1.0"
+        package_dir: "/src/words"
+        kind: "lib"
+        kinds: ["lib"]
+        name: "words"
+        source: "/src/words/src/lib.rs"
+        is_test: true
+        executable: true
+    }
+    let rw = rewrite_program(prog, root, tgt)
+    assert rw.package == "path+file://$root/words#0.1.0"
+    assert rw.package_dir == "$root/words"
+    assert rw.source == "$root/words/src/lib.rs"
+}
+
+test "optional server_version on Status and Turn preserves compatibility with old and new JSON" {
+    let old_status = "{\"workers\":[],\"builds\":[],\"homes\":[],\"machines\":[],\"warm\":[]}"
+    let decoded_old_status = std.json.decode_bytes<Status>(std.bytes.of_str(old_status))?
+    assert decoded_old_status.server_version == ""
+    assert decoded_old_status.workers.is_empty()
+
+    let new_status = Status { workers: [], builds: [], homes: [], machines: [], warm: [], server_version: "0.2.0" }
+    let decoded_new_status = std.json.decode_bytes<Status>(std.bytes.of_str(std.json.encode(new_status)))?
+    assert decoded_new_status == new_status
+    assert decoded_new_status.server_version == "0.2.0"
+    assert (try std.json.decode_bytes<Status>(std.bytes.of_str("{}"))).is_err()
+
+    for s in ["waiting", "yours", "held", "none"] {
+        let old_turn = "{\"ask\":7,\"state\":\"$s\",\"ahead\":1,\"worker\":\"forge\",\"url\":\"http://127.0.0.1:4380\",\"ticket\":\"tok123\",\"why\":\"reason\",\"attempt\":9}"
+        let dec_old = std.json.decode_bytes<Turn>(std.bytes.of_str(old_turn))?
+        assert dec_old.server_version == ""
+        assert dec_old.ask == 7
+        assert dec_old.state == s
+        assert dec_old.ticket == "tok123"
+        assert dec_old.attempt == 9
+        assert dec_old.why == "reason"
+
+        let new_turn = Turn { ask: 7, state: s.clone(), ahead: 1, worker: "forge", url: "http://127.0.0.1:4380", ticket: "tok123", why: "reason", attempt: 9, server_version: "0.2.0" }
+        let dec_new = std.json.decode_bytes<Turn>(std.bytes.of_str(std.json.encode(new_turn)))?
+        assert dec_new == new_turn
+        assert dec_new.server_version == "0.2.0"
+    }
+    assert (try std.json.decode_bytes<Turn>(std.bytes.of_str("{}"))).is_err()
+}

@@ -1,0 +1,47 @@
+namespace kiln.worker
+
+fn has_closed_userns(args: Vec<str>) -> bool {
+    args.contains("--unshare-all") && args.contains("--unshare-user") && args.contains("--disable-userns")
+}
+
+fn starts_with_prefix(args: Vec<str>, prefix: Vec<str>) -> bool {
+    if args.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if args[i] != prefix[i] { return false }
+    }
+    true
+}
+
+test "every sandbox command disables nested user namespaces and applies per-build priority" {
+    let p = Places { image: "/img", rust: "1.90.0", source: "/home/src", root: "/src", cargo: "/cargo" }
+    let w = Writable { target: "/home/target", kits: "/home/kits", mbx: "/zone/mbx", zig: "/zone/zig" }
+    let r = kiln.wire.Request {
+        root: "/src"
+        dir: "/src"
+        workspace: "/src"
+        target_dir: "/target"
+        target: "x86_64-unknown-linux-gnu"
+        rust: "1.90.0"
+        args: ["build"]
+        env: []
+        files: []
+    }
+    for prio in [SandboxPriority.Normal, SandboxPriority.Nice, SandboxPriority.Idle] {
+        let want: Vec<str> = match prio {
+            .Normal => ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns"]
+            .Nice => ["nice", "-n", "19", "bwrap", "--unshare-all", "--unshare-user", "--disable-userns"]
+            .Idle => ["chrt", "--idle", "0", "nice", "-n", "19", "bwrap", "--unshare-all", "--unshare-user", "--disable-userns"]
+        }
+        let f_cmd = fetch_command(p, "/src/Cargo.toml", prio)
+        let m_cmd = metadata_command(p, "/src", .None, prio)
+        let p_cmd = prefetch_command(p, "/zone/mbx", "http://127.0.0.1:4380", "own", r, prio)
+        let b_cmd = build_command(p, w, r, 4, prio)
+        for cmd in [f_cmd, m_cmd, p_cmd, b_cmd] {
+            assert has_closed_userns(cmd)
+            assert starts_with_prefix(cmd, want)
+            if prio == .Normal {
+                assert !cmd.contains("chrt") && !cmd.contains("nice")
+            }
+        }
+    }
+}

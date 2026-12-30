@@ -1,0 +1,343 @@
+#!/usr/bin/env perl
+# Stands in for the linker of aarch64-apple-darwin. It writes a link kit, which the client links on its Mac:
+#   $KILN_KITS/<id>/args    one argument per line; IN/<file> names an input, FILELIST/<file> names a filelist
+#   $KILN_KITS/<id>/in/     the inputs
+# Non-ephemeral inputs under CARGO_TARGET_DIR, /opt, and /src are cached read-only in $KILN_KITS/.pool/ and
+# hard-linked into each kit's in/ folder (same /kits bind mount, so link(2) succeeds without EXDEV),
+# giving identical .rlib and static .a files the same inode across binaries and across incremental edits.
+# The output file gets the kit's name, so whoever finds the file finds the kit.
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex);
+use Errno qw(EEXIST);
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL);
+use File::Basename qw(basename dirname);
+use File::Path qw(make_path remove_tree);
+
+my $FICLONE = 0x40049409;
+
+sub copy_file {
+    my ($src, $dst, $mode) = @_;
+    $mode //= 0644;
+    sysopen(my $in, $src, O_RDONLY) or die "kiln: mac-link open $src: $!\n";
+    sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL, $mode) or die "kiln: mac-link create $dst: $!\n";
+    if (!ioctl($out, $FICLONE, fileno($in))) {
+        my $buf;
+        while (1) {
+            my $r = sysread($in, $buf, 1048576);
+            die "kiln: mac-link read $src: $!\n" if !defined $r;
+            last if $r == 0;
+            my $off = 0;
+            while ($off < $r) {
+                my $w = syswrite($out, $buf, $r - $off, $off);
+                die "kiln: mac-link write $dst: $!\n" if !defined $w;
+                $off += $w;
+            }
+        }
+    }
+    close($out) or die "kiln: mac-link close $dst: $!\n";
+    close($in);
+}
+
+# Expand @<response_file> arguments; non-file tokens such as @rpath/... pass through untouched.
+# Depth cap 16: rustc writes a single level of response file; 16 stops circular @-files cleanly.
+my @expanded;
+sub expand_args {
+    my ($depth, @raw) = @_;
+    die "kiln: mac-link response file nesting too deep\n" if $depth > 16;
+    for my $arg (@raw) {
+        if ($arg =~ /^\@(.+)$/ && -f $1) {
+            my $rsp = $1;
+            open(my $fh, "<", $rsp) or die "kiln: mac-link open response file $rsp: $!\n";
+            my @from_rsp;
+            while (my $line = <$fh>) {
+                chomp $line;
+                $line =~ s/\r$//;
+                next if $line eq "";
+                if (length($line) >= 2 && substr($line, 0, 1) eq '"' && substr($line, -1) eq '"') {
+                    $line = substr($line, 1, -1);
+                    $line =~ s/\\([\\"])/$1/g;
+                }
+                push @from_rsp, $line;
+            }
+            close($fh);
+            expand_args($depth + 1, @from_rsp);
+        } else {
+            push @expanded, $arg;
+        }
+    }
+}
+expand_args(0, @ARGV);
+
+# Pass 1: find the output path (-o) and collect every -L search directory before resolving -l.
+my $out = "";
+my @lib_dirs;
+for (my $i = 0; $i < @expanded; $i++) {
+    my $a = $expanded[$i];
+    if ($a eq "-o") {
+        if ($i + 1 < @expanded) {
+            $out = $expanded[$i + 1];
+            $i++;
+        }
+    } elsif ($a eq "-L") {
+        if ($i + 1 < @expanded) {
+            push @lib_dirs, $expanded[$i + 1];
+            $i++;
+        }
+    } elsif ($a =~ /^-L(.+)$/) {
+        push @lib_dirs, $1;
+    }
+}
+die "kiln: mac-link missing -o argument\n" if $out eq "";
+
+my $kits = $ENV{KILN_KITS};
+die "kiln: KILN_KITS is not set\n" if !defined $kits || $kits eq "";
+
+my $id = substr(sha256_hex($out), 0, 32);
+my $kit = "$kits/$id";
+my $pool_dir = "$kits/.pool";
+remove_tree($kit);
+make_path("$kit/in");
+if (!-d $pool_dir) {
+    mkdir($pool_dir) or $!{EEXIST} or die "kiln: mac-link mkdir $pool_dir: $!\n";
+}
+
+sub find_static_lib {
+    my ($name) = @_;
+    for my $dir (@lib_dirs) {
+        my $cand = "$dir/lib$name.a";
+        return $cand if -f $cand;
+    }
+    return undef;
+}
+
+my $target_dir = $ENV{CARGO_TARGET_DIR} // "";
+my @arg_lines;
+my @copies;
+my @filelists;
+my @poolable;
+my $n = 0;
+
+sub queue_input {
+    my ($src) = @_;
+    die "kiln: mac-link input missing: $src\n" if !defined $src || $src eq "" || !-f $src;
+    $n++;
+    my $name = "$n-" . basename($src);
+    my $in_target = ($target_dir ne "" && index($src, "$target_dir/") == 0);
+    my $in_opt = (index($src, "/opt/") == 0);
+    my $in_src = (index($src, "/src/") == 0);
+    my $is_ephemeral = ($src =~ /\.rcgu\.o$/ || $src =~ m{/rustc[^/]+/symbols\.o$});
+    my $use_pool = (($in_target || $in_opt || $in_src) && !$is_ephemeral) ? 1 : 0;
+    my $pool_idx = -1;
+    if ($use_pool) {
+        $pool_idx = scalar(@poolable);
+        push @poolable, $src;
+    }
+    push @copies, [$src, $name, $pool_idx];
+    return $name;
+}
+
+sub queue_filelist {
+    my ($src) = @_;
+    die "kiln: mac-link filelist missing: $src\n" if !defined $src || $src eq "" || !-f $src;
+    open(my $fh, "<", $src) or die "kiln: mac-link open filelist $src: $!\n";
+    $n++;
+    my $list_name = "$n-filelist";
+    my @items;
+    while (my $line = <$fh>) {
+        chomp $line;
+        $line =~ s/\r$//;
+        next if $line eq "";
+        die "kiln: mac-link filelist entry missing: $line\n" if !-f $line;
+        my $copied = queue_input($line);
+        push @items, $copied;
+    }
+    close($fh);
+    push @filelists, [$list_name, \@items];
+    return $list_name;
+}
+
+# Pass 2: rewrite inputs, -l static archives, -filelist, -exported_symbols_list, -order_file, and -force_load.
+my $i = 0;
+while ($i < @expanded) {
+    my $a = $expanded[$i];
+    if ($a eq "-o" || $a eq "-L") {
+        $i += 2;
+        next;
+    }
+    if ($a =~ /^-L/) {
+        $i++;
+        next;
+    }
+    if ($a eq "-Xlinker" && $i + 3 < @expanded && $expanded[$i + 2] eq "-Xlinker") {
+        my $flag = $expanded[$i + 1];
+        if ($flag eq "-filelist") {
+            my $list_name = queue_filelist($expanded[$i + 3]);
+            push @arg_lines, "FILELIST/$list_name";
+            $i += 4;
+            next;
+        }
+        if ($flag eq "-exported_symbols_list" || $flag eq "-order_file" || $flag eq "-force_load") {
+            my $name = queue_input($expanded[$i + 3]);
+            push @arg_lines, "-Xlinker", $flag, "-Xlinker", "IN/$name";
+            $i += 4;
+            next;
+        }
+    }
+    if ($a eq "-Wl,-filelist" && $i + 1 < @expanded && $expanded[$i + 1] =~ /^-Wl,(.*)$/) {
+        my $list_name = queue_filelist($1);
+        push @arg_lines, "FILELIST/$list_name";
+        $i += 2;
+        next;
+    }
+    if ($a eq "-filelist") {
+        die "kiln: mac-link missing argument for -filelist\n" if $i + 1 >= @expanded;
+        my $list_name = queue_filelist($expanded[$i + 1]);
+        push @arg_lines, "FILELIST/$list_name";
+        $i += 2;
+        next;
+    }
+    if ($a =~ /^-Wl,-filelist,(.*)$/) {
+        my $list_name = queue_filelist($1);
+        push @arg_lines, "FILELIST/$list_name";
+        $i++;
+        next;
+    }
+    if ($a =~ /^-Wl,(-exported_symbols_list|-order_file|-force_load)$/) {
+        my $flag = $1;
+        if ($i + 1 < @expanded && $expanded[$i + 1] =~ /^-Wl,(.*)$/) {
+            my $name = queue_input($1);
+            push @arg_lines, "-Xlinker", $flag, "-Xlinker", "IN/$name";
+            $i += 2;
+            next;
+        }
+    }
+    if ($a eq "-exported_symbols_list" || $a eq "-order_file" || $a eq "-force_load") {
+        die "kiln: mac-link missing argument for $a\n" if $i + 1 >= @expanded;
+        my $name = queue_input($expanded[$i + 1]);
+        push @arg_lines, "-Xlinker", $a, "-Xlinker", "IN/$name";
+        $i += 2;
+        next;
+    }
+    if ($a =~ /^-Wl,(-exported_symbols_list|-order_file|-force_load),(.*)$/) {
+        my ($flag, $path) = ($1, $2);
+        my $name = queue_input($path);
+        push @arg_lines, "-Xlinker", $flag, "-Xlinker", "IN/$name";
+        $i++;
+        next;
+    }
+    if ($a eq "-l") {
+        if ($i + 1 < @expanded) {
+            my $lib = find_static_lib($expanded[$i + 1]);
+            if (defined $lib) {
+                my $name = queue_input($lib);
+                push @arg_lines, "IN/$name";
+            } else {
+                push @arg_lines, $a, $expanded[$i + 1];
+            }
+            $i += 2;
+            next;
+        }
+    }
+    if ($a =~ /^-l(.+)$/) {
+        my $lib = find_static_lib($1);
+        if (defined $lib) {
+            my $name = queue_input($lib);
+            push @arg_lines, "IN/$name";
+            $i++;
+            next;
+        }
+    }
+    if ($a =~ /^-Wl,([^,]+)$/ && -f $1) {
+        my $name = queue_input($1);
+        push @arg_lines, "-Xlinker", "IN/$name";
+        $i++;
+        next;
+    }
+    if ($a =~ /^-/) {
+        push @arg_lines, $a;
+    } elsif (-f $a) {
+        my $name = queue_input($a);
+        push @arg_lines, "IN/$name";
+    } else {
+        push @arg_lines, $a;
+    }
+    $i++;
+}
+
+my @stat_lines;
+if (@poolable) {
+    open(my $sfh, "-|", "stat", "-L", "-c", "%d_%i_%s_%y_%z", "--", @poolable)
+        or die "kiln: mac-link stat failed: $!\n";
+    while (my $line = <$sfh>) {
+        chomp $line;
+        push @stat_lines, $line;
+    }
+    close($sfh) or die "kiln: mac-link stat exited nonzero\n";
+    die "kiln: mac-link stat count mismatch\n" if scalar(@stat_lines) != scalar(@poolable);
+}
+
+my $seq = 0;
+for my $c (@copies) {
+    my ($src, $name, $pool_idx) = @$c;
+    my $dst = "$kit/in/$name";
+    if ($pool_idx >= 0) {
+        my $sline = $stat_lines[$pool_idx];
+        my $size = (split /_/, $sline, 4)[2];
+        my $pkey = substr(sha256_hex($sline), 0, 32);
+        my $pool = "$pool_dir/$pkey";
+        my @pst = lstat($pool);
+        my $pool_ok = (@pst && -f _ && $pst[7] == $size);
+        if (!$pool_ok) {
+            $seq++;
+            my $tmp = "$pool_dir/.tmp.$$.$seq";
+            unlink($tmp);
+            copy_file($src, $tmp, 0444);
+            if (@pst) {
+                # Existing corrupt/wrong-size/symlink pool entry: replace atomically.
+                remove_tree($pool) if -d _;
+                rename($tmp, $pool) or do { unlink($tmp); die "kiln: mac-link rename $pool: $!\n"; };
+            } else {
+                # First creator wins via link(2) so concurrent invocations share one inode.
+                if (!link($tmp, $pool)) {
+                    if (!$!{EEXIST}) {
+                        unlink($tmp);
+                        die "kiln: mac-link link $pool: $!\n";
+                    }
+                }
+                unlink($tmp);
+            }
+            @pst = lstat($pool);
+            $pool_ok = (@pst && -f _ && $pst[7] == $size);
+        }
+        if (!$pool_ok || !link($pool, $dst)) {
+            copy_file($src, $dst, 0644);
+        }
+    } else {
+        copy_file($src, $dst, 0644);
+    }
+}
+
+for my $fl (@filelists) {
+    my ($list_name, $items) = @$fl;
+    my $dst = "$kit/in/$list_name";
+    open(my $fl_fh, ">", $dst) or die "kiln: mac-link open $dst: $!\n";
+    for my $item (@$items) {
+        print {$fl_fh} "$item\n";
+    }
+    close($fl_fh) or die "kiln: mac-link close $dst: $!\n";
+}
+
+open(my $args_fh, ">", "$kit/args") or die "kiln: mac-link open $kit/args: $!\n";
+for my $line (@arg_lines) {
+    print {$args_fh} "$line\n";
+}
+close($args_fh) or die "kiln: mac-link close $kit/args: $!\n";
+
+my $out_dir = dirname($out);
+make_path($out_dir) if !-d $out_dir;
+unlink($out);
+open(my $out_fh, ">", $out) or die "kiln: mac-link write $out: $!\n";
+print {$out_fh} "KILNKIT $id\n";
+close($out_fh) or die "kiln: mac-link close $out: $!\n";
+chmod(0755, $out) or die "kiln: mac-link chmod $out: $!\n";

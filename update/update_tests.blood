@@ -1,0 +1,591 @@
+namespace kiln.update
+
+fn u_put_str(mut buf: Vec<u8>, off: u64, s: str, max_len: u64) {
+    let n = std.num.min(s.len(), max_len)
+    for i in 0..n { buf[off + i] = s.byte(i) }
+}
+
+fn u_octal(val: u64, width: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(width, '0')
+    let v = val
+    let i = width
+    while i > 0 {
+        i -= 1
+        out[i] = (48 + (v % 8)).to_u8()
+        v = v / 8
+    }
+    out
+}
+
+fn u_rechecksum(mut hdr: Vec<u8>) {
+    for i in 148..156 { hdr[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    let cs = u_octal(sum, 6)
+    for i in 0..6 { hdr[148 + i] = cs[i] }
+    hdr[154] = 0
+    hdr[155] = ' '
+}
+
+fn u_tar_entry(name: str, mode: u64, typeflag: u8, linkname: str, data: [u8]) -> Vec<u8> {
+    let hdr = Vec.filled<u8>(512, 0)
+    u_put_str(mut hdr, 0, name, 100)
+    let m = u_octal(mode, 7)
+    for i in 0..7 { hdr[100 + i] = m[i] }
+    u_put_str(mut hdr, 108, "0000000", 7)
+    u_put_str(mut hdr, 116, "0000000", 7)
+    let sz = u_octal(data.len(), 11)
+    for i in 0..11 { hdr[124 + i] = sz[i] }
+    u_put_str(mut hdr, 136, "00000000000", 11)
+    hdr[156] = typeflag
+    u_put_str(mut hdr, 157, linkname, 100)
+    u_put_str(mut hdr, 257, "ustar", 5)
+    hdr[263] = '0'
+    hdr[264] = '0'
+    u_rechecksum(mut hdr)
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hdr)
+    if !data.is_empty() {
+        out.push_bytes(data)
+        let rem = data.len() % 512
+        if rem != 0 {
+            for _ in 0..(512 - rem) { out.push_byte(0) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn u_finish_tar(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries { out.push_bytes(e) }
+    for _ in 0..1024 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn u_make_valid_tar(
+    platform: Platform
+    version: str
+    kiln_body: str = ""
+    extra_entries: Vec<Vec<u8>> = []
+    extra_manifest_fields: str = ""
+) -> Vec<u8> {
+    let bin_kiln = if kiln_body.is_empty() {
+        "#!/bin/sh\necho \"kiln $version\"\n"
+    } else {
+        kiln_body
+    }
+    let manifest = if extra_manifest_fields.is_empty() {
+        "{\"version\":\"$version\",\"os\":\"${platform.os_name()}\",\"arch\":\"${platform.arch_name()}\"}\n"
+    } else {
+        "{\"version\":\"$version\",\"os\":\"${platform.os_name()}\",\"arch\":\"${platform.arch_name()}\",$extra_manifest_fields}\n"
+    }
+    let entries: Vec<Vec<u8>> = []
+    for m in required_members() {
+        let payload = match m.path {
+            "bin/kiln" => std.bytes.of_str(bin_kiln)
+            "bin/cargo" => std.bytes.of_str("#!/bin/sh\necho cargo-$version\n")
+            "release.json" => std.bytes.of_str(manifest)
+            "LICENSE" => std.bytes.of_str("MIT License\n")
+            "THIRD-PARTY-NOTICES.md" => std.bytes.of_str("Notices\n")
+            _ => std.bytes.of_str("#!/bin/sh\necho helper\n")
+        }
+        entries.push(u_tar_entry(m.path, m.mode.to_u64(), '0', "", payload))
+    }
+    if platform == .LinuxX86_64 {
+        for p in [
+            "image/bin/mac-ar"
+            "image/bin/mac-cc"
+            "image/bin/mac-cxx"
+            "image/bin/mac-link"
+            "image/bin/rust-objcopy-wrapper"
+            "image/build.sh"
+        ] {
+            entries.push(u_tar_entry(p, 493, '0', "", std.bytes.of_str("#!/bin/sh\necho helper\n")))
+        }
+        entries.push(u_tar_entry("image/ubuntu-24.04.lock", 420, '0', "", std.bytes.of_str("lock\n")))
+    }
+    for e in extra_entries { entries.push(e.clone()) }
+    u_finish_tar(entries)
+}
+
+test "required core members are platform-independent and accept current and later release layouts" {
+    let req = required_members()
+    assert req.len() == 5
+    assert req == [
+        RequiredMember { path: "LICENSE", mode: 420 }
+        RequiredMember { path: "THIRD-PARTY-NOTICES.md", mode: 420 }
+        RequiredMember { path: "bin/cargo", mode: 493 }
+        RequiredMember { path: "bin/kiln", mode: 493 }
+        RequiredMember { path: "release.json", mode: 420 }
+    ]
+
+    // Launcher recognition accepts any `# kiln-launcher v<number>` and rejects non-numeric variants.
+    assert is_managed_launcher(LAUNCHER_SCRIPT)
+    assert is_managed_launcher("#!/bin/sh\n# kiln-launcher v2\nexec true\n")
+    assert is_managed_launcher("#!/bin/sh\r\n# kiln-launcher v14\r\n")
+    assert !is_managed_launcher("#!/bin/sh\n# kiln-launcher v\n")
+    assert !is_managed_launcher("#!/bin/sh\n# kiln-launcher v2beta\n")
+    assert !is_managed_launcher("#!/bin/sh\n# kiln-launcher v-1\n")
+    assert !is_managed_launcher("#!/bin/sh\n# kiln-launcher v1.2\n")
+    assert !is_managed_launcher("#!/bin/sh\necho custom\n")
+
+    // GitHub API 403/429 explain the hourly unauthenticated request limit and suggest --from.
+    let err403 = describe_http_error(403, "latest release metadata", true)
+    assert err403.contains("403") && err403.contains("hourly") && err403.contains("--from")
+    let err429 = describe_http_error(429, "release v0.2.0 metadata", true)
+    assert err429.contains("429") && err429.contains("hourly") && err429.contains("--from")
+    // Non-API --from 403 does not falsely blame GitHub API rate limits.
+    let from403 = describe_http_error(403, "kiln-linux-x86_64.tar.gz", false)
+    assert from403.contains("403") && !from403.contains("GitHub API")
+
+    // Curl exit 28 distinguishes stalled transfer from connect timeout without leaking stderr URLs.
+    assert describe_curl_failure(28, "curl: (28) Operation too slow. Less than 1024 bytes/sec").contains("stalled")
+    assert !describe_curl_failure(28, "curl: (28) Operation too slow https://secret").contains("secret")
+    assert describe_curl_failure(28, "curl: (28) Connection timed out").contains("timed out")
+
+    // Startup probe timeout blames quarantine on macOS ONLY when com.apple.quarantine is present.
+    assert !format_probe_timeout(.MacosArm64, false, .Some("/tmp/a.tar.gz")).contains("quarantine")
+    assert format_probe_timeout(.MacosArm64, true, .Some("/tmp/a.tar.gz")).contains("quarantine")
+    assert !format_probe_timeout(.LinuxX86_64, true, .None).contains("quarantine")
+}
+
+test "platform detection, URL validation, file URL decoding, and redirect safety" {
+    assert parse_platform("Linux", "x86_64")? == .LinuxX86_64
+    assert parse_platform("Darwin", "arm64")? == .MacosArm64
+    assert (try parse_platform("Linux", "aarch64")).is_err()
+    assert (try parse_platform("Darwin", "x86_64")).is_err()
+    assert (try parse_platform("FreeBSD", "amd64")).is_err()
+
+    assert parse_https_host("https://api.github.com/repos/SolenesInc/kiln/releases/latest")? == "api.github.com"
+    assert parse_https_host("HTTPS://127.0.0.1:8443/kiln-linux-x86_64.tar.gz?sig=abc")? == "127.0.0.1"
+    assert parse_https_host("https://[::1]:8443/a")? == "::1"
+
+    for bad_url in [
+        ""
+        "http://api.github.com/repos/SolenesInc/kiln/releases/latest"
+        "http://127.0.0.1:8080/kiln-linux-x86_64.tar.gz"
+        "ftp://example.org/kiln-linux-x86_64.tar.gz"
+        "https://user:pass@api.github.com/x"
+        "https://token@github.com/x"
+        "https:///missing-host"
+        "https://example.org:99999/x"
+        "https://example.org/has space"
+        "https://example.org/a#frag"
+        "https://example.org/a\nnewline"
+    ] {
+        assert (try parse_https_host(bad_url)).is_err()
+    }
+
+    // File URL decoding (supports spaces via %20, rejects host, relative, NUL, query).
+    assert parse_file_url("file:///tmp/my%20dir/kiln-linux-x86_64.tar.gz")? == "/tmp/my dir/kiln-linux-x86_64.tar.gz"
+    assert (try parse_file_url("file://remotehost/tmp/kiln-linux-x86_64.tar.gz")).is_err()
+    assert (try parse_file_url("file://relative/kiln-linux-x86_64.tar.gz")).is_err()
+    assert (try parse_file_url("file:///tmp/bad%00name.tar.gz")).is_err()
+    assert (try parse_file_url("file:///tmp/bad%ZZ.tar.gz")).is_err()
+    assert (try parse_file_url("file:///tmp/a?q=1")).is_err()
+
+    // --from target derivation and platform filename enforcement.
+    assert parse_from_url("file:///tmp/my%20pkg/kiln-linux-x86_64.tar.gz", .LinuxX86_64)? == .File {
+        archive_path: "/tmp/my pkg/kiln-linux-x86_64.tar.gz"
+        sums_path: "/tmp/my pkg/SHA256SUMS"
+        asset_name: "kiln-linux-x86_64.tar.gz"
+    }
+    assert parse_from_url("https://dl.example.org/v0.1.0/kiln-macos-arm64.tar.gz?sig=secret123", .MacosArm64)? == .Https {
+        archive_url: "https://dl.example.org/v0.1.0/kiln-macos-arm64.tar.gz?sig=secret123"
+        sums_url: "https://dl.example.org/v0.1.0/SHA256SUMS?sig=secret123"
+        asset_name: "kiln-macos-arm64.tar.gz"
+    }
+    // Wrong platform archive rejected before any download.
+    assert (try parse_from_url("file:///tmp/kiln-macos-arm64.tar.gz", .LinuxX86_64)).is_err()
+    assert (try parse_from_url("file:///tmp/kiln-linux-x86_64.tar.gz", .MacosArm64)).is_err()
+    assert (try parse_from_url("http://127.0.0.1:8000/kiln-linux-x86_64.tar.gz", .LinuxX86_64)).is_err()
+
+    // Redirect hop validation.
+    assert resolve_redirect_url(
+        "https://github.com/SolenesInc/kiln/releases/download/v0.2.0/kiln-linux-x86_64.tar.gz"
+        "https://objects.githubusercontent.com/github-production-release-asset/file?sig=1"
+        true
+    )? == "https://objects.githubusercontent.com/github-production-release-asset/file?sig=1"
+    assert resolve_redirect_url("https://github.com/a", "/b", true)? == "https://github.com/b"
+
+    // Unsafe redirects: plain HTTP downgrade, file://, credentials, untrusted host, protocol-relative.
+    assert (try resolve_redirect_url("https://github.com/a", "http://objects.githubusercontent.com/b", true)).is_err()
+    assert (try resolve_redirect_url("https://github.com/a", "file:///etc/passwd", true)).is_err()
+    assert (try resolve_redirect_url("https://github.com/a", "https://user:pw@objects.githubusercontent.com/b", true)).is_err()
+    assert (try resolve_redirect_url("https://github.com/a", "https://evil.example.org/b", true)).is_err()
+    assert (try resolve_redirect_url("https://github.com/a", "//objects.githubusercontent.com/b", true)).is_err()
+    // Non-GitHub --from allows HTTPS redirects without credentials, still blocks HTTP/file/creds.
+    assert resolve_redirect_url("https://127.0.0.1:8443/a", "https://127.0.0.1:8443/b", false)? == "https://127.0.0.1:8443/b"
+    assert (try resolve_redirect_url("https://127.0.0.1:8443/a", "http://127.0.0.1:8443/b", false)).is_err()
+    assert (try resolve_redirect_url("https://127.0.0.1:8443/a", "file:///etc/passwd", false)).is_err()
+}
+
+test "SHA256SUMS and GitHub release JSON parsers reject malformed, duplicate, draft, and untrusted inputs" {
+    let sha_a = "a08862a7137fd8b2f366993a935bf8b1e71564d3fb37ebf2ceea603775ad2280"
+    let sha_b = "4d1b1c3359bf0cfed91e4240c7a8f746f0e89f06672171932bf41b498abf99e1"
+    let valid_sums = "$sha_a  kiln-linux-x86_64.tar.gz\n$sha_b  kiln-macos-arm64.tar.gz\n"
+    assert parse_sums(std.bytes.of_str(valid_sums), "kiln-linux-x86_64.tar.gz")? == sha_a
+    assert parse_sums(std.bytes.of_str(valid_sums), "kiln-macos-arm64.tar.gz")? == sha_b
+
+    for bad_sums in [
+        ""
+        "\n"
+        "$sha_a kiln-linux-x86_64.tar.gz\n"
+        "$sha_a *kiln-linux-x86_64.tar.gz\n"
+        "A08862A7137FD8B2F366993A935BF8B1E71564D3FB37EBF2CEEA603775AD2280  kiln-linux-x86_64.tar.gz\n"
+        "short  kiln-linux-x86_64.tar.gz\n"
+        "$sha_a  sub/kiln-linux-x86_64.tar.gz\n"
+        "$sha_a  kiln-linux-x86_64.tar.gz\n$sha_b  kiln-linux-x86_64.tar.gz\n"
+        "$sha_b  kiln-macos-arm64.tar.gz\n"
+    ] {
+        assert (try parse_sums(std.bytes.of_str(bad_sums), "kiln-linux-x86_64.tar.gz")).is_err()
+    }
+
+    let good_api = "{\"tag_name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://github.com/SolenesInc/kiln/releases/download/v0.2.0/SHA256SUMS\"},{\"name\":\"kiln-linux-x86_64.tar.gz\",\"browser_download_url\":\"https://github.com/SolenesInc/kiln/releases/download/v0.2.0/kiln-linux-x86_64.tar.gz\"},{\"name\":\"kiln-macos-arm64.tar.gz\",\"browser_download_url\":\"https://github.com/SolenesInc/kiln/releases/download/v0.2.0/kiln-macos-arm64.tar.gz\"}]}"
+    let parsed = parse_github_release(std.bytes.of_str(good_api), .LinuxX86_64, .Some("0.2.0"))?
+    assert parsed.version == "0.2.0"
+    assert parsed.archive_url.ends_with("/kiln-linux-x86_64.tar.gz")
+    assert parsed.sums_url.ends_with("/SHA256SUMS")
+
+    // Tag mismatch, draft, prerelease, missing asset, duplicate asset, untrusted host.
+    assert (try parse_github_release(std.bytes.of_str(good_api), .LinuxX86_64, .Some("0.3.0"))).is_err()
+    assert (try parse_github_release(std.bytes.of_str(good_api.replace("\"draft\":false", "\"draft\":true")), .LinuxX86_64, .None)).is_err()
+    assert (try parse_github_release(std.bytes.of_str(good_api.replace("\"prerelease\":false", "\"prerelease\":true")), .LinuxX86_64, .None)).is_err()
+    assert (try parse_github_release(std.bytes.of_str(good_api.replace("https://github.com/", "https://evil.example.org/")), .LinuxX86_64, .None)).is_err()
+    assert (try parse_github_release(std.bytes.of_str(good_api.replace("https://github.com/", "http://github.com/")), .LinuxX86_64, .None)).is_err()
+    assert (try parse_github_release(std.bytes.of_str("{\"tag_name\":\"v0.2.0\",\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://github.com/a/SHA256SUMS\"}]}"), .LinuxX86_64, .None)).is_err()
+}
+
+test "tar inspection and manifest validation accept forward-compatible layouts and reject every violation" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-upd-tar-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Valid Linux (12 files) and macOS (5 files) archives extract cleanly with exact modes.
+        let lin_tar = u_make_valid_tar(.LinuxX86_64, "0.2.0")
+        let _ = try std.sys.Fs.write("$root/lin.tar", lin_tar)
+        let lin_members = try { validate_and_extract_tar("$root/lin.tar", "$root/out-lin")? } catch { _ => { assert false; return } }
+        assert lin_members.len() == 12
+        let bin_st = try { std.sys.Fs.lstat("$root/out-lin/bin/kiln")? } catch { _ => { assert false; return } }
+        assert bin_st.kind == .File && (bin_st.mode.to_u32() & 4095) == 493
+        let lic_st = try { std.sys.Fs.lstat("$root/out-lin/LICENSE")? } catch { _ => { assert false; return } }
+        assert lic_st.kind == .File && (lic_st.mode.to_u32() & 4095) == 420
+
+        let mac_tar = u_make_valid_tar(.MacosArm64, "0.2.0")
+        let _ = try std.sys.Fs.write("$root/mac.tar", mac_tar)
+        let mac_members = try { validate_and_extract_tar("$root/mac.tar", "$root/out-mac")? } catch { _ => { assert false; return } }
+        assert mac_members.len() == 5
+
+        // Later macOS layout adding image/macos-arm64.lock (0644) and image/bin/mac-link (0755)
+        // creates parent folders dynamically and extracts cleanly with exact modes.
+        let mac_future = u_make_valid_tar(.MacosArm64, "0.3.0", "", [
+            u_tar_entry("image/macos-arm64.lock", 420, '0', "", std.bytes.of_str("lock-v2\n"))
+            u_tar_entry("image/bin/mac-link", 493, '0', "", std.bytes.of_str("#!/bin/sh\n"))
+            u_tar_entry("share/nested/deep/readme.txt", 420, '0', "", std.bytes.of_str("hi\n"))
+        ])
+        let _ = try std.sys.Fs.write("$root/mac-future.tar", mac_future)
+        let fut_members = try { validate_and_extract_tar("$root/mac-future.tar", "$root/out-fut")? } catch { _ => { assert false; return } }
+        assert fut_members.len() == 8
+        let lock_st = try { std.sys.Fs.lstat("$root/out-fut/image/macos-arm64.lock")? } catch { _ => { assert false; return } }
+        assert lock_st.kind == .File && (lock_st.mode.to_u32() & 4095) == 420
+        let ml_st = try { std.sys.Fs.lstat("$root/out-fut/image/bin/mac-link")? } catch { _ => { assert false; return } }
+        assert ml_st.kind == .File && (ml_st.mode.to_u32() & 4095) == 493
+        let deep_st = try { std.sys.Fs.lstat("$root/out-fut/share/nested/deep/readme.txt")? } catch { _ => { assert false; return } }
+        assert deep_st.kind == .File && (deep_st.mode.to_u32() & 4095) == 420
+
+        // Helper to build a mutated tar and verify rejection with zero extracted files.
+        let base_entries: Vec<Vec<u8>> = [
+            u_tar_entry("LICENSE", 420, '0', "", std.bytes.of_str("MIT\n"))
+            u_tar_entry("THIRD-PARTY-NOTICES.md", 420, '0', "", std.bytes.of_str("Notices\n"))
+            u_tar_entry("bin/cargo", 493, '0', "", std.bytes.of_str("#!/bin/sh\n"))
+            u_tar_entry("bin/kiln", 493, '0', "", std.bytes.of_str("#!/bin/sh\n"))
+            u_tar_entry("release.json", 420, '0', "", std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"macos\",\"arch\":\"arm64\"}\n"))
+        ]
+
+        // 1. Symlink and standalone FIFO (0644, empty link, non-required path — isolates !is_reg).
+        let e_sym = base_entries.clone()
+        e_sym.push(u_tar_entry("bin/sym", 511, '2', "kiln", []))
+        let _ = try std.sys.Fs.write("$root/sym.tar", u_finish_tar(e_sym))
+        assert (try validate_and_extract_tar("$root/sym.tar", "$root/out-sym")).is_err()
+        assert !((try std.sys.Fs.exists("$root/out-sym")).ok() ?? true)
+
+        let e_fifo_allow = base_entries.clone()
+        e_fifo_allow.push(u_tar_entry("image/fifo", 420, '6', "", []))
+        let _ = try std.sys.Fs.write("$root/fifo-allow.tar", u_finish_tar(e_fifo_allow))
+        assert (try validate_and_extract_tar("$root/fifo-allow.tar", "$root/out-fifo")).is_err()
+        assert !((try std.sys.Fs.exists("$root/out-fifo")).ok() ?? true)
+
+        // 2. Hardlink.
+        let e_hard = base_entries.clone()
+        e_hard.push(u_tar_entry("bin/hard", 493, '1', "bin/kiln", []))
+        let _ = try std.sys.Fs.write("$root/hard.tar", u_finish_tar(e_hard))
+        assert (try validate_and_extract_tar("$root/hard.tar", "$root/out-hard")).is_err()
+
+        // 3. Standalone directory entry (0755, non-colliding path — isolates !is_reg).
+        let e_dir = base_entries.clone()
+        e_dir.push(u_tar_entry("extra_dir", 493, '5', "", []))
+        let _ = try std.sys.Fs.write("$root/dir.tar", u_finish_tar(e_dir))
+        assert (try validate_and_extract_tar("$root/dir.tar", "$root/out-dir")).is_err()
+
+        // 4. Duplicate member (rejected before writing any file).
+        let e_dup = base_entries.clone()
+        e_dup.push(u_tar_entry("LICENSE", 420, '0', "", std.bytes.of_str("MIT\n")))
+        let _ = try std.sys.Fs.write("$root/dup.tar", u_finish_tar(e_dup))
+        assert (try validate_and_extract_tar("$root/dup.tar", "$root/out-dup")).is_err()
+        assert !((try std.sys.Fs.exists("$root/out-dup")).ok() ?? true)
+
+        // 5. Parent-folder conflict in BOTH orders (file before child, child before file, and bin vs bin/kiln).
+        let e_par1 = base_entries.clone()
+        e_par1.push(u_tar_entry("image/tool", 420, '0', "", std.bytes.of_str("x")))
+        e_par1.push(u_tar_entry("image/tool/sub", 420, '0', "", std.bytes.of_str("y")))
+        let _ = try std.sys.Fs.write("$root/par1.tar", u_finish_tar(e_par1))
+        assert (try validate_and_extract_tar("$root/par1.tar", "$root/out-par1")).is_err()
+        assert !((try std.sys.Fs.exists("$root/out-par1")).ok() ?? true)
+
+        let e_par2 = base_entries.clone()
+        e_par2.push(u_tar_entry("image/tool/sub", 420, '0', "", std.bytes.of_str("y")))
+        e_par2.push(u_tar_entry("image/tool", 420, '0', "", std.bytes.of_str("x")))
+        let _ = try std.sys.Fs.write("$root/par2.tar", u_finish_tar(e_par2))
+        assert (try validate_and_extract_tar("$root/par2.tar", "$root/out-par2")).is_err()
+        assert !((try std.sys.Fs.exists("$root/out-par2")).ok() ?? true)
+
+        let e_par3 = base_entries.clone()
+        e_par3.push(u_tar_entry("bin", 420, '0', "", std.bytes.of_str("x")))
+        let _ = try std.sys.Fs.write("$root/par3.tar", u_finish_tar(e_par3))
+        assert (try validate_and_extract_tar("$root/par3.tar", "$root/out-par3")).is_err()
+
+        // 6. Traversal and AppleDouble paths.
+        let e_trav = base_entries.clone()
+        e_trav.push(u_tar_entry("../escape", 420, '0', "", std.bytes.of_str("x")))
+        let _ = try std.sys.Fs.write("$root/trav.tar", u_finish_tar(e_trav))
+        assert (try validate_and_extract_tar("$root/trav.tar", "$root/out-trav")).is_err()
+
+        let e_ad = base_entries.clone()
+        e_ad.push(u_tar_entry("bin/._kiln", 420, '0', "", std.bytes.of_str("x")))
+        let _ = try std.sys.Fs.write("$root/ad.tar", u_finish_tar(e_ad))
+        assert (try validate_and_extract_tar("$root/ad.tar", "$root/out-ad")).is_err()
+
+        // 7. Missing required member.
+        let e_miss = base_entries.slice(1, base_entries.len())
+        let _ = try std.sys.Fs.write("$root/miss.tar", u_finish_tar(e_miss))
+        assert (try validate_and_extract_tar("$root/miss.tar", "$root/out-miss")).is_err()
+
+        // 8. Wrong mode on required member (bin/kiln 0644), wrong mode on extra member (0600, 0777),
+        //    and special bits (setuid 04755, setgid 02755, sticky 01755).
+        let e_mode = base_entries.clone()
+        e_mode[3] = u_tar_entry("bin/kiln", 420, '0', "", std.bytes.of_str("#!/bin/sh\n"))
+        let _ = try std.sys.Fs.write("$root/mode.tar", u_finish_tar(e_mode))
+        assert (try validate_and_extract_tar("$root/mode.tar", "$root/out-mode")).is_err()
+
+        for bad_extra_mode in [384u64, 511, 2541, 1517, 1005] {
+            let e_bad = base_entries.clone()
+            e_bad.push(u_tar_entry("image/extra", bad_extra_mode, '0', "", std.bytes.of_str("x")))
+            let _ = try std.sys.Fs.write("$root/extra-mode-$bad_extra_mode.tar", u_finish_tar(e_bad))
+            assert (try validate_and_extract_tar("$root/extra-mode-$bad_extra_mode.tar", "$root/out-extra-$bad_extra_mode")).is_err()
+        }
+
+        let e_suid = base_entries.clone()
+        e_suid[3] = u_tar_entry("bin/kiln", 2541, '0', "", std.bytes.of_str("#!/bin/sh\n"))
+        let _ = try std.sys.Fs.write("$root/suid.tar", u_finish_tar(e_suid))
+        assert (try validate_and_extract_tar("$root/suid.tar", "$root/out-suid")).is_err()
+
+        // 9. Corrupted gzip stream.
+        let _ = try std.sys.Fs.write("$root/bad.tar.gz", std.bytes.of_str("not-a-gzip-stream"))
+        assert (try decompress_gzip_file("$root/bad.tar.gz", "$root/bad.tar")).is_err()
+
+        // 10. Manifest validation: accepts unknown extra keys (scalar/array/object), rejects duplicate
+        //     keys (including escaped duplicates), missing keys, invalid version, and wrong os/arch.
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\"}\n"), .LinuxX86_64, .Some("0.2.0"))).is_ok()
+        let m_extra = try { parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"schema\":2,\"extra\":\"x\",\"nested\":{\"a\":[1,true,null]}}"), .LinuxX86_64, .Some("0.2.0"))? } catch { _ => { assert false; return } }
+        assert m_extra == ReleaseManifest { version: "0.2.0", os: "linux", arch: "x86_64" }
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.1.0\",\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\"}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.1.0\",\"\\u0076ersion\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\"}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"extra\":1,\"extra\":2}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"dev\",\"os\":\"linux\",\"arch\":\"x86_64\"}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"macos\",\"arch\":\"arm64\"}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\"}"), .LinuxX86_64, .Some("0.3.0"))).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":123,\"os\":\"linux\",\"arch\":\"x86_64\"}"), .LinuxX86_64, .None)).is_err()
+        assert (try parse_manifest(std.bytes.of_str("{\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\"} trailing"), .LinuxX86_64, .None)).is_err()
+    }
+}
+
+test "prefix ownership refuses unmanaged ~/.local/kiln layout, checkouts, symlinks, and KILN_HOME" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-upd-prefix-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Old installer layout (`bin/` + `.commit` without `.kiln-install`) -> refused.
+        let legacy = "$root/legacy-kiln"
+        let _ = try std.sys.Fs.make_dir_all("$legacy/bin")
+        let _ = try std.sys.write_text("$legacy/.commit", "deadbeef\n")
+        let _ = try std.sys.write_text("$legacy/bin/kiln", "old")
+        assert (try check_prefix_ownership(legacy, "$root/kiln-home")).is_err()
+
+        // 2. Git checkout -> refused.
+        let repo_dir = "$root/checkout"
+        let _ = try std.sys.Fs.make_dir_all("$repo_dir/.git")
+        assert (try check_prefix_ownership(repo_dir, "$root/kiln-home")).is_err()
+
+        // 3. KILN_HOME itself -> refused.
+        let kh = "$root/kiln-home"
+        let _ = try std.sys.Fs.make_dir_all(kh)
+        assert (try check_prefix_ownership(kh, kh)).is_err()
+
+        // 4. Directory containing key file -> refused even if KILN_HOME differs.
+        let other_kh = "$root/other-home"
+        let _ = try std.sys.Fs.make_dir_all(other_kh)
+        let _ = try std.sys.write_text("$other_kh/key", "secret")
+        assert (try check_prefix_ownership(other_kh, kh)).is_err()
+
+        // 5. Symlink prefix -> refused.
+        let sym = "$root/sym-prefix"
+        let _ = try std.sys.Fs.symlink("$root/empty", sym)
+        assert (try check_prefix_ownership(sym, kh)).is_err()
+
+        // 6. Nonexistent and empty directories -> allowed.
+        let fresh = "$root/fresh"
+        assert (try check_prefix_ownership(fresh, kh)).is_ok()
+        let empty = "$root/empty"
+        let _ = try std.sys.Fs.make_dir_all(empty)
+        assert (try check_prefix_ownership(empty, kh)).is_ok()
+
+        // 7. Managed prefix resolves back from `<prefix>/releases/<digest>/bin/kiln` and recognizes
+        //    later `# kiln-launcher v<number>` headers while refusing unmanaged bin/cargo.
+        let _ = try ensure_prefix_initialized(fresh)
+        let dig = "a08862a7137fd8b2f366993a935bf8b1e71564d3fb37ebf2ceea603775ad2280"
+        let _ = try std.sys.Fs.make_dir_all("$fresh/releases/$dig/bin")
+        let _ = try std.sys.write_text("$fresh/releases/$dig/bin/kiln", "x")
+        let _ = try std.sys.Fs.make_dir_all("$fresh/bin")
+        let _ = try std.sys.write_text("$fresh/bin/cargo", "#!/bin/sh\n# kiln-launcher v2\n")
+        assert (try check_prefix_ownership(fresh, kh)).is_ok()
+        let _ = try std.sys.write_text("$fresh/bin/cargo", "#!/bin/sh\necho unmanaged\n")
+        assert (try check_prefix_ownership(fresh, kh)).is_err()
+        let resolved_fresh = (try std.sys.Fs.resolve(fresh)).ok() ?? fresh
+        assert resolve_default_prefix("$fresh/releases/$dig/bin/kiln", "$root/home")? == resolved_fresh
+        assert resolve_default_prefix("/tmp/bootstrap/bin/kiln", "$root/home")? == "$root/home/.local/share/kiln"
+    }
+}
+
+test "end-to-end file install, upgrade, already current, checksum refusal, probe refusal, and offline rollback" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-upd-e2e-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let plat = try { detect_platform()? } catch { _ => { assert false; return } }
+        let asset = plat.asset_name()
+
+        // Build two valid gzipped fixture releases (0.1.0 and 0.2.0) and one failing-probe release (0.3.0).
+        let _ = try std.sys.Fs.make_dir_all("$root/r1")
+        let _ = try std.sys.Fs.make_dir_all("$root/r2")
+        let _ = try std.sys.Fs.make_dir_all("$root/r3")
+        let gz1 = std.compress.gzip.compress(u_make_valid_tar(plat, "0.1.0"))
+        let gz2 = std.compress.gzip.compress(u_make_valid_tar(plat, "0.2.0"))
+        let gz3 = std.compress.gzip.compress(u_make_valid_tar(plat, "0.3.0", "#!/bin/sh\necho 'libm.so.6: version GLIBC_2.38 not found' >&2\nexit 1\n"))
+        let _ = try std.sys.Fs.write("$root/r1/$asset", gz1)
+        let _ = try std.sys.Fs.write("$root/r2/$asset", gz2)
+        let _ = try std.sys.Fs.write("$root/r3/$asset", gz3)
+
+        let sha1 = try { kiln.pieces.sha256_file("$root/r1/$asset")? } catch { _ => { assert false; return } }
+        let sha2 = try { kiln.pieces.sha256_file("$root/r2/$asset")? } catch { _ => { assert false; return } }
+        let sha3 = try { kiln.pieces.sha256_file("$root/r3/$asset")? } catch { _ => { assert false; return } }
+        let _ = try std.sys.write_text("$root/r1/SHA256SUMS", "$sha1  $asset\n")
+        let _ = try std.sys.write_text("$root/r2/SHA256SUMS", "$sha2  $asset\n")
+        let _ = try std.sys.write_text("$root/r3/SHA256SUMS", "$sha3  $asset\n")
+
+        let prefix = "$root/install"
+        let kh = "$root/kiln-home"
+
+        // 1. Fresh install 0.1.0.
+        let o1 = try { install(.Archive("file://$root/r1/$asset"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o1 == .Installed { version: "0.1.0", prefix: prefix.clone() }
+        assert format_outcome(o1).contains("Installed kiln 0.1.0")
+        assert read_active_release(prefix) == .Some(ActiveRelease { version: "0.1.0", digest: sha1.clone() })
+
+        // 2. Upgrade to 0.2.0.
+        let o2 = try { install(.Archive("file://$root/r2/$asset"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o2 == .Updated { from: "0.1.0", to: "0.2.0", prefix: prefix.clone() }
+        let msg2 = format_outcome(o2)
+        assert msg2 == "Updated kiln and its Cargo wrapper from 0.1.0 to 0.2.0.\nTo go back, run kiln update --version 0.1.0.\n"
+
+        // 3. Re-applying 0.2.0 reports already current.
+        let o2_same = try { install(.Archive("file://$root/r2/$asset"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o2_same == .AlreadyCurrent { version: "0.2.0" }
+        assert format_outcome(o2_same) == "Already running kiln 0.2.0.\n"
+
+        // 4. Corrupted checksum refuses and keeps 0.2.0 with exact Copywriter message.
+        let _ = try std.sys.Fs.make_dir_all("$root/bad")
+        let _ = try std.sys.Fs.write("$root/bad/$asset", gz1)
+        let _ = try std.sys.write_text("$root/bad/SHA256SUMS", "0000000000000000000000000000000000000000000000000000000000000000  $asset\n")
+        let bad_err = try { let _ = install(.Archive("file://$root/bad/$asset"), .Some(prefix.clone()), root, kh)?; "" } catch {
+            UpdateError { why } => why
+        }
+        assert bad_err == "Checksum mismatch. Kept kiln 0.2.0."
+        assert read_active_release(prefix) == .Some(ActiveRelease { version: "0.2.0", digest: sha2.clone() })
+
+        // 5. Failing startup probe (simulated old glibc floor) refuses before switch and keeps 0.2.0.
+        let probe_err = try { let _ = install(.Archive("file://$root/r3/$asset"), .Some(prefix.clone()), root, kh)?; "" } catch {
+            UpdateError { why } => why
+        }
+        assert probe_err.contains("Kept kiln 0.2.0.")
+        assert read_active_release(prefix) == .Some(ActiveRelease { version: "0.2.0", digest: sha2.clone() })
+
+        // 6. Offline rollback via `--version 0.1.0` uses retained verified release without network!
+        let o_back = try { install(.Version("0.1.0"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o_back == .RolledBack { from: "0.2.0", to: "0.1.0", prefix: prefix.clone() }
+        assert read_active_release(prefix) == .Some(ActiveRelease { version: "0.1.0", digest: sha1.clone() })
+
+        // 7. Re-running `--version 0.1.0` reports already current and restores a deleted launcher/symlink.
+        let _ = try std.sys.Fs.remove("$prefix/bin/kiln")
+        let _ = try std.sys.Fs.remove("$prefix/bin/cargo")
+        let o_cur = try { install(.Version("0.1.0"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o_cur == .AlreadyCurrent { version: "0.1.0" }
+        assert ((try std.sys.Fs.lstat("$prefix/bin/kiln")).ok() != .None)
+        assert ((try std.sys.Fs.lstat("$prefix/bin/cargo")).ok() != .None)
+
+        // 8. Damaged active release can be repaired in place by re-running update with a verified archive.
+        let _ = try std.sys.write_text("$prefix/releases/$sha1/LICENSE", "corrupted\n")
+        let o_rep = try { install(.Archive("file://$root/r1/$asset"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o_rep == .Updated { from: "0.1.0", to: "0.1.0", prefix: prefix.clone() }
+        assert verify_retained_release(prefix, sha1, plat).is_some()
+
+        // 9. Upgrade to a later layout with extra image files and an extra manifest key, then
+        //    roll back offline to the older layout, return offline to the newer layout, and verify
+        //    retained-release verification catches tampering on extra files.
+        let _ = try std.sys.Fs.make_dir_all("$root/r4")
+        let gz4 = std.compress.gzip.compress(u_make_valid_tar(plat, "0.4.0", "", [
+            u_tar_entry("image/macos-arm64.lock", 420, '0', "", std.bytes.of_str("lock-0.4.0\n"))
+            u_tar_entry("image/bin/extra-link", 493, '0', "", std.bytes.of_str("#!/bin/sh\necho extra\n"))
+        ], "\"layout\":2,\"notes\":{\"extra\":true}"))
+        let _ = try std.sys.Fs.write("$root/r4/$asset", gz4)
+        let sha4 = try { kiln.pieces.sha256_file("$root/r4/$asset")? } catch { _ => { assert false; return } }
+        let _ = try std.sys.write_text("$root/r4/SHA256SUMS", "$sha4  $asset\n")
+
+        let o4 = try { install(.Archive("file://$root/r4/$asset"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o4 == .Updated { from: "0.1.0", to: "0.4.0", prefix: prefix.clone() }
+        assert ((try std.sys.Fs.lstat("$prefix/current/image/macos-arm64.lock")).ok() != .None)
+        assert ((try std.sys.Fs.lstat("$prefix/current/image/bin/extra-link")).ok() != .None)
+        assert verify_retained_release(prefix, sha4, plat).is_some()
+
+        // Roll back offline to older layout (0.1.0, without extra files) and return to 0.4.0.
+        let o_old = try { install(.Version("0.1.0"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o_old == .RolledBack { from: "0.4.0", to: "0.1.0", prefix: prefix.clone() }
+        assert ((try std.sys.Fs.lstat("$prefix/current/image/macos-arm64.lock")).ok() == .None)
+        let o_ret = try { install(.Version("0.4.0"), .Some(prefix.clone()), root, kh)? } catch { _ => { assert false; return } }
+        assert o_ret == .Updated { from: "0.1.0", to: "0.4.0", prefix: prefix.clone() }
+        assert ((try std.sys.Fs.lstat("$prefix/current/image/macos-arm64.lock")).ok() != .None)
+
+        // Tampering with an extra file invalidates retained release verification.
+        let _ = try std.sys.write_text("$prefix/releases/$sha4/image/macos-arm64.lock", "tampered\n")
+        assert verify_retained_release(prefix, sha4, plat).is_none()
+
+        // 10. format_failure strips terminal escape sequences from untrusted text.
+        assert !format_failure("bad \u{1b}[31mpath", .Some("0.1.0"), prefix).contains("\u{1b}")
+
+        // 11. Relative --prefix resolves to an absolute path and catches relative KILN_HOME collisions.
+        assert absolutize_path("./rel-kiln")?.starts_with("/")
+        assert (try parse_file_url("file:///tmp/esc%1bname.tar.gz")).is_err()
+    }
+}

@@ -1,0 +1,271 @@
+namespace kiln.client
+
+enum EnvDef {
+    Plain(str)
+    Table {
+        value: Option<str>
+        value_base: str
+        force: Option<bool>
+        relative: Option<bool>
+    }
+}
+
+fn config_base_dir(abs_path: str) -> str {
+    let cfg_dir = std.path.normalize(std.path.parent(abs_path) ?? "/")
+    std.path.parent(cfg_dir) ?? "/"
+}
+
+fn join_relative(base: str, raw: str) -> str {
+    if raw.is_empty() {
+        if base.ends_with("/") { base.clone() } else { "$base/" }
+    } else {
+        std.path.join(base, raw)
+    }
+}
+
+fn parse_env_def(val: toml.Value, base_dir: str, path: str) -> EnvDef fails { Local } {
+    match val {
+        .Str { v } => {
+            if v.contains("\0") { fail local("Cargo config $path has an invalid [env] value") }
+            .Plain(v.clone())
+        }
+        .Table { entries } => {
+            let value: Option<str> = .None
+            let force: Option<bool> = .None
+            let relative: Option<bool> = .None
+            for e in entries {
+                match e.key {
+                    "value" => {
+                        let .Str { v } = e.value else { fail local("Cargo config $path has a non-string [env] value") }
+                        if v.contains("\0") { fail local("Cargo config $path has an invalid [env] value") }
+                        value = .Some(v.clone())
+                    }
+                    "force" => {
+                        let .Bool { v } = e.value else { fail local("Cargo config $path has a non-boolean [env] force") }
+                        force = .Some(v)
+                    }
+                    "relative" => {
+                        let .Bool { v } = e.value else { fail local("Cargo config $path has a non-boolean [env] relative") }
+                        relative = .Some(v)
+                    }
+                    _ => fail local("Cargo config $path has an unsupported [env] field")
+                }
+            }
+            .Table { value, value_base: base_dir.clone(), force, relative }
+        }
+        _ => fail local("Cargo config $path has an unsupported [env] entry")
+    }
+}
+
+fn merge_env_def(higher: EnvDef, lower: EnvDef, path: str) -> EnvDef fails { Local } {
+    match (higher, lower) {
+        (.Plain(v), .Plain(_)) => .Plain(v.clone())
+        (
+            .Table { value: hv, value_base: hb, force: hf, relative: hr }
+            .Table { value: lv, value_base: lb, force: lf, relative: lr }
+        ) => {
+            let (value, value_base) = if hv.is_some() { (hv.clone(), hb.clone()) } else { (lv.clone(), lb.clone()) }
+            let force = if hf.is_some() { hf } else { lf }
+            let relative = if hr.is_some() { hr } else { lr }
+            .Table { value, value_base, force, relative }
+        }
+        _ => fail local("Cargo config $path has a conflicting [env] entry")
+    }
+}
+
+/// Resolves Cargo's `[env]` table for local program and test execution across `paths` (ordered from
+/// highest to lowest precedence, with legacy `config` before `config.toml` per config directory).
+/// Returns only `KEY=VALUE` entries to overlay onto the child's environment. Fails `Local` before
+/// execution if any relevant config is unreadable, malformed, or uses an unsupported feature.
+pub fn runtime_env(dir: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Local } {
+    let chosen_dirs: Set<str> = Set.new()
+    let merged: Map<str, EnvDef> = Map.new()
+    for raw_path in paths {
+        let abs_path = if raw_path.starts_with("/") { raw_path.clone() } else { std.path.join(dir, raw_path) }
+        let parent_dir = std.path.normalize(std.path.parent(abs_path) ?? "/")
+        if chosen_dirs.contains(parent_dir) { continue }
+        let present = try {
+            let _ = std.sys.Fs.lstat(abs_path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => false
+            _ => fail local("Cargo config $abs_path is not readable")
+        }
+        if !present { continue }
+        let _ = chosen_dirs.insert(parent_dir)
+        let text = try { std.sys.Fs.read_text(abs_path)? } catch { _ => fail local("Cargo config $abs_path is not readable") }
+        let doc = try { toml.parse(text)? } catch { _ => fail local("Cargo config $abs_path is not valid TOML") }
+        if doc.get("include").is_some() { fail local("Cargo config $abs_path uses include, which kiln leaves to local Cargo") }
+        let .Some(env_val) = doc.get("env") else { continue }
+        let .Table { entries } = env_val else { fail local("Cargo config $abs_path has a non-table [env]") }
+        let base_dir = config_base_dir(abs_path)
+        for entry in entries {
+            let key = entry.key
+            if key.is_empty() || key.contains("=") || key.contains("\0") {
+                fail local("Cargo config $abs_path has an invalid [env] key")
+            }
+            let incoming = parse_env_def(entry.value, base_dir, abs_path)?
+            if merged.lookup(key) is .Some(existing) {
+                merged.insert(key.clone(), merge_env_def(existing, incoming, abs_path)?)
+            } else {
+                merged.insert(key.clone(), incoming)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let keys: Vec<str> = []
+    for k in merged.keys_view() { keys.push(k.clone()) }
+    for key in keys {
+        let .Some(def) = merged.lookup(key) else { continue }
+        let (raw_val, force, relative, base_dir) = match def {
+            .Plain(v) => (v, false, false, "")
+            .Table { value, value_base, force, relative } => {
+                let .Some(v) = value else { fail local("Cargo config [env] entry $key has no value") }
+                (v, force ?? false, relative ?? false, value_base)
+            }
+        }
+        if !force && std.sys.Env.var_bytes(key).is_some() { continue }
+        let final_val = if relative { join_relative(base_dir, raw_val) } else { raw_val }
+        out.push("$key=$final_val")
+    }
+    out
+}
+
+/// Builds a child process's full environment by overlaying `overrides` (`KEY=VALUE`) onto the
+/// current process's environment in order, without mutating this process's environment.
+fn merge_child_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Map<str, str> = Map.new()
+    for e in std.sys.Env.vars_bytes() {
+        entries.insert(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value))
+    }
+    for ov in overrides {
+        if (try ov.find("=")).ok() is .Some(eq) {
+            entries.insert(ov[0..eq].clone(), ov[eq + 1..ov.len()].clone())
+        }
+    }
+    let out: Vec<str> = []
+    entries.for_each { k, v => out.push("$k=$v") }
+    out
+}
+
+fn shown(dir: str, path: str) -> str { kiln.wire.within(dir, path) ?? path.clone() }
+
+fn package_of(m: Metadata, p: kiln.wire.Program) -> Option<Package> {
+    for pkg in m.packages { if pkg.id == p.package { return .Some(pkg.clone()) } }
+    let manifest = "${p.package_dir}/Cargo.toml"
+    for pkg in m.packages { if pkg.manifest_path == manifest { return .Some(pkg.clone()) } }
+    .None
+}
+
+/// Names the one program that `cargo run` means. Cargo itself explains the problem when there is none.
+pub fn name_program(m: Metadata, c: kiln.cargo.Command, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Local } {
+    if c.picks { return [] }
+    let found: Vec<str> = []
+    for p in chosen_packages(m, c, dir) {
+        for t in p.targets {
+            if !t.kind.contains("bin") { continue }
+            if p.default_run is .Some(name) { if t.name != name { continue } }
+            found.push(t.name.clone())
+        }
+    }
+    if found.len() != 1 { fail local("") }
+    ["--bin", found[0].clone()]
+}
+
+/// Becomes the program that `cargo run` built.
+pub fn run_program(m: Metadata, target_dir: str, c: kiln.cargo.Command, programs: Vec<kiln.wire.Program>, dir: str, cargo: str, env: Vec<str>, out: Output) -> u8 needs { kiln.machine.Native, std.sys.Stdio } fails { Local } {
+    for p in programs {
+        if !p.executable || p.is_test { continue }
+        let at = place(target_dir, p, c.target)
+        let variables: Vec<str> = []
+        for v in env { variables.push(v.clone()) }
+        if package_of(m, p) is .Some(package) {
+            for v in package_variables(cargo, package) { variables.push(v.clone()) }
+        }
+        let words: Vec<str> = [at.clone()]
+        for a in c.program { words.push(a.clone()) }
+        out.status("Running", "`${std.text.join([shown(dir, at)], "")}${if c.program.is_empty() { "" } else { " " }}${std.text.join(c.program, " ")}`")
+        return kiln.machine.become_with_env(words, variables)
+    }
+    fail local("Worker result contained no runnable binary")
+}
+
+fn kind_order(kind: str) -> u64 {
+    match kind { "bin" => 1, "test" => 2, "bench" => 3, "example" => 4, _ => 0 }
+}
+
+fn option_of(p: kiln.wire.Program) -> str {
+    match p.kind { "bin" => "--bin ${p.name}", "test" => "--test ${p.name}", "bench" => "--bench ${p.name}", "example" => "--example ${p.name}", _ => "--lib" }
+}
+
+/// Runs the test programs in cargo's order, each in its package's folder.
+pub fn run_tests(m: Metadata, target_dir: str, c: kiln.cargo.Command, programs: Vec<kiln.wire.Program>, dir: str, cargo: str, env: Vec<str>, out: Output) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let tests: Vec<kiln.wire.Program> = []
+    for p in programs { if p.is_test && p.executable { tests.push(p.clone()) } }
+    tests.sort_by { a, b =>
+        let by_package = std.text.cmp(a.package, b.package)
+        if by_package != .Equal { return by_package }
+        let by_kind = kind_order(a.kind).cmp(kind_order(b.kind))
+        if by_kind != .Equal { by_kind } else { std.text.cmp(a.name, b.name) }
+    }
+    let failed: Vec<str> = []
+    for p in tests {
+        let at = place(target_dir, p, c.target)
+        let source = shown(p.package_dir, p.source)
+        let title = if p.kind == "test" || p.kind == "bench" { source } else { "unittests $source" }
+        if c.no_run {
+            out.status("Executable", "$title (${shown(dir, at)})")
+            continue
+        }
+        out.status("Running", "$title (${shown(dir, at)})")
+        let package = package_of(m, p)
+        let variables: Vec<str> = []
+        for v in env { variables.push(v.clone()) }
+        if package is .Some(k) {
+            for v in package_variables(cargo, k) { variables.push(v.clone()) }
+        }
+        if p.kind == "test" || p.kind == "bench" {
+            for bin in programs {
+                if bin.package == p.package && bin.kind == "bin" && bin.executable && !bin.is_test {
+                    variables.push("CARGO_BIN_EXE_${bin.name}=${place(target_dir, bin, c.target)}")
+                }
+            }
+        }
+        let command = std.sys.command(at)
+        command.args = c.program.clone()
+        command.cwd = p.package_dir.clone()
+        command.env = .Some(merge_child_env(variables))
+        let child = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let ended = try { std.sys.IoChild.close_exit(std.sys.spawn_io(command, child)?)? } catch { _ => .Unknown }
+        if ended is .Code { code: 0 } { continue }
+        let name = if package is .Some(k) { k.name.clone() } else { "" }
+        let again = if m.workspace_members.len() > 1 { "-p $name ${option_of(p)}" } else { option_of(p) }
+        out.show("\u{1b}[1m\u{1b}[91merror\u{1b}[0m: test failed, to rerun pass `$again`\n")
+        if !c.no_fail_fast { return 101 }
+        failed.push(again)
+    }
+    if failed.is_empty() { return 0 }
+    out.show("\u{1b}[1m\u{1b}[91merror\u{1b}[0m: ${failed.len()} target${if failed.len() == 1 { "" } else { "s" }} failed:\n")
+    for f in failed { out.show("    `$f`\n") }
+    101
+}
+
+/// Whether the command would also run doc tests: a chosen library has code in its doc comments.
+pub fn has_doc_tests(p: kiln.project.Project, m: Metadata, c: kiln.cargo.Command, dir: str, files: Vec<kiln.wire.File>) -> bool needs { std.sys.Fs } {
+    if c.picks || c.no_run { return false }
+    for package in chosen_packages(m, c, dir) {
+        let library = false
+        for t in package.targets { if t.doctest && (t.kind.contains("lib") || t.kind.contains("rlib") || t.kind.contains("proc-macro")) { library = true } }
+        if !library { continue }
+        let folder = std.path.parent(package.manifest_path) ?? ""
+        for f in files {
+            let full = "${p.root}/${f.path}"
+            if !full.ends_with(".rs") || kiln.wire.within(folder, full) is .None { continue }
+            for line in ((try std.sys.Fs.read_text(full)).ok() ?? "").lines() {
+                let l = line.trim()
+                if (l.starts_with("///") || l.starts_with("//!")) && l.contains("```") || l.starts_with("#") && l.contains("doc") && l.contains("include_str!") { return true }
+            }
+        }
+    }
+    false
+}

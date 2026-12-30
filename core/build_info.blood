@@ -1,0 +1,5 @@
+namespace kiln.version
+
+/// Compiled release string. Plain `blood build` uses `"dev"`.
+/// Clean release packaging runs `scripts/stamp-release.sh` to derive `X.Y.Z` from `package.blood`.
+pub const RELEASE: str = "dev"

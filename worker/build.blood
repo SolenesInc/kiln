@@ -1,0 +1,576 @@
+namespace kiln.worker
+
+/// What one worker is: its folder, its build image and its limits.
+pub struct Setup {
+    pub folder: str
+    /// The image's folder, and its name with the version.
+    pub image: str
+    pub image_id: str
+    /// Rust toolchains installed inside the image.
+    pub rusts: Vec<str> = []
+    /// How many crates one build compiles at once, and how many builds run at once. All builds use one mbx store, and
+    /// mbx starts no more compilers for all of them together than there are cores and memory for.
+    pub jobs: u64
+    pub places: u64
+    /// The worker closes when others leave it fewer cores.
+    pub least_cores: f64
+    pub results_limit: u64
+    pub homes_limit: u64
+    /// Allows `http://127.0.0.1:` and `http://localhost:` in `[[fetch]]` (set from `KILN_ALLOW_HTTP_FETCH=1` for local E2E).
+    pub allow_http_fetch: bool = false
+    /// Local loopback URL of the worker's peer-aggregating mbx cache proxy (empty when disabled).
+    pub mbx_proxy: str = ""
+    /// Priority used for remote and warm builds (own-machine builds always run at `Normal`).
+    pub idle_priority: SandboxPriority = .Nice
+}
+
+/// One accepted build.
+pub struct Work { pub id: u64, pub address: kiln.wire.Address, pub home: str, pub request: kiln.wire.Request, pub own_machine: bool = false }
+
+/// Probes whether unprivileged Linux `SCHED_IDLE` (`chrt --idle 0 nice -n 19`) works on this host.
+pub fn probe_chrt_idle() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("chrt")
+    c.args = ["--idle", "0", "nice", "-n", "19", "true"]
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let res: Option<std.sys.Output> = try std.sys.Process.run(c)
+    res.is_some()
+}
+
+/// How a build ended. `Broken`: the worker could not run it, so nothing is known about the project.
+/// `Skipped`: another answering worker already kept the exact key, so compiling was skipped.
+@derive(Eq, Show)
+pub enum End { Done, Skipped, Failed(u8), Broken(str), Stopped }
+
+fn zone_dir(s: Setup, zone: str) -> str { "${s.folder}/zones/$zone" }
+
+pub fn store_of(s: Setup, zone: str) -> kiln.pieces.Store { kiln.pieces.Store { dir: "${zone_dir(s, zone)}/pieces" } }
+
+pub fn result_path(s: Setup, a: kiln.wire.Address) -> str { "${zone_dir(s, a.zone)}/results/${a.image}/${a.key}" }
+
+pub fn build_dir(s: Setup, id: u64) -> str { "${s.folder}/builds/$id" }
+
+/// The pieces that the worker lacks for a request.
+pub fn missing(s: Setup, zone: str, r: kiln.wire.Request) -> Vec<str> needs { std.sys.Fs } {
+    let store = store_of(s, zone)
+    let asked: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in r.files {
+        for p in f.pieces {
+            if asked.insert(p.clone()) && !kiln.pieces.has(store, p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Removes fetch mountpoints left in `$home/source` by an earlier build and prunes empty parent dirs.
+fn clean_old_fetch_mounts(home: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mounts_file = "$home/fetch-mounts.json"
+    let old = try { std.json.decode<Vec<str>>(std.sys.Fs.read_text(mounts_file)?)? } catch { _ => [] }
+    let _ = try std.sys.Fs.remove(mounts_file)
+    for rel in old {
+        if !kiln.wire.is_inside(rel) { continue }
+        let full = "$source/$rel"
+        let _ = try std.sys.Fs.remove_tree(full)
+        let cur = std.path.parent(full) ?? source.clone()
+        while cur != source && kiln.wire.within(source, cur).is_some() {
+            let entries = (try std.sys.Fs.list(cur)).ok() ?? []
+            if !entries.is_empty() { break }
+            if (try std.sys.Fs.remove_tree(cur)).is_err() { break }
+            cur = std.path.parent(cur) ?? source.clone()
+        }
+    }
+}
+
+/// Makes the home's source folder equal to the request. Files that did not change keep their time, so cargo
+/// compiles only what did. The list of files is gone while the folder changes: after an interruption the
+/// next build starts from an empty folder.
+fn write_source(s: Setup, w: Work, home: str, piece_workers: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused } {
+    let source = "$home/source"
+    let list = "$home/files.json"
+    let before: Map<str, kiln.wire.File> = Map.new()
+    let known = try { std.json.decode<Vec<kiln.wire.File>>(std.sys.Fs.read_text(list)?)? } catch { _ => [] }
+    if known.is_empty() { std.sys.Fs.remove_tree(source)? } else { clean_old_fetch_mounts(home, source)? }
+    let _ = try std.sys.Fs.remove("$home/fetch-mounts.json")
+    std.sys.Fs.remove_tree(list)?
+    std.sys.Fs.make_dir_all(source)?
+    for f in known { before.insert(f.path.clone(), f.clone()) }
+
+    let store = store_of(s, w.address.zone)
+    let changed: Vec<kiln.wire.File> = []
+    for f in w.request.files {
+        if before.remove(f.path) is .Some(old) {
+            if old == f { continue }
+            std.sys.Fs.remove_tree("$source/${f.path}")?
+        }
+        changed.push(f.clone())
+    }
+    for path in before.keys_view() { std.sys.Fs.remove_tree("$source/$path")? }
+    for f in changed {
+        let to = "$source/${f.path}"
+        // An empty folder that a removed file left behind may stand where a file goes now.
+        std.sys.Fs.remove_tree(to)?
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? source)?
+        if f.link.is_empty() { kiln.pieces.write_file_parallel(store, f.pieces, to, f.exec, piece_workers)? } else { std.sys.Fs.symlink(f.link, to)? }
+    }
+    std.sys.write_text(list, std.json.encode(w.request.files))?
+}
+
+/// Runs `c` to its end, or until `stop` says so, aborting the whole process group on stop.
+pub fn run_cmd_until(c: std.sys.Command, stdout: str, stderr: str, stop: () -> bool from { stop }) -> Option<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: stdout.clone(), append: false }
+        stderr: .File { path: stderr.clone(), append: stdout == stderr }
+        own_group: true
+        reset_sigpipe: true
+    })?
+    loop {
+        let ended = try { child.wait_within(200_000_000)? } catch { e => { child.abort(); fail e } }
+        if ended is .Some(exit) {
+            child.abort()
+            return .Some(match exit { .Code { code } => code, .Signal { .. } | .Unknown => 137 })
+        }
+        if stop() {
+            child.abort()
+            return .None
+        }
+    }
+}
+
+/// Runs a sandbox/cargo command with minimal PATH, until end or `stop`.
+fn run_until(command: Vec<str>, stdout: str, stderr: str, stop: () -> bool from { stop }) -> Option<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(command[0].clone())
+    c.args = command.slice(1, command.len())
+    c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    run_cmd_until(c, stdout, stderr, stop)?
+}
+
+/// Downloads the crates of the request's lock file, once for each lock file.
+fn fetch(s: Setup, w: Work, p: Places, priority: SandboxPriority, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lock = kiln.wire.within(w.request.root, "${w.request.workspace}/Cargo.lock") ?? ""
+    let pieces: Vec<str> = []
+    for f in w.request.files { if f.path == lock { pieces = f.pieces.clone() } }
+    if pieces.is_empty() { return .Broken("request is missing Cargo.lock") }
+    let mark = "${p.cargo}/kiln-fetched/${std.text.join(pieces, "-")}"
+    if std.sys.Fs.exists(mark)? { return .Done }
+    let log = "${build_dir(s, w.id)}/fetch"
+    let code = run_until(fetch_command(p, "${w.request.workspace}/Cargo.toml", priority), log, log, stop)?
+    let .Some(c) = code else { return .Stopped }
+    if c != 0 { return .Broken("could not download crates with cargo fetch: ${last_line(std.sys.Fs.read_text(log)?)}") }
+    std.sys.Fs.make_dir_all("${p.cargo}/kiln-fetched")?
+    std.sys.write_text(mark, "")?
+    .Done
+}
+
+/// Prefetches compiled crates from peer workers into `/mbx` before starting the network-free build sandbox.
+/// Best-effort: if no peer holds the manifest or a peer is unreachable, the build proceeds offline as usual.
+fn prefetch_crates(s: Setup, w: Work, p: Places, mbx: str, priority: SandboxPriority, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if s.mbx_proxy.is_empty() { return .Done }
+    let log = "${build_dir(s, w.id)}/prefetch"
+    let code = run_until(prefetch_command(p, mbx, s.mbx_proxy, w.address.zone, w.request, priority), log, log, stop)?
+    if code is .None { return .Stopped }
+    .Done
+}
+
+fn last_line(text: str) -> str {
+    let last = ""
+    for l in text.lines() { if !l.trim().is_empty() { last = l.trim() } }
+    last
+}
+
+/// The zone that the server gives every machine today.
+const ZONE: str = "own"
+
+/// Checks an empty crate, alone. mbx fails when several first builds make its store at once: 22 of 200 did, and none of
+/// 200 after this one (29 December 2026, four at once on two x86-64 Linux hosts). It also shows that the sandbox works here.
+pub fn prepare(s: Setup, rusts: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    let folder = "${s.folder}/first-build"
+    let zone = zone_dir(s, ZONE)
+    let w = Writable { target: "$folder/target", kits: "$folder/kits", mbx: "$zone/mbx", zig: "$zone/zig" }
+    for dir in ["$folder/source/src", "$folder/cargo", w.target.clone(), w.kits.clone(), w.mbx.clone(), w.zig.clone()] { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text("$folder/source/Cargo.toml", "[package]\nname = \"first-build\"\nedition = \"2021\"\n")?
+    // Cargo writes a lock file again that looks different from its own, and the source is read-only in the sandbox.
+    std.sys.write_text("$folder/source/Cargo.lock", "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"first-build\"\nversion = \"0.0.0\"\n")?
+    std.sys.write_text("$folder/source/src/lib.rs", "")?
+    for rust in rusts {
+        let p = Places { image: s.image.clone(), rust: rust.clone(), source: "$folder/source", root: kiln.wire.SANDBOX_ROOT.clone(), cargo: "$folder/cargo" }
+        let r = kiln.wire.Request { root: kiln.wire.SANDBOX_ROOT.clone(), dir: kiln.wire.SANDBOX_ROOT.clone(), workspace: kiln.wire.SANDBOX_ROOT.clone(), target_dir: kiln.wire.SANDBOX_TARGET.clone(), target: "x86_64-unknown-linux-gnu", rust: rust.clone(), args: ["check"], env: [], files: [] }
+        let log = "$folder/log"
+        if run_until(build_command(p, w, r, s.jobs, .Normal), "$folder/messages", log, { => false })? != .Some(0) {
+            fail kiln.wire.Refused { why: "worker startup self-check failed: ${last_line(std.sys.Fs.read_text(log) ?? "")}" }
+        }
+    }
+    std.sys.Fs.remove_tree(folder)?
+}
+
+/// 2 seconds: coarse filesystem timestamp guard (same rationale as client/cache.blood) so files
+/// written within 2 s of `collect()` are not persisted into the cross-build cache.
+const WORKER_FRESH_NS: i64 = 2_000_000_000
+
+/// 10,000 entries: a multi-binary crate has ~260 shared `.rlib` kit inputs and a large workspace
+/// has < 2,000 compiled `.rlib`s (29 Dec 2026), so 10,000 holds several projects without unbounded growth.
+const KIT_CACHE_LIMIT: u64 = 10_000
+
+/// In-worker stat-to-content cache for plain kit inputs and binaries across builds. Every cache
+/// hit is still verified against the zone's piece store via `kiln.pieces.has`.
+pub struct KitCache {
+    entries: Map<str, kiln.pieces.Content>
+}
+
+pub fn KitCache.new() -> KitCache { KitCache { entries: Map.new() } }
+
+/// Builds a request in its home, and keeps the result when cargo succeeds.
+/// Also answers how many ms cargo worked. That leaves out the download of crates, which says nothing about this machine.
+pub fn build(s: Setup, w: Work, kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>, fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, stop: () -> bool from { stop }) -> (End, i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ms: i64 = 0
+    let end = steps_or_broken(s, w, kit_cache, fetch_locks, mut ms, stop)
+    (end, ms)
+}
+
+fn steps_or_broken(s: Setup, w: Work, kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>, fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, mut ms: i64, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try { build_steps(s, w, kit_cache, fetch_locks, mut ms, stop)? } catch {
+        std.sys.IoError { path, kind } => .Broken("worker disk error at $path ($kind)")
+        kiln.wire.Refused { why } => .Broken(why)
+        std.Malformed { .. } => .Broken("could not read build log (invalid UTF-8)")
+    }
+}
+
+fn build_steps(s: Setup, w: Work, kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>, fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, mut ms: i64, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused, std.Malformed } {
+    let zone = zone_dir(s, w.address.zone)
+    let home = "${s.folder}/homes/${w.home}"
+    let piece_workers = std.num.min(std.num.max(s.jobs, 1), kiln.pieces.MAX_PIECE_WORKERS)
+    let p = Places { image: s.image.clone(), rust: w.request.rust.clone(), source: "$home/source", root: w.request.root.clone(), cargo: "$zone/cargo" }
+    let writable = Writable { target: "$home/target", kits: "$home/kits", mbx: "$zone/mbx", zig: "$zone/zig" }
+    for dir in [p.cargo.clone(), writable.target.clone(), writable.kits.clone(), writable.mbx.clone(), writable.zig.clone()] { std.sys.Fs.make_dir_all(dir)? }
+    write_source(s, w, home, piece_workers)?
+    let (ext_end, mounts) = fetch_external(s, w, home, p.source, fetch_locks, stop)?
+    if ext_end != .Done { return ext_end }
+    p.mounts = mounts
+    let priority = if w.own_machine { SandboxPriority.Normal } else { s.idle_priority }
+    let fetched = fetch(s, w, p, priority, stop)?
+    if fetched != .Done { return fetched }
+    let prefetched = prefetch_crates(s, w, p, writable.mbx, priority, stop)?
+    if prefetched != .Done { return prefetched }
+
+    let messages = "${build_dir(s, w.id)}/messages"
+    let log = "${build_dir(s, w.id)}/log"
+    let began = now_ms()
+    let ended = run_until(build_command(p, writable, w.request, s.jobs, priority), messages, log, stop)?
+    ms = now_ms() - began
+    let .Some(code) = ended else { return .Stopped }
+    if code != 0 {
+        let first = std.sys.Fs.read_text(log)?
+        return if first.starts_with("bwrap: ") || first.starts_with("chrt: ") || first.starts_with("nice: ") {
+            .Broken("sandbox failed to start: ${last_line(first)}")
+        } else {
+            .Failed(code)
+        }
+    }
+
+    // The sandbox and every process in it are gone, so nothing changes the target folder now.
+    let store = store_of(s, w.address.zone)
+    let programs = collect(store, w.address.zone, w.request, std.sys.Fs.read_text(messages)?, writable, kit_cache, piece_workers)?
+    let result = kiln.wire.Result {
+        output: kiln.pieces.add(store, log)?.pieces
+        messages: kiln.pieces.add(store, messages)?.pieces
+        programs
+    }
+    let path = result_path(s, w.address)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(result)))?
+    .Done
+}
+
+@derive(std.Json)
+struct Message { reason: str }
+
+@derive(std.Json)
+struct Target { kind: Vec<str>, name: str, src_path: str }
+
+@derive(std.Json)
+struct Profile { r#test: bool }
+
+@derive(std.Json)
+struct Artifact { package_id: str, manifest_path: str, target: Target, profile: Profile, filenames: Vec<str>, executable: Option<str> }
+
+/// Keyed on (zone, dev, inode, size, mtime_ns) — intentionally excluding `ctime`, because POSIX
+/// `link(2)` and `unlink(2)` in `mac-link` bump `st_ctime` on unchanged pooled inodes while
+/// leaving `st_mtime` untouched; writes and truncations always update `st_mtime`.
+fn stat_cache_key(zone: str, at: std.sys.Stat) -> str {
+    "$zone:${at.dev}:${at.inode}:${at.len}:${at.modified.ns}"
+}
+
+fn is_worker_stat_stable(cutoff_ns: i64, at: std.sys.Stat) -> bool {
+    at.modified.ns < cutoff_ns
+}
+
+fn store_has_all(store: kiln.pieces.Store, pieces: Vec<str>, mut touched: Set<str>) -> bool needs { std.sys.Fs } {
+    for sum in pieces {
+        if touched.contains(sum) { continue }
+        if !kiln.pieces.has(store, sum) { return false }
+        let _ = touched.insert(sum.clone())
+    }
+    true
+}
+
+fn add_cached(
+    store: kiln.pieces.Store
+    zone: str
+    path: str
+    at: std.sys.Stat
+    cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, kiln.pieces.Content>
+    mut touched: Set<str>
+    cutoff_ns: i64
+    piece_workers: u64
+) -> kiln.pieces.Content needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let key = stat_cache_key(zone, at)
+    // Per-build deduplication (lock-free): the sandbox is dead, so an inode hashed in kit 1 is immutable for kits 2..N.
+    if seen.lookup(key) is .Some(c) { return c }
+    let stable = is_worker_stat_stable(cutoff_ns, at)
+    if stable {
+        let found = std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.lookup(key) })
+        if found is .Some(c) {
+            if store_has_all(store, c.pieces, mut touched) {
+                seen.insert(key, c.clone())
+                return c
+            }
+        }
+    }
+    let content = kiln.pieces.add_parallel(store, path, piece_workers)?
+    for sum in content.pieces { let _ = touched.insert(sum.clone()) }
+    seen.insert(key.clone(), content.clone())
+    if stable {
+        std.sync.Shared.with_mutex(cache, { mut kc =>
+            if kc.entries.len() >= KIT_CACHE_LIMIT { kc.entries.clear() }
+            kc.entries.insert(key.clone(), content.clone())
+        })
+    }
+    content
+}
+
+/// Reads from cargo's messages which programs the build made, and stores them.
+fn collect(
+    store: kiln.pieces.Store
+    zone: str
+    r: kiln.wire.Request
+    messages: str
+    w: Writable
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    piece_workers: u64 = 1
+) -> Vec<kiln.wire.Program> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused } {
+    let target_real = std.sys.Fs.resolve(w.target)?
+    let kits_real = std.sys.Fs.resolve(w.kits)?
+    let cutoff_ns = std.sys.Clock.wall().ns - WORKER_FRESH_NS
+    let seen: Map<str, kiln.pieces.Content> = Map.new()
+    let touched: Set<str> = Set.new()
+    let out: Vec<kiln.wire.Program> = []
+    for line in messages.lines() {
+        if !line.starts_with("{") { continue }
+        let m = try { std.json.decode<Message>(line)? } catch { _ => continue }
+        if m.reason != "compiler-artifact" { continue }
+        let a = try { std.json.decode<Artifact>(line)? } catch { _ => fail kiln.wire.Refused { why: "could not parse Cargo artifact JSON" } }
+        let paths: Vec<str> = []
+        if a.executable is .Some(e) { paths.push(e.clone()) } else if a.target.kind.contains("cdylib") || a.target.kind.contains("staticlib") {
+            for f in a.filenames { if f.ends_with(".so") || f.ends_with(".dylib") || f.ends_with(".a") { paths.push(f.clone()) } }
+        }
+        for path in paths {
+            let .Some(inside) = kiln.wire.within(r.target_dir, path) else { fail kiln.wire.Refused { why: "build wrote $path outside /target" } }
+            let file = "${w.target}/$inside"
+            let at = check_plain_stat(target_real, w.target, inside)?
+            let program = kiln.wire.Program {
+                path: inside
+                package: a.package_id.clone()
+                package_dir: std.path.parent(a.manifest_path) ?? ""
+                kind: if a.target.kind.is_empty() { "" } else { a.target.kind[0].clone() }
+                kinds: a.target.kind.clone()
+                name: a.target.name.clone()
+                source: a.target.src_path.clone()
+                is_test: a.profile.r#test
+                executable: a.executable.is_some()
+            }
+            if kit_of(file, at)? is .Some(id) {
+                program.kit = .Some(read_kit(store, zone, kits_real, w.kits, id, kit_cache, mut seen, mut touched, cutoff_ns, piece_workers)?)
+            } else {
+                let content = add_cached(store, zone, file, at, kit_cache, mut seen, mut touched, cutoff_ns, piece_workers)?
+                program.size = content.size
+                program.pieces = content.pieces
+            }
+            out.push(program)
+        }
+    }
+    sweep_kit_pool(kits_real, w.kits)
+    out
+}
+
+/// Refuses a path that a build wrote when it is no file, or when any part of it is a link. A link would make
+/// the worker read a file of its own machine, which the build itself could not see.
+fn check_plain_stat(folder_real: str, folder: str, inside: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    let path = "$folder/$inside"
+    let at = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail kiln.wire.Refused { why: "$inside is not a plain file" }
+        e => fail e
+    }
+    if at.kind != .File || std.sys.Fs.resolve(path)? != "$folder_real/$inside" {
+        fail kiln.wire.Refused { why: "$inside is not a plain file" }
+    }
+    at
+}
+
+/// The kit that stands for a Mac program, when `file` is what the linker's stand-in wrote.
+fn kit_of(file: str, at: std.sys.Stat) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at.len != 41 { return .None }
+    let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => return .None }
+    // Verify ASCII terminator at byte 40 before slicing [8..40], so crafted multibyte UTF-8 never traps.
+    if text.len() != 41 || text.byte(40) != '\n' || !text.starts_with("KILNKIT ") { return .None }
+    let id = text[8..40]
+    if std.enc.is_lower_hex(id) { .Some(id.clone()) } else { .None }
+}
+
+fn read_kit(
+    store: kiln.pieces.Store
+    zone: str
+    kits_real: str
+    kits: str
+    id: str
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, kiln.pieces.Content>
+    mut touched: Set<str>
+    cutoff_ns: i64
+    piece_workers: u64
+) -> kiln.wire.Kit needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused } {
+    let dir = "$kits/$id"
+    let _ = check_plain_stat(kits_real, kits, "$id/args")?
+    let text = try { std.sys.Fs.read_text("$dir/args")? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => fail kiln.wire.Refused { why: "could not read link kit args" } }
+    let kit = kiln.wire.Kit { args: text.lines(), inputs: [] }
+    // Verify `$id/in` itself is a real directory under `kits_real` (not a symlink).
+    let in_dir = "$dir/in"
+    let in_st = try { std.sys.Fs.lstat(in_dir)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail kiln.wire.Refused { why: "$id/in is not a plain file" }
+        e => fail e
+    }
+    if in_st.kind != .Dir || std.sys.Fs.resolve(in_dir)? != "$kits_real/$id/in" {
+        fail kiln.wire.Refused { why: "$id/in is not a plain file" }
+    }
+    for f in std.sys.Fs.list(in_dir)? {
+        let at = check_plain_stat(kits_real, kits, "$id/in/${f.name}")?
+        let content = add_cached(store, zone, "$in_dir/${f.name}", at, kit_cache, mut seen, mut touched, cutoff_ns, piece_workers)?
+        kit.inputs.push(kiln.wire.File { path: f.name.clone(), size: content.size, pieces: content.pieces })
+    }
+    kit
+}
+
+/// Removes pooled kit inputs that no kit references any more (`nlink == 1`), abandoned `.tmp.*`
+/// staging files from killed builds, and stray symlinks, while strictly refusing to follow a
+/// symlinked `.pool` directory outside `kits_real`.
+fn sweep_kit_pool(kits_real: str, kits: str) needs { std.sys.Fs } {
+    let pool = "$kits/.pool"
+    let pool_st = try { std.sys.Fs.lstat(pool)? } catch { _ => return }
+    if pool_st.kind == .Symlink {
+        let _ = try std.sys.Fs.remove(pool)
+        return
+    }
+    if pool_st.kind != .Dir { return }
+    let resolved = (try std.sys.Fs.resolve(pool)).ok() ?? ""
+    if resolved != "$kits_real/.pool" { return }
+    let entries = (try std.sys.Fs.list(pool)).ok() ?? []
+    // First pass: remove staging `.tmp.*` files left by aborted mac-link runs (which can hold
+    // `nlink == 2` alongside a committed pool entry if killed between link() and unlink()).
+    for e in entries {
+        if !e.name.starts_with(".tmp.") { continue }
+        let full = "$pool/${e.name}"
+        if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
+            if st.kind == .File || st.kind == .Symlink { let _ = try std.sys.Fs.remove(full) }
+        }
+    }
+    // Second pass: sweep unreferenced pooled entries (`nlink == 1`) and stray symlinks.
+    for e in entries {
+        if e.name.starts_with(".tmp.") { continue }
+        let full = "$pool/${e.name}"
+        if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
+            if st.kind == .Symlink || (st.kind == .File && st.nlink == 1) {
+                let _ = try std.sys.Fs.remove(full)
+            }
+        }
+    }
+}
+
+/// A result's bytes, when the worker has all of it.
+pub fn read_result(s: Setup, a: kiln.wire.Address) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = result_path(s, a)
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let r = try { kiln.wire.parse_result(bytes)? } catch { _ => return .None }
+    let store = store_of(s, a.zone)
+    for p in kiln.wire.pieces_of(r) { if !kiln.pieces.has(store, p) { return .None } }
+    .Some(bytes)
+}
+
+fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if std.sys.Fs.exists(dir)? { for e in std.sys.Fs.list(dir)? { out.push(e.name.clone()) } }
+    out
+}
+
+pub fn all_results(s: Setup) -> Vec<kiln.wire.Address> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<kiln.wire.Address> = []
+    for zone in names("${s.folder}/zones")? {
+        for image in names("${zone_dir(s, zone)}/results")? {
+            for key in names("${zone_dir(s, zone)}/results/$image")? {
+                if kiln.wire.is_sum(key) { out.push(kiln.wire.Address { zone: zone.clone(), image: image.clone(), key: key.clone() }) }
+            }
+        }
+    }
+    out
+}
+
+/// Keeps the worker's disk within its limits, oldest first, and answers which results are gone. `discard` renames a
+/// home to `<home>.gone`, or answers false when a build uses it.
+pub fn prune(s: Setup, discard: (str) -> bool from { discard }) -> Vec<kiln.wire.Address> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    prune_homes(s, discard)?
+    let removed = false
+    for zone in names("${s.folder}/zones")? { if kiln.pieces.prune(store_of(s, zone), s.results_limit)? { removed = true } }
+    let gone: Vec<kiln.wire.Address> = []
+    if !removed { return gone }
+    for a in all_results(s)? {
+        if whole(s, a) { continue }
+        std.sys.Fs.remove(result_path(s, a))?
+        gone.push(a.clone())
+    }
+    gone
+}
+
+struct Home { name: str, used: i64 }
+
+/// Removes the homes that were unused longest. The newest one always stays, so a single large project works.
+fn prune_homes(s: Setup, discard: (str) -> bool from { discard }) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<Home> = []
+    for name in names("${s.folder}/homes")? {
+        if name.ends_with(".gone") {
+            std.sys.Fs.remove_tree("${s.folder}/homes/$name")?
+            continue
+        }
+        let list = "${s.folder}/homes/$name/files.json"
+        all.push(Home { name: name.clone(), used: if std.sys.Fs.exists(list)? { std.sys.Fs.stat(list)?.modified.ns } else { 0 } })
+    }
+    all.sort_by { a, b => a.used.cmp(b.used) }
+    for i in 0..all.len() {
+        if i + 1 == all.len() || disk_use("${s.folder}/homes")? <= s.homes_limit { return }
+        if discard(all[i].name) { std.sys.Fs.remove_tree("${s.folder}/homes/${all[i].name}.gone")? }
+    }
+}
+
+fn disk_use(dir: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("du")
+    c.args = ["-sk", dir.clone()]
+    let out = try { std.sys.Process.run(c)?.stdout } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, std.sys.Nonzero { .. } => return 0 }
+    let parts = out.split("\t")
+    (std.num.parse_u64(parts[0]) ?? 0) * 1024
+}
+
+/// Like `read_result`, but does not count as using the result.
+fn whole(s: Setup, a: kiln.wire.Address) -> bool needs { std.sys.Fs } {
+    let r = try { kiln.wire.parse_result(std.sys.Fs.read(result_path(s, a))?)? } catch { _ => return false }
+    let store = store_of(s, a.zone)
+    for p in kiln.wire.pieces_of(r) { if !kiln.pieces.holds(store, p) { return false } }
+    true
+}

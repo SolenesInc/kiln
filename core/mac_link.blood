@@ -1,0 +1,430 @@
+namespace kiln.mac_link
+
+/// A validated token from a Mac link kit, parsed against the allowlist of `cc` and `ld` options.
+/// Shared by the Mac client (`client/programs.blood`) and linker kit parsing.
+@derive(Eq, Show)
+pub enum Arg {
+    /// A validated literal token passed directly to `cc`.
+    Literal(str)
+    /// A validated linkable kit input (`IN/<name>`), resolved to a local unpacked file path.
+    Input(str)
+    /// A validated kit filelist (`FILELIST/<name>`), rewritten to `-Xlinker -filelist -Xlinker <path>`.
+    Filelist(str)
+    /// A validated Apple `ld` token passed as `-Xlinker <tok>`.
+    LinkerLiteral(str)
+    /// A validated kit input (`IN/<name>`) passed to Apple `ld` as `-Xlinker <resolved_path>`.
+    LinkerInput(str)
+}
+
+@derive(Copy, Eq)
+enum ValueKind {
+    Arch
+    Version
+    LibName
+    FrameworkName
+    MachOIdent
+    InstallName
+    Rpath
+    Symbol
+    UndefinedMode
+    KitFile
+    KitArchive
+}
+
+struct OptionSpec {
+    name: str
+    values: Vec<ValueKind>
+}
+
+/// Allowed `cc` driver options (top-level in `kit.args`). Inline-value forms
+/// (`-mmacosx-version-min=<ver>`, `-mmacos-version-min=<ver>`, `-l<name>`, `-weak-l<name>`),
+/// kit inputs (`IN/<name>`, `FILELIST/<name>`), and linker pass-through (`-Xlinker`, `-Wl,`)
+/// are handled explicitly in `parse_args`.
+/// Note: `-weak-l` is joined-only in Apple `cc` (`-weak-l<lib>`); a two-token `-weak-l <file>`
+/// causes clang to treat `<file>` as a positional input, so only the joined form is allowed.
+fn driver_options() -> Vec<OptionSpec> {
+    [
+        OptionSpec { name: "-nodefaultlibs", values: [] }
+        OptionSpec { name: "-nostdlib", values: [] }
+        OptionSpec { name: "-dynamiclib", values: [] }
+        OptionSpec { name: "-bundle", values: [] }
+        OptionSpec { name: "-dead_strip", values: [] }
+        OptionSpec { name: "-ObjC", values: [] }
+        OptionSpec { name: "-all_load", values: [] }
+        OptionSpec { name: "-pie", values: [] }
+        OptionSpec { name: "-no-pie", values: [] }
+        OptionSpec { name: "-arch", values: [.Arch] }
+        OptionSpec { name: "-framework", values: [.FrameworkName] }
+        OptionSpec { name: "-weak_framework", values: [.FrameworkName] }
+        OptionSpec { name: "-l", values: [.LibName] }
+        OptionSpec { name: "-install_name", values: [.InstallName] }
+        OptionSpec { name: "-compatibility_version", values: [.Version] }
+        OptionSpec { name: "-current_version", values: [.Version] }
+        OptionSpec { name: "-u", values: [.Symbol] }
+        OptionSpec { name: "-undefined", values: [.UndefinedMode] }
+    ]
+}
+
+/// Allowed Apple `ld` options carried inside `-Xlinker` and `-Wl,`.
+fn linker_options() -> Vec<OptionSpec> {
+    [
+        OptionSpec { name: "-dead_strip", values: [] }
+        OptionSpec { name: "-no_dead_strip_inits_and_terms", values: [] }
+        OptionSpec { name: "-ObjC", values: [] }
+        OptionSpec { name: "-all_load", values: [] }
+        OptionSpec { name: "-pie", values: [] }
+        OptionSpec { name: "-no_pie", values: [] }
+        OptionSpec { name: "-S", values: [] }
+        OptionSpec { name: "-x", values: [] }
+        OptionSpec { name: "-no_adhoc_codesign", values: [] }
+        OptionSpec { name: "-mark_dead_strippable_dylib", values: [] }
+        OptionSpec { name: "-exported_symbols_list", values: [.KitFile] }
+        OptionSpec { name: "-order_file", values: [.KitFile] }
+        OptionSpec { name: "-force_load", values: [.KitArchive] }
+        OptionSpec { name: "-sectcreate", values: [.MachOIdent, .MachOIdent, .KitFile] }
+        OptionSpec { name: "-rpath", values: [.Rpath] }
+        OptionSpec { name: "-install_name", values: [.InstallName] }
+        OptionSpec { name: "-compatibility_version", values: [.Version] }
+        OptionSpec { name: "-current_version", values: [.Version] }
+        OptionSpec { name: "-framework", values: [.FrameworkName] }
+        OptionSpec { name: "-weak_framework", values: [.FrameworkName] }
+        OptionSpec { name: "-u", values: [.Symbol] }
+        OptionSpec { name: "-exported_symbol", values: [.Symbol] }
+        OptionSpec { name: "-unexported_symbol", values: [.Symbol] }
+        OptionSpec { name: "-undefined", values: [.UndefinedMode] }
+    ]
+}
+
+/// Valid 1-16 character Mach-O segment or section name (ASCII alphanumeric or `_`).
+/// 16 bytes is the fixed Mach-O ABI size of `segname[16]` / `sectname[16]` in `<mach-o/loader.h>`.
+pub fn is_macho_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+/// Safe kit input filename: plain single-component relative name with no `/` or ASCII control bytes.
+pub fn is_kit_leaf(name: str) -> bool {
+    if !kiln.wire.is_inside(name) || name.contains("/") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Linkable Mach-O / archive input extensions accepted as positional `IN/<name>` or inside `FILELIST/<name>`.
+/// Rejects source/IR extensions (`.c`, `.cpp`, `.m`, `.s`, `.ll`, `.bc`) so `cc` never compiles kit files.
+pub fn is_linkable_input(name: str) -> bool {
+    name.ends_with(".o")
+        || name.ends_with(".rlib")
+        || name.ends_with(".a")
+        || name.ends_with(".dylib")
+        || name.ends_with(".tbd")
+}
+
+/// Archive extensions accepted by `-force_load`.
+pub fn is_archive_input(name: str) -> bool {
+    name.ends_with(".a") || name.ends_with(".rlib")
+}
+
+fn is_arch(s: str) -> bool { s == "arm64" || s == "x86_64" }
+
+/// Dotted numeric version `N`, `N.N`, or `N.N.N` (ASCII digits only).
+fn is_version(s: str) -> bool {
+    if s.is_empty() { return false }
+    let parts = s.split(".")
+    if parts.is_empty() || parts.len() > 3 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+    }
+    true
+}
+
+/// Rejects library names that Apple `cc` concatenates into reserved `ld` flags
+/// (measured with `cc -### -arch arm64 -l to_library` and `-l d64`: Apple `cc` forwards
+/// `-lto_library` and `-ld64` verbatim to `ld`; `-lto_library` `dlopen`s the next argument;
+/// same prefix space covers `-load`, `-load_hidden`, `-lazy_library`, `-lazy_framework`,
+/// `-ld_classic`, `-ld_new`, `-ld64`, `-library`).
+fn is_reserved_l_flag(s: str) -> bool {
+    s.starts_with("to_")
+        || s == "oad"
+        || s.starts_with("oad_")
+        || s.starts_with("azy")
+        || s.starts_with("d_")
+        || s == "d64"
+        || s.starts_with("ibrary")
+}
+
+fn is_lib_name(s: str) -> bool {
+    if s.is_empty() || is_reserved_l_flag(s) { return false }
+    let first = s.byte(0)
+    if first == '-' || first == '.' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-') { return false }
+    }
+    true
+}
+
+fn is_framework_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+fn is_symbol(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '$') { return false }
+    }
+    true
+}
+
+fn is_undefined_mode(s: str) -> bool {
+    s == "error" || s == "warning" || s == "suppress" || s == "dynamic_lookup"
+}
+
+fn is_safe_path_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == '+' || b == '-') { return false }
+    }
+    true
+}
+
+fn is_install_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let tail = if s.starts_with("@rpath/") {
+        s[7..s.len()].clone()
+    } else if s.starts_with("@loader_path/") {
+        s[13..s.len()].clone()
+    } else if s.starts_with("@executable_path/") {
+        s[17..s.len()].clone()
+    } else {
+        if s.starts_with("-") || s.starts_with("@") || s.starts_with("/") { return false }
+        s.clone()
+    }
+    kiln.wire.is_inside(tail) && is_safe_path_chars(tail)
+}
+
+fn is_rpath(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s == "@executable_path" || s == "@loader_path" || s == "@rpath" { return true }
+    let tail = if s.starts_with("@executable_path/") {
+        s[17..s.len()].clone()
+    } else if s.starts_with("@loader_path/") {
+        s[13..s.len()].clone()
+    } else if s.starts_with("@rpath/") {
+        s[7..s.len()].clone()
+    } else {
+        return false
+    }
+    if tail.is_empty() || tail.starts_with("/") || tail.ends_with("/") || tail.contains("//") { return false }
+    is_safe_path_chars(tail)
+}
+
+fn find_option(specs: Vec<OptionSpec>, name: str) -> Option<OptionSpec> {
+    for s in specs {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn check_literal_value(opt: str, kind: ValueKind, raw: str) fails { kiln.wire.Refused } {
+    match kind {
+        .Arch => if !is_arch(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid architecture '$raw'" } }
+        .Version => if !is_version(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid version '$raw'" } }
+        .LibName => if !is_lib_name(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid library '$raw'" } }
+        .FrameworkName => if !is_framework_name(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid framework '$raw'" } }
+        .MachOIdent => if !is_macho_ident(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid Mach-O identifier '$raw'" } }
+        .InstallName => if !is_install_name(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid install name '$raw'" } }
+        .Rpath => if !is_rpath(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid rpath '$raw'" } }
+        .Symbol => if !is_symbol(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid symbol '$raw'" } }
+        .UndefinedMode => if !is_undefined_mode(raw) { fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid mode '$raw'" } }
+        .KitFile | .KitArchive => {}
+    }
+}
+
+fn parse_value(opt: str, kind: ValueKind, raw: str, as_linker: bool) -> Arg fails { kiln.wire.Refused } {
+    match kind {
+        .KitFile => {
+            if !raw.starts_with("IN/") {
+                fail kiln.wire.Refused { why: "Mac linker option '$opt' requires a kit input (IN/<name>), got '$raw'" }
+            }
+            let leaf = raw[3..raw.len()].clone()
+            if !is_kit_leaf(leaf) {
+                fail kiln.wire.Refused { why: "Mac linker option '$opt' has invalid kit input '$raw'" }
+            }
+            if as_linker { .LinkerInput(leaf) } else { .Input(leaf) }
+        }
+        .KitArchive => {
+            if !raw.starts_with("IN/") {
+                fail kiln.wire.Refused { why: "Mac linker option '$opt' requires a kit archive (IN/<name>), got '$raw'" }
+            }
+            let leaf = raw[3..raw.len()].clone()
+            if !is_kit_leaf(leaf) || !is_archive_input(leaf) {
+                fail kiln.wire.Refused { why: "Mac linker option '$opt' requires a .a or .rlib kit input, got '$raw'" }
+            }
+            if as_linker { .LinkerInput(leaf) } else { .Input(leaf) }
+        }
+        _ => {
+            check_literal_value(opt, kind, raw)?
+            if as_linker { .LinkerLiteral(raw.clone()) } else { .Literal(raw.clone()) }
+        }
+    }
+}
+
+fn parse_ld_tokens(specs: Vec<OptionSpec>, tokens: Vec<str>, mut out: Vec<Arg>) fails { kiln.wire.Refused } {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.is_empty() || t.contains("\0") {
+            fail kiln.wire.Refused { why: "disallowed Mac linker option '$t'" }
+        }
+        if t.starts_with("IN/") {
+            let leaf = t[3..t.len()].clone()
+            if !is_kit_leaf(leaf) || !is_linkable_input(leaf) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker input '$t'" }
+            }
+            out.push(.LinkerInput(leaf))
+            i += 1
+            continue
+        }
+        let .Some(spec) = find_option(specs, t) else {
+            fail kiln.wire.Refused { why: "disallowed Mac linker option '$t'" }
+        }
+        if i + spec.values.len() >= tokens.len() {
+            fail kiln.wire.Refused { why: "Mac linker option '$t' is missing its value" }
+        }
+        out.push(.LinkerLiteral(t.clone()))
+        for k in 0..spec.values.len() {
+            out.push(parse_value(t, spec.values[k], tokens[i + 1 + k], true)?)
+        }
+        i += 1 + spec.values.len()
+    }
+}
+
+/// Parses and validates a Mac link kit's `args` against the strict `cc`/`ld` allowlist.
+/// Unwraps `-Xlinker` and `-Wl,` and validates the linker options they carry.
+/// Fails with `Refused` naming the offending option whenever an unknown option or invalid value appears.
+pub fn parse_args(args: Vec<str>) -> Vec<Arg> fails { kiln.wire.Refused } {
+    let specs = driver_options()
+    let ld_specs = linker_options()
+    let out: Vec<Arg> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.is_empty() || a.contains("\0") {
+            fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+        }
+        if a.starts_with("IN/") {
+            let leaf = a[3..a.len()].clone()
+            if !is_kit_leaf(leaf) || !is_linkable_input(leaf) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker input '$a'" }
+            }
+            out.push(.Input(leaf))
+            i += 1
+            continue
+        }
+        if a.starts_with("FILELIST/") {
+            let leaf = a[9..a.len()].clone()
+            if !is_kit_leaf(leaf) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker filelist '$a'" }
+            }
+            out.push(.Filelist(leaf))
+            i += 1
+            continue
+        }
+        if a == "-Xlinker" || a.starts_with("-Wl,") {
+            let ld_tokens: Vec<str> = []
+            while i < args.len() {
+                let cur = args[i]
+                if cur == "-Xlinker" {
+                    if i + 1 >= args.len() {
+                        fail kiln.wire.Refused { why: "Mac linker option '-Xlinker' is missing its value" }
+                    }
+                    ld_tokens.push(args[i + 1].clone())
+                    i += 2
+                    continue
+                }
+                if cur.starts_with("-Wl,") {
+                    let rest = cur[4..cur.len()].clone()
+                    if rest.is_empty() {
+                        fail kiln.wire.Refused { why: "disallowed Mac linker option '$cur'" }
+                    }
+                    for part in rest.split(",") {
+                        if part.is_empty() {
+                            fail kiln.wire.Refused { why: "disallowed Mac linker option '$cur'" }
+                        }
+                        ld_tokens.push(part.clone())
+                    }
+                    i += 1
+                    continue
+                }
+                break
+            }
+            parse_ld_tokens(ld_specs, ld_tokens, mut out)?
+            continue
+        }
+        if a.starts_with("-mmacosx-version-min=") {
+            let ver = a[21..a.len()].clone()
+            if !is_version(ver) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+            }
+            out.push(.Literal(a.clone()))
+            i += 1
+            continue
+        }
+        if a.starts_with("-mmacos-version-min=") {
+            let ver = a[20..a.len()].clone()
+            if !is_version(ver) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+            }
+            out.push(.Literal(a.clone()))
+            i += 1
+            continue
+        }
+        if a.len() > 2 && a.starts_with("-l") {
+            let lib = a[2..a.len()].clone()
+            if !is_lib_name(lib) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+            }
+            out.push(.Literal(a.clone()))
+            i += 1
+            continue
+        }
+        if a.len() > 7 && a.starts_with("-weak-l") {
+            let lib = a[7..a.len()].clone()
+            if !is_lib_name(lib) {
+                fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+            }
+            out.push(.Literal(a.clone()))
+            i += 1
+            continue
+        }
+        let .Some(spec) = find_option(specs, a) else {
+            fail kiln.wire.Refused { why: "disallowed Mac linker option '$a'" }
+        }
+        if i + spec.values.len() >= args.len() {
+            fail kiln.wire.Refused { why: "Mac linker option '$a' is missing its value" }
+        }
+        out.push(.Literal(a.clone()))
+        for k in 0..spec.values.len() {
+            out.push(parse_value(a, spec.values[k], args[i + 1 + k], false)?)
+        }
+        i += 1 + spec.values.len()
+    }
+    out
+}

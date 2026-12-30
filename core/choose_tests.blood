@@ -1,0 +1,84 @@
+namespace kiln.choose
+
+const LINUX: str = "x86_64-unknown-linux-gnu"
+
+fn worker(name: str, finish_seconds: f64) -> Machine {
+    Machine { name: name.clone(), image: "ubuntu-24.04-1", rusts: ["1.100.0"], targets: [LINUX.clone()], cores: 16, load: 0.0, finish_seconds }
+}
+
+fn client(finish_seconds: f64) -> Machine { Machine { name: "", is_client: true, cores: 10, load: 0.0, finish_seconds } }
+
+fn needs() -> Needs { Needs { image: "ubuntu-24.04", rust: "1.100.0", target: LINUX.clone() } }
+
+fn at_home(home: str, fresh_seconds: Option<f64>) -> Needs {
+    let n = needs()
+    n.home = .Some(home.clone())
+    n.fresh_seconds = fresh_seconds
+    n
+}
+
+test "a build without a home goes where it should be finished first" {
+    let cases: Vec<(Vec<Machine>, Choice)> = [
+        ([worker("a", 30.0), worker("b", 20.0), client(40.0)], .On("b"))
+        ([worker("a", 30.0), worker("b", 20.0), client(10.0)], .Here("This machine is expected to finish faster"))
+        ([client(10.0)], .Nowhere("No workers are online"))
+    ]
+    for (machines, want) in cases { assert choose(needs(), machines) == want }
+}
+
+test "of machines that should finish together the least busy one gets the build" {
+    let loaded = worker("a", 5.0)
+    loaded.load = 12.0
+    let sent = worker("b", 5.0)
+    sent.coming = 1
+    assert choose(needs(), [sent.clone(), loaded.clone()]) == .On("a")
+    assert choose(needs(), [sent, loaded, worker("c", 5.0)]) == .On("c")
+}
+
+test "the least busy machine is known beside the choice, for the log" {
+    let near = worker("a", 20.0)
+    near.load = 12.0
+    assert choose(needs(), [near.clone(), worker("b", 30.0)]) == .On("a")
+    assert least_busy(needs(), [near, worker("b", 30.0)]) == .On("b")
+}
+
+test "a machine that cannot do the build is left out" {
+    let away = worker("a", 0.0)
+    away.closed = "does not answer"
+    let old = worker("b", 0.0)
+    old.rusts = ["1.99.0"]
+    let other = worker("c", 0.0)
+    other.image = "debian-13-1"
+    let mac = worker("d", 0.0)
+    mac.targets = ["aarch64-apple-darwin"]
+    let machines: Vec<Machine> = [away, old, other, mac]
+    assert choose(needs(), machines) == .Nowhere("a is offline; b does not have Rust 1.100.0; c does not have image ubuntu-24.04; d does not support target $LINUX")
+    machines.push(worker("e", 9.0))
+    assert choose(needs(), machines) == .On("e")
+    assert choose(needs(), []) == .Nowhere("No workers are online")
+}
+
+test "a build stays at its home, however busy that is" {
+    assert choose(at_home("a", .Some(60.0)), [worker("a", 90.0), worker("b", 0.0), client(0.0)]) == .On("a")
+    assert choose(at_home("", .Some(60.0)), [worker("a", 0.0), client(30.0)]) == .Here("This machine already holds the warm build folder")
+}
+
+test "a build leaves a home that is off, or where it waits longer than a build from nothing takes" {
+    let off = worker("a", 0.0)
+    off.closed = "does not answer"
+    assert choose(at_home("a", .Some(60.0)), [off.clone(), worker("b", 8.0), client(9.0)]) == .On("b")
+
+    // The client does the build when nobody else can, and that does not count as choosing it.
+    assert choose(at_home("a", .Some(60.0)), [off.clone(), client(9.0)]) == .Nowhere("a is offline")
+
+    let full = worker("a", 0.0)
+    full.wait_seconds = 59.0
+    full.finish_seconds = 60.0
+    assert choose(at_home("a", .Some(60.0)), [full.clone(), worker("b", 8.0)]) == .On("a")
+    full.wait_seconds = 61.0
+    full.finish_seconds = 62.0
+    assert choose(at_home("a", .Some(60.0)), [full.clone(), worker("b", 8.0)]) == .On("b")
+    assert choose(at_home("a", .Some(60.0)), [full.clone()]) == .On("a")
+    assert choose(at_home("a", .Some(60.0)), [full.clone(), worker("b", 70.0)]) == .On("a")
+    assert choose(at_home("a", .None), [full.clone(), worker("b", 8.0)]) == .On("a")
+}

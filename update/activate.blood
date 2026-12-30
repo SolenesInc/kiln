@@ -1,0 +1,701 @@
+namespace kiln.update
+
+/// Ownership marker written inside a kiln-managed installation prefix (`<prefix>/.kiln-install`).
+const INSTALL_MARKER_FILE: str = ".kiln-install"
+const INSTALL_MARKER_TEXT: str = "kiln-install-v1\n"
+
+/// Prefix of the versioned header line inside the stable Cargo launcher (`<prefix>/bin/cargo`).
+const LAUNCHER_HEADER_PREFIX: str = "# kiln-launcher v"
+
+/// Recognizes any `# kiln-launcher v<number>` header line so a rolled-back older client
+/// still recognizes prefixes whose launcher was written by a newer kiln release.
+pub fn is_managed_launcher(content: str) -> bool {
+    for raw_line in content.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1] } else { raw_line }
+        if line.starts_with(LAUNCHER_HEADER_PREFIX) {
+            let num = line[LAUNCHER_HEADER_PREFIX.len()..line.len()]
+            if !num.is_empty() {
+                let all_digits = for i in 0..num.len() {
+                    let b = num.byte(i)
+                    if b < '0' || b > '9' { break false }
+                } else {
+                    true
+                }
+                if all_digits { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Stable Cargo launcher installed once at `<prefix>/bin/cargo`.
+/// Resolves `<prefix>/current` once into a physical release directory (`_kiln_pinned_bin`) and
+/// sources that release's `bin/cargo` with the original `$0` entry path so a concurrent `kiln update`
+/// cannot mix one release's wrapper with another release's `kiln` binary.
+pub const LAUNCHER_SCRIPT: str = "#!/bin/sh
+# kiln-launcher v1
+# Stable launcher for kiln's Cargo wrapper. Resolves the active release once per invocation so a
+# concurrent kiln update cannot mix releases.
+_kiln_entry=$$0
+_kiln_link=$$0
+case \"$$_kiln_link\" in
+    */*) ;;
+    *) _kiln_link=$$(command -v -- \"$$_kiln_link\" 2>/dev/null || printf '%s' \"$$_kiln_link\") ;;
+esac
+_kiln_hops=0
+# 40 hops matches Linux SYMLOOP_MAX to stop cyclic symlinks cleanly.
+while [ -L \"$$_kiln_link\" ] && [ \"$$_kiln_hops\" -lt 40 ]; do
+    case \"$$_kiln_link\" in
+        */*) _kiln_ldir=$${_kiln_link%/*}; [ -z \"$$_kiln_ldir\" ] && _kiln_ldir=/ ;;
+        *) _kiln_ldir=. ;;
+    esac
+    _kiln_target=$$(readlink \"$$_kiln_link\") || break
+    case \"$$_kiln_target\" in
+        /*) _kiln_link=$$_kiln_target ;;
+        *) _kiln_link=$$_kiln_ldir/$$_kiln_target ;;
+    esac
+    _kiln_hops=$$((_kiln_hops + 1))
+done
+case \"$$_kiln_link\" in
+    */*) _kiln_lbin=$${_kiln_link%/*}; [ -z \"$$_kiln_lbin\" ] && _kiln_lbin=/ ;;
+    *) _kiln_lbin=. ;;
+esac
+_kiln_lbin=$$(CDPATH= cd -- \"$$_kiln_lbin\" 2>/dev/null && pwd -P) || {
+    echo \"kiln: could not locate installation directory for $$0\" >&2
+    exit 127
+}
+_kiln_prefix=$$(CDPATH= cd -- \"$$_kiln_lbin/..\" 2>/dev/null && pwd -P) || {
+    echo \"kiln: could not locate installation prefix for $$0\" >&2
+    exit 127
+}
+_kiln_cur=$$(readlink \"$$_kiln_prefix/current\") || {
+    echo \"kiln: no active release found in $$_kiln_prefix; run kiln update to repair\" >&2
+    exit 127
+}
+case \"$$_kiln_cur\" in
+    /*) _kiln_pinned_bin=$$_kiln_cur/bin ;;
+    *) _kiln_pinned_bin=$$_kiln_prefix/$$_kiln_cur/bin ;;
+esac
+if [ ! -f \"$$_kiln_pinned_bin/cargo\" ] || [ ! -x \"$$_kiln_pinned_bin/kiln\" ]; then
+    echo \"kiln: active release in $$_kiln_prefix is incomplete; run kiln update to repair\" >&2
+    exit 127
+fi
+_kiln_launcher_active() { :; }
+. \"$$_kiln_pinned_bin/cargo\"
+"
+
+/// Persisted installer metadata stored at `<prefix>/meta/<digest>.json`.
+@derive(std.Json, Eq, Show)
+pub struct ReleaseMeta {
+    pub version: str
+    pub os: str
+    pub arch: str
+    pub digest: str
+    pub members: Vec<VerifiedMember>
+}
+
+/// Active release summary read from `<prefix>/current`.
+@derive(Eq, Show)
+pub struct ActiveRelease {
+    pub version: str
+    pub digest: str
+}
+
+/// Checks whether a string is a 64-character lowercase hex SHA-256 digest.
+fn is_digest64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Resolves the default installation prefix: if the running `kiln` binary lives inside a managed
+/// prefix (`<prefix>/releases/<64-hex>/bin/kiln` with `<prefix>/.kiln-install`), returns `<prefix>`;
+/// otherwise returns `<home_dir>/.local/share/kiln`.
+pub fn resolve_default_prefix(self_path: str, home_dir: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    if !self_path.is_empty() {
+        let resolved = (try std.sys.Fs.resolve(self_path)).ok() ?? self_path
+        if (try std.path.parent(resolved)).ok() is .Some(bin_dir) {
+            if (std.path.file_name(bin_dir) ?? "") == "bin" {
+                if (try std.path.parent(bin_dir)).ok() is .Some(rel_dir) {
+                    let digest = std.path.file_name(rel_dir) ?? ""
+                    if is_digest64(digest) {
+                        if (try std.path.parent(rel_dir)).ok() is .Some(releases_dir) {
+                            if (std.path.file_name(releases_dir) ?? "") == "releases" {
+                                if (try std.path.parent(releases_dir)).ok() is .Some(prefix) {
+                                    if (try std.sys.Fs.exists("$prefix/$INSTALL_MARKER_FILE")).ok() ?? false {
+                                        return prefix
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if home_dir.is_empty() {
+        fail UpdateError { why: "HOME is not set. Pass --prefix DIR to choose an install directory." }
+    }
+    let clean_home = trim_trailing_slashes(home_dir)
+    "$clean_home/.local/share/kiln"
+}
+
+fn trim_trailing_slashes(path: str) -> str {
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+/// Converts a possibly relative path (which may not exist yet) into a clean absolute path
+/// anchored at the current working directory, resolving any existing ancestor symlinks so
+/// child processes with `cwd = "/"` and `KILN_HOME` collision checks see canonical paths.
+pub fn absolutize_path(raw: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    if raw.is_empty() || raw.contains("\0") || raw.contains("\n") || raw.contains("\r") {
+        fail UpdateError { why: "Invalid path" }
+    }
+    let joined = if raw.starts_with("/") {
+        std.path.normalize(raw)
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch {
+            _ => fail UpdateError { why: "Could not resolve current working directory" }
+        }
+        std.path.normalize(std.path.join(cwd, raw))
+    }
+    let trimmed = trim_trailing_slashes(joined)
+    // If the target itself exists as a non-symlink directory, resolve it; otherwise resolve its
+    // nearest existing ancestor so symlinked ancestors (such as /var -> /private/var on macOS) match.
+    if (try std.sys.Fs.lstat(trimmed)).ok() is .Some(st) {
+        if st.kind == .Symlink { return trimmed }
+        if (try std.sys.Fs.resolve(trimmed)).ok() is .Some(res) { return trim_trailing_slashes(res) }
+        return trimmed
+    }
+    let suffix: Vec<str> = []
+    let cur = trimmed.clone()
+    while cur.len() > 1 {
+        if (try std.sys.Fs.lstat(cur)).is_ok() {
+            let base = (try std.sys.Fs.resolve(cur)).ok() ?? cur
+            let out = trim_trailing_slashes(base)
+            let idx = suffix.len()
+            while idx > 0 {
+                idx -= 1
+                out = if out == "/" { "/${suffix[idx]}" } else { "$out/${suffix[idx]}" }
+            }
+            return out
+        }
+        let leaf = std.path.file_name(cur) ?? ""
+        if leaf.is_empty() { break }
+        suffix.push(leaf)
+        cur = (try std.path.parent(cur)).ok() ?? "/"
+    }
+    trimmed
+}
+
+fn same_directory(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let na = trim_trailing_slashes(a)
+    let nb = trim_trailing_slashes(b)
+    if na == nb { return true }
+    let ra = (try std.sys.Fs.resolve(na)).ok() ?? ""
+    let rb = (try std.sys.Fs.resolve(nb)).ok() ?? ""
+    !ra.is_empty() && ra == rb
+}
+
+/// Validates that `prefix` is safe for kiln's installer to create or manage.
+/// Refuses symlinks, files, `KILN_HOME`, git checkouts, old source installs (`bin/` + `.commit`),
+/// and any non-empty directory that lacks kiln's `.kiln-install` ownership marker.
+pub fn check_prefix_ownership(prefix: str, kiln_home: str) needs { std.sys.Fs } fails { UpdateError } {
+    if prefix.is_empty() || prefix.contains("\0") || prefix.contains("\n") || prefix.contains("\r") {
+        fail UpdateError { why: "Invalid install prefix path" }
+    }
+    if !kiln_home.is_empty() && same_directory(prefix, kiln_home) {
+        fail UpdateError { why: "Refusing to install into KILN_HOME ($prefix). Use a separate directory such as ~/.local/share/kiln or pass --prefix DIR." }
+    }
+
+    let st_opt = (try std.sys.Fs.lstat(prefix)).ok()
+    let .Some(st) = st_opt else { return }
+    if st.kind != .Dir {
+        fail UpdateError { why: "Refusing to overwrite non-directory at $prefix. Move it aside or pass --prefix DIR." }
+    }
+
+    let entries = try { std.sys.Fs.list(prefix)? } catch {
+        _ => fail UpdateError { why: "Could not inspect install directory $prefix" }
+    }
+    if entries.is_empty() { return }
+
+    // Refuse directories containing signs of another tool, checkout, or KILN_HOME state.
+    let has_marker = false
+    let has_commit = false
+    let has_git = false
+    let has_kiln_state = false
+    let has_bin = false
+    for e in entries {
+        if e.name == INSTALL_MARKER_FILE { has_marker = true }
+        else if e.name == ".commit" { has_commit = true }
+        else if e.name == ".git" { has_git = true }
+        else if e.name == "key" || e.name == "kiln.sqlite" || e.name == "pieces" { has_kiln_state = true }
+        else if e.name == "bin" { has_bin = true }
+    }
+
+    if has_kiln_state {
+        fail UpdateError { why: "Refusing to install into $prefix because it holds kiln keys or state. Use ~/.local/share/kiln or pass --prefix DIR." }
+    }
+    if has_git {
+        fail UpdateError { why: "Refusing to install into Git checkout at $prefix. Use ~/.local/share/kiln or pass --prefix DIR." }
+    }
+    if has_commit {
+        fail UpdateError { why: "Refusing to overwrite unmanaged kiln directory at $prefix (found .commit). Move it aside or install into ~/.local/share/kiln." }
+    }
+    if !has_marker {
+        if has_bin {
+            fail UpdateError { why: "Refusing to overwrite unmanaged directory at $prefix (found existing bin/). Move it aside or pass --prefix DIR." }
+        }
+        fail UpdateError { why: "Refusing to overwrite non-empty unmanaged directory at $prefix. Move it aside or pass --prefix DIR." }
+    }
+
+    // Marker exists: verify managed structural invariants before touching anything.
+    let mst = try { std.sys.Fs.lstat("$prefix/$INSTALL_MARKER_FILE")? } catch {
+        _ => fail UpdateError { why: "Could not inspect $prefix/$INSTALL_MARKER_FILE" }
+    }
+    if mst.kind != .File {
+        fail UpdateError { why: "Refusing to use $prefix because $INSTALL_MARKER_FILE is not a regular file" }
+    }
+    if (try std.sys.Fs.lstat("$prefix/current")).ok() is .Some(cst) {
+        if cst.kind != .Symlink {
+            fail UpdateError { why: "Refusing to use $prefix because current is not a symbolic link" }
+        }
+    }
+    if (try std.sys.Fs.lstat("$prefix/releases")).ok() is .Some(rst) {
+        if rst.kind != .Dir {
+            fail UpdateError { why: "Refusing to use $prefix because releases is not a directory" }
+        }
+    }
+    if (try std.sys.Fs.lstat("$prefix/bin")).ok() is .Some(bst) {
+        if bst.kind != .Dir {
+            fail UpdateError { why: "Refusing to use $prefix because bin is not a directory" }
+        }
+        if (try std.sys.Fs.lstat("$prefix/bin/kiln")).ok() is .Some(kst) {
+            if kst.kind != .Symlink {
+                fail UpdateError { why: "Refusing to overwrite unmanaged file at $prefix/bin/kiln. Move it aside or pass --prefix DIR." }
+            }
+            let target = (try std.sys.Fs.read_link("$prefix/bin/kiln")).ok() ?? ""
+            if target != "../current/bin/kiln" {
+                fail UpdateError { why: "Refusing to overwrite unexpected symlink at $prefix/bin/kiln" }
+            }
+        }
+        if (try std.sys.Fs.lstat("$prefix/bin/cargo")).ok() is .Some(cgst) {
+            if cgst.kind != .File {
+                fail UpdateError { why: "Refusing to overwrite unmanaged entry at $prefix/bin/cargo" }
+            }
+            let txt = (try std.sys.Fs.read_text("$prefix/bin/cargo")).ok() ?? ""
+            if !is_managed_launcher(txt) {
+                fail UpdateError { why: "Refusing to overwrite unmanaged wrapper at $prefix/bin/cargo" }
+            }
+        }
+    }
+}
+
+/// Reads the currently active `(version, digest)` from `<prefix>/current`, if any.
+pub fn read_active_release(prefix: str) -> Option<ActiveRelease> needs { std.sys.Fs } {
+    let target = (try std.sys.Fs.read_link("$prefix/current")).ok() ?? ""
+    if !target.starts_with("releases/") { return .None }
+    let digest = target[9..target.len()].clone()
+    if !is_digest64(digest) { return .None }
+    let raw = (try std.sys.Fs.read("$prefix/releases/$digest/release.json")).ok() ?? []
+    if raw.is_empty() { return .None }
+    let manifest = (try std.json.decode_bytes<ReleaseManifest>(raw)).ok()
+    match manifest {
+        .Some(m) => {
+            if kiln.version.parse_stable(m.version).is_some() {
+                .Some(ActiveRelease { version: m.version.clone(), digest })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Verifies a retained release directory `<prefix>/releases/<digest>` against its own recorded
+/// `meta/<digest>.json` member list and hashes, plus the required core members (regular files only,
+/// plain ancestor directories, exact recorded modes, matching SHA-256 for every recorded member,
+/// and valid `release.json`), without tying verification to a fixed layout in the running client.
+pub fn verify_retained_release(prefix: str, digest: str, platform: Platform) -> Option<ReleaseMeta> needs { std.sys.Fs } {
+    if !is_digest64(digest) { return .None }
+    let meta_raw = (try std.sys.Fs.read("$prefix/meta/$digest.json")).ok() ?? []
+    if meta_raw.is_empty() { return .None }
+    let .Some(meta) = (try std.json.decode_bytes<ReleaseMeta>(meta_raw)).ok() else { return .None }
+    if meta.digest != digest || meta.os != platform.os_name() || meta.arch != platform.arch_name() {
+        return .None
+    }
+    if kiln.version.parse_stable(meta.version).is_none() { return .None }
+    if meta.members.is_empty() { return .None }
+
+    let rel_dir = "$prefix/releases/$digest"
+    let .Some(rst) = (try std.sys.Fs.lstat(rel_dir)).ok() else { return .None }
+    if rst.kind != .Dir { return .None }
+
+    let by_path: Map<str, VerifiedMember> = Map.new()
+    let paths: Vec<str> = []
+    for m in meta.members {
+        if (try check_clean_member_path(m.path)).is_err() { return .None }
+        if by_path.contains(m.path) { return .None }
+        if m.mode != 420 && m.mode != 493 { return .None }
+        if !is_digest64(m.sha256) { return .None }
+        by_path.insert(m.path.clone(), m.clone())
+        paths.push(m.path.clone())
+    }
+    if (try check_no_parent_conflicts(paths)).is_err() { return .None }
+
+    for req in required_members() {
+        let .Some(rec) = by_path.lookup(req.path) else { return .None }
+        if rec.mode != req.mode { return .None }
+    }
+
+    let checked_dirs: Set<str> = Set.new()
+    for rec in meta.members {
+        let segs = rec.path.split("/")
+        if segs.len() > 1 {
+            let rel = ""
+            let i: u64 = 0
+            while i + 1 < segs.len() {
+                if !rel.is_empty() { rel.push("/") }
+                rel.push(segs[i])
+                if !checked_dirs.contains(rel) {
+                    let .Some(dst) = (try std.sys.Fs.lstat("$rel_dir/$rel")).ok() else { return .None }
+                    if dst.kind != .Dir { return .None }
+                    let _ = checked_dirs.insert(rel.clone())
+                }
+                i += 1
+            }
+        }
+        let full = "$rel_dir/${rec.path}"
+        let .Some(fst) = (try std.sys.Fs.lstat(full)).ok() else { return .None }
+        if fst.kind != .File { return .None }
+        if (fst.mode.to_u32() & 4095) != rec.mode { return .None }
+        let actual = (try kiln.pieces.sha256_file(full)).ok() ?? ""
+        if actual != rec.sha256 { return .None }
+    }
+
+    let manifest_raw = (try std.sys.Fs.read("$rel_dir/release.json")).ok() ?? []
+    if (try parse_manifest(manifest_raw, platform, .Some(meta.version.clone()))).is_err() {
+        return .None
+    }
+    .Some(meta)
+}
+
+/// Looks for a unique, integrity-verified retained release matching `version` in `<prefix>/releases/`
+/// so explicit rollback (`kiln update --version X.Y.Z`) works immediately even offline.
+pub fn find_retained_version(prefix: str, version: str, platform: Platform) -> Option<ReleaseMeta> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list("$prefix/releases")).ok() ?? []
+    let matched: Vec<ReleaseMeta> = []
+    for e in entries {
+        if !is_digest64(e.name) { continue }
+        if verify_retained_release(prefix, e.name, platform) is .Some(meta) {
+            if meta.version == version {
+                matched.push(meta)
+            }
+        }
+    }
+    if matched.len() == 1 { .Some(matched[0].clone()) } else { .None }
+}
+
+/// Ensures `<prefix>` exists and holds `.kiln-install`.
+pub fn ensure_prefix_initialized(prefix: str) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        std.sys.Fs.make_dir_all(prefix)?
+        if !std.sys.Fs.exists("$prefix/$INSTALL_MARKER_FILE")? {
+            let f = std.sys.AtomicFile.create("$prefix/$INSTALL_MARKER_FILE", 420)?
+            try {
+                f.write_all(std.bytes.of_str(INSTALL_MARKER_TEXT))?
+            } catch {
+                e => { std.sys.AtomicFile.abort(move f); fail e }
+            }
+            std.sys.AtomicFile.commit(move f)?
+        }
+    } catch {
+        _ => fail UpdateError { why: "Could not initialize install directory $prefix" }
+    }
+}
+
+/// Best-effort removal of a single scratch file or symlink; returns true when removed.
+priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Best-effort removal of a scratch directory tree; returns true when removed.
+priv fn remove_tree_if_present(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
+/// Best-effort directory metadata sync on filesystems that support `fsync` on directories.
+priv fn sync_dir_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// Creates a private `0700` staging directory under `prefix` and acquires its `.busy` exclusive
+/// flock atomically while holding `<prefix>/.lock`, eliminating any TOCTOU window between creating
+/// the directory and locking it against a concurrent `sweep_abandoned_scratch`.
+priv fn create_locked_staging_dir(prefix: str, tag: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { UpdateError } {
+    ensure_prefix_initialized(prefix)?
+    let lock_path = "$prefix/.lock"
+    let lock_fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384)?
+    } catch {
+        _ => fail UpdateError { why: "Could not open install lock file in $prefix" }
+    }
+    defer {
+        let _ = (try std.sys.Fs.lock(lock_fd, .Unlock)).is_ok()
+        std.sys.Fs.close_quiet(move lock_fd)
+    }
+    try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+    } catch {
+        _ => fail UpdateError { why: "Could not lock install directory $prefix for staging" }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let stage_dir = "$prefix/.staging-$pid-$nonce"
+    try { std.sys.Fs.create_dir_mode(stage_dir, 448)? } catch {
+        _ => fail UpdateError { why: "Could not create staging directory under $prefix" }
+    }
+    errdefer { let _ = remove_tree_if_present(stage_dir) }
+    let busy_fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stage_dir/.busy"), .CreateNew, 384)?
+    } catch {
+        _ => fail UpdateError { why: "Could not create staging lock file" }
+    }
+    errdefer std.sys.Fs.close_quiet(move busy_fd)
+    try {
+        std.sys.Fs.lock(busy_fd, .ExclusiveNonBlocking)?
+    } catch {
+        _ => fail UpdateError { why: "Could not lock staging directory" }
+    }
+    (stage_dir, move busy_fd)
+}
+
+/// Removes abandoned `.staging-*` directories (skipping any whose `.busy` flock is held by another
+/// live updater), `.broken-*` backups, and abandoned `.current.tmp-*` / `.kiln.tmp-*` symlinks.
+/// MUST only be called while holding `<prefix>/.lock`.
+priv fn sweep_abandoned_scratch_locked(prefix: str) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(prefix)).ok() ?? []
+    for e in entries {
+        if e.name.starts_with(".staging-") {
+            let full = "$prefix/${e.name}"
+            let busy = "$full/.busy"
+            let removable = try {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(busy), .ReadWriteCreateNoFollow, 384)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let locked = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+                if locked {
+                    let _ = (try std.sys.Fs.lock(fd, .Unlock)).is_ok()
+                }
+                locked
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if removable {
+                let _ = remove_tree_if_present(full)
+            }
+        } else if e.name.starts_with(".current.tmp-") {
+            let _ = remove_if_present("$prefix/${e.name}")
+        } else if e.name.starts_with(".broken-") {
+            let _ = remove_tree_if_present("$prefix/${e.name}")
+        }
+    }
+    let bin_entries = (try std.sys.Fs.list("$prefix/bin")).ok() ?? []
+    for e in bin_entries {
+        if e.name.starts_with(".kiln.tmp-") {
+            let _ = remove_if_present("$prefix/bin/${e.name}")
+        }
+    }
+}
+
+/// Finalizes a fast-path `AlreadyCurrent` / `KeptNewer` exit under `<prefix>/.lock`, restoring a
+/// missing launcher or `bin/kiln` symlink and sweeping abandoned scratch safely.
+priv fn finalize_current_locked(prefix: str, ensure_launcher: bool) needs { std.sys.Fs } fails { UpdateError } {
+    let lock_path = "$prefix/.lock"
+    try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive) {
+            if ensure_launcher {
+                install_launcher_once(prefix)?
+            }
+            sweep_abandoned_scratch_locked(prefix)
+        }?
+    } catch {
+        UpdateError { why } => fail UpdateError { why }
+        std.sys.IoError { .. } => fail UpdateError { why: "Could not lock install directory $prefix" }
+    }
+}
+
+fn install_launcher_once(prefix: str) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        std.sys.Fs.make_dir_all("$prefix/bin")?
+        let cargo_path = "$prefix/bin/cargo"
+        if (try std.sys.Fs.lstat(cargo_path)).is_err() {
+            let f = std.sys.AtomicFile.create(cargo_path, 493)?
+            try {
+                f.write_all(std.bytes.of_str(LAUNCHER_SCRIPT))?
+            } catch {
+                e => { std.sys.AtomicFile.abort(move f); fail e }
+            }
+            std.sys.AtomicFile.commit(move f)?
+            // Ensure executable bit regardless of umask.
+            let fd = std.sys.Fs.open(cargo_path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 493)?
+        }
+        let kiln_link = "$prefix/bin/kiln"
+        if (try std.sys.Fs.lstat(kiln_link)).is_err() {
+            let (pid, nonce) = std.sys.Fs.temp_seed("kiln")
+            let tmp_link = "$prefix/bin/.kiln.tmp-$pid-$nonce"
+            let _ = remove_if_present(tmp_link)
+            std.sys.Fs.symlink("../current/bin/kiln", tmp_link)?
+            errdefer { let _ = remove_if_present(tmp_link) }
+            std.sys.Fs.rename(tmp_link, kiln_link)?
+        }
+        let _ = sync_dir_best_effort("$prefix/bin")
+    } catch {
+        _ => fail UpdateError { why: "Could not install stable launcher in $prefix/bin" }
+    }
+}
+
+fn write_release_meta(prefix: str, meta: ReleaseMeta) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        std.sys.Fs.make_dir_all("$prefix/meta")?
+        let path = "$prefix/meta/${meta.digest}.json"
+        let f = std.sys.AtomicFile.create(path, 420)?
+        try {
+            f.write_all(std.bytes.of_str("${std.json.encode(meta)}\n"))?
+        } catch {
+            e => { std.sys.AtomicFile.abort(move f); fail e }
+        }
+        std.sys.AtomicFile.commit(move f)?
+    } catch {
+        _ => fail UpdateError { why: "Could not save release verification metadata" }
+    }
+}
+
+fn swap_current_link(prefix: str, digest: str) needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        let (pid, nonce) = std.sys.Fs.temp_seed("current")
+        let tmp_link = "$prefix/.current.tmp-$pid-$nonce"
+        let _ = remove_if_present(tmp_link)
+        std.sys.Fs.symlink("releases/$digest", tmp_link)?
+        errdefer { let _ = remove_if_present(tmp_link) }
+        std.sys.Fs.rename(tmp_link, "$prefix/current")?
+        let _ = sync_dir_best_effort(prefix)
+    } catch {
+        _ => fail UpdateError { why: "Could not switch active release symlink in $prefix" }
+    }
+}
+
+fn classify_transition(prev_opt: Option<ActiveRelease>, target_version: str, prefix: str) -> Outcome {
+    let .Some(prev) = prev_opt else {
+        return .Installed { version: target_version.clone(), prefix: prefix.clone() }
+    }
+    let prev_s = kiln.version.parse_stable(prev.version)
+    let next_s = kiln.version.parse_stable(target_version)
+    match (prev_s, next_s) {
+        (.Some(p), .Some(n)) => {
+            if p.is_newer_than(n) {
+                .RolledBack { from: prev.version.clone(), to: target_version.clone(), prefix: prefix.clone() }
+            } else {
+                .Updated { from: prev.version.clone(), to: target_version.clone(), prefix: prefix.clone() }
+            }
+        }
+        _ => .Updated { from: prev.version.clone(), to: target_version.clone(), prefix: prefix.clone() }
+    }
+}
+
+/// Serializes activation under `<prefix>/.lock`, checks concurrent updates so an automatic `Latest`
+/// update never downgrades a newer version, commits the verified release directory if not already
+/// present, installs the stable launcher once, atomically switches `<prefix>/current`, and sweeps
+/// abandoned scratch directories.
+priv fn activate_verified(
+    prefix: str
+    verified: Verified
+    allow_downgrade: bool
+) -> Outcome needs { std.sys.Fs } fails { UpdateError } {
+    ensure_prefix_initialized(prefix)?
+    let lock_path = "$prefix/.lock"
+    try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive) {
+            check_prefix_ownership(prefix, "")?
+            let prev = read_active_release(prefix)
+
+            if prev is .Some(cur) {
+                if !allow_downgrade {
+                    let cur_s = kiln.version.parse_stable(cur.version)
+                    let new_s = kiln.version.parse_stable(verified.version)
+                    if cur_s is .Some(cs) && new_s is .Some(ns) {
+                        if cs.is_newer_than(ns) {
+                            sweep_abandoned_scratch_locked(prefix)
+                            return .KeptNewer { current: cur.version.clone(), candidate: verified.version.clone() }
+                        }
+                        if cs == ns && verify_retained_release(prefix, cur.digest, verified.platform).is_some() {
+                            install_launcher_once(prefix)?
+                            sweep_abandoned_scratch_locked(prefix)
+                            return .AlreadyCurrent { version: cur.version.clone() }
+                        }
+                    }
+                }
+                if cur.digest == verified.digest && verify_retained_release(prefix, cur.digest, verified.platform).is_some() {
+                    install_launcher_once(prefix)?
+                    sweep_abandoned_scratch_locked(prefix)
+                    return .AlreadyCurrent { version: cur.version.clone() }
+                }
+            }
+
+            try { std.sys.Fs.make_dir_all("$prefix/releases")? } catch {
+                _ => fail UpdateError { why: "Could not create $prefix/releases" }
+            }
+            let target_dir = "$prefix/releases/${verified.digest}"
+            let already_valid = verify_retained_release(prefix, verified.digest, verified.platform).is_some()
+            if !already_valid {
+                if verified.staged_release_dir.is_empty() {
+                    fail UpdateError { why: "Retained release ${verified.version} failed integrity check" }
+                }
+                let broken_backup = ""
+                if (try std.sys.Fs.lstat(target_dir)).is_ok() {
+                    // Move an incomplete or tampered release directory aside before moving the fresh
+                    // verified tree into place so `kiln update` can repair even the active release.
+                    let (bpid, bnonce) = std.sys.Fs.temp_seed("broken")
+                    broken_backup = "$prefix/.broken-$bpid-$bnonce"
+                    try { std.sys.Fs.rename(target_dir, broken_backup)? } catch {
+                        _ => fail UpdateError { why: "Could not move damaged release directory aside for repair" }
+                    }
+                }
+                try {
+                    std.sys.Fs.rename(verified.staged_release_dir, target_dir)?
+                    let _ = sync_dir_best_effort("$prefix/releases")
+                } catch {
+                    _ => {
+                        if !broken_backup.is_empty() {
+                            let _ = (try std.sys.Fs.rename(broken_backup, target_dir)).is_ok()
+                        }
+                        fail UpdateError { why: "Could not move staged release into $prefix/releases" }
+                    }
+                }
+                if !broken_backup.is_empty() {
+                    let _ = remove_tree_if_present(broken_backup)
+                }
+                write_release_meta(prefix, ReleaseMeta {
+                    version: verified.version.clone()
+                    os: verified.platform.os_name()
+                    arch: verified.platform.arch_name()
+                    digest: verified.digest.clone()
+                    members: verified.members.clone()
+                })?
+            }
+
+            install_launcher_once(prefix)?
+            swap_current_link(prefix, verified.digest)?
+            sweep_abandoned_scratch_locked(prefix)
+            classify_transition(prev, verified.version.clone(), prefix.clone())
+        }?
+    } catch {
+        UpdateError { why } => fail UpdateError { why }
+        std.sys.IoError { .. } => fail UpdateError { why: "Could not lock install directory $prefix for activation" }
+    }
+}

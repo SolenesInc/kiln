@@ -1,0 +1,324 @@
+namespace kiln.update
+
+/// Operational error from installing, updating, or rolling back kiln.
+/// Never carries raw credentials, signed URLs, or terminal escape sequences.
+@derive(Eq, Show)
+pub struct UpdateError {
+    pub why: str
+}
+
+/// What to install or update to.
+@derive(Eq, Show)
+pub enum Source {
+    Latest
+    Version(str)
+    Archive(str)
+}
+
+/// Supported native release platforms.
+@derive(Copy, Eq, Show)
+pub enum Platform {
+    LinuxX86_64
+    MacosArm64
+}
+
+pub fn Platform.os_name(p: Platform) -> str {
+    match p { .LinuxX86_64 => "linux", .MacosArm64 => "macos" }
+}
+
+pub fn Platform.arch_name(p: Platform) -> str {
+    match p { .LinuxX86_64 => "x86_64", .MacosArm64 => "arm64" }
+}
+
+pub fn Platform.asset_name(p: Platform) -> str {
+    match p {
+        .LinuxX86_64 => "kiln-linux-x86_64.tar.gz"
+        .MacosArm64 => "kiln-macos-arm64.tar.gz"
+    }
+}
+
+/// Maps `uname -s` and `uname -m` values to a supported release platform.
+pub fn parse_platform(sysname: str, machine: str) -> Platform fails { UpdateError } {
+    let s = sysname.trim()
+    let m = machine.trim()
+    if s == "Linux" && m == "x86_64" { return .LinuxX86_64 }
+    if s == "Darwin" && m == "arm64" { return .MacosArm64 }
+    fail UpdateError {
+        why: "Unsupported platform (${kiln.cli.safe_text(s)}/${kiln.cli.safe_text(m)}). Prebuilt kiln releases support Linux x86_64 and macOS arm64."
+    }
+}
+
+/// Detects the current host OS and CPU architecture via `/usr/bin/uname -sm`.
+pub fn detect_platform() -> Platform needs { std.sys.Process } fails { UpdateError } {
+    let c = std.sys.command("uname")
+    c.args = ["-sm"]
+    c.cwd = "/"
+    c.env = .Some(["PATH=/usr/bin:/bin"])
+    let out = try { std.sys.Process.run(c)? } catch {
+        _ => fail UpdateError { why: "Could not detect host platform with uname -sm" }
+    }
+    let parts = out.stdout.trim().split(" ")
+    if parts.len() != 2 {
+        fail UpdateError { why: "Unexpected uname -sm output" }
+    }
+    parse_platform(parts[0], parts[1])?
+}
+
+/// Result of a completed `kiln update` operation.
+@derive(Eq, Show)
+pub enum Outcome {
+    Installed { version: str, prefix: str }
+    Updated { from: str, to: str, prefix: str }
+    RolledBack { from: str, to: str, prefix: str }
+    AlreadyCurrent { version: str }
+    KeptNewer { current: str, candidate: str }
+}
+
+/// Renders clear user-facing output matching the update copy specification.
+pub fn format_outcome(o: Outcome) -> str {
+    match o {
+        .Installed { version, prefix } =>
+            "Installed kiln $version and its Cargo wrapper in $prefix/bin.\nPut $prefix/bin before Cargo in your PATH.\n"
+        .Updated { from, to, .. } =>
+            "Updated kiln and its Cargo wrapper from $from to $to.\nTo go back, run kiln update --version $from.\n"
+        .RolledBack { from, to, .. } =>
+            "Rolled back kiln and its Cargo wrapper from $from to $to.\nTo return, run kiln update --version $from.\n"
+        .AlreadyCurrent { version } =>
+            "Already running kiln $version.\n"
+        .KeptNewer { current, candidate } =>
+            "Already running kiln $current (newer than latest $candidate).\nTo switch explicitly, run kiln update --version $candidate.\n"
+    }
+}
+
+/// Formats an update failure with what happened, what remains installed, and what to do next.
+/// Sanitizes control characters and terminal escape sequences from `why`.
+pub fn format_failure(why: str, kept_version: Option<str>, prefix: str) -> str {
+    let base = kiln.cli.safe_text(why.trim())
+    let punctuated = if base.ends_with(".") { base.clone() } else { "$base." }
+    match kept_version {
+        .Some(v) => "$punctuated Kept kiln $v."
+        .None => "$punctuated Nothing was activated in $prefix."
+    }
+}
+
+/// Internal proof token constructed ONLY after digest, tar validation, manifest, and startup
+/// verification succeed (or after full retained-release integrity verification).
+priv struct Verified {
+    version: str
+    digest: str
+    platform: Platform
+    staged_release_dir: str
+    members: Vec<VerifiedMember>
+}
+
+/// Copies a verified local file into the staging directory while enforcing `max_bytes`.
+fn copy_local_bounded(src: str, dst: str, max_bytes: u64, label: str) needs { std.sys.Fs } fails { UpdateError } {
+    let st = try { std.sys.Fs.stat(src)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail UpdateError { why: "Missing $label" }
+        _ => fail UpdateError { why: "Could not access $label" }
+    }
+    if st.kind != .File {
+        fail UpdateError { why: "$label must be a regular file" }
+    }
+    if st.len == 0 {
+        fail UpdateError { why: "$label is empty" }
+    }
+    if st.len > max_bytes {
+        fail UpdateError { why: "$label exceeds maximum allowed size" }
+    }
+    try {
+        let in_fd = std.sys.Fs.open(src, .Read)?
+        defer std.sys.Fs.close_quiet(move in_fd)
+        let out_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move out_fd)
+        let buf = std.bytes.Bytes.new()
+        let off: u64 = 0
+        while off < st.len {
+            buf.clear()
+            let n = std.sys.Fs.read_at(in_fd, off, 262_144, mut buf)?
+            if n == 0 { break }
+            std.sys.Fs.write_all(out_fd, buf)?
+            off += n
+        }
+    } catch {
+        _ => fail UpdateError { why: "Could not read $label into staging directory" }
+    }
+}
+
+/// Verifies a staged `SHA256SUMS` + `.tar.gz` pair, unpacks into `<stage_dir>/release`, validates
+/// `release.json`, probes `<stage_dir>/release/bin/kiln --version`, and constructs `Verified`.
+fn verify_staged_pair(
+    sums_path: str
+    archive_path: str
+    stage_dir: str
+    platform: Platform
+    expected_version: Option<str>
+    source_file_hint: Option<str>
+) -> Verified needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let sums_bytes = try { std.sys.Fs.read(sums_path)? } catch {
+        _ => fail UpdateError { why: "Could not read SHA256SUMS" }
+    }
+    let want_digest = parse_sums(sums_bytes, platform.asset_name())?
+    let actual_digest = try { kiln.pieces.sha256_file(archive_path)? } catch {
+        _ => fail UpdateError { why: "Could not compute archive SHA-256" }
+    }
+    if actual_digest != want_digest {
+        fail UpdateError { why: "Checksum mismatch" }
+    }
+
+    let tar_path = "$stage_dir/archive.tar"
+    decompress_gzip_file(archive_path, tar_path)?
+
+    let release_dir = "$stage_dir/release"
+    let members = validate_and_extract_tar(tar_path, release_dir)?
+    let _ = remove_if_present(tar_path)
+
+    let manifest_bytes = try { std.sys.Fs.read("$release_dir/release.json")? } catch {
+        _ => fail UpdateError { why: "Could not read release.json from archive" }
+    }
+    let manifest = parse_manifest(manifest_bytes, platform, expected_version)?
+    probe_staged_binary(release_dir, manifest.version, platform, stage_dir, source_file_hint)?
+
+    Verified {
+        version: manifest.version
+        digest: actual_digest
+        platform
+        staged_release_dir: release_dir
+        members
+    }
+}
+
+/// Installs, updates, or rolls back `kiln` and its Cargo wrapper as one verified atomic pair.
+pub fn install(
+    source: Source
+    prefix_opt: Option<str>
+    home_dir: str
+    kiln_home: str
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let platform = detect_platform()?
+
+    // Validate source arguments before touching disk or network.
+    let from_target: Option<FromTarget> = match source {
+        .Latest => .None
+        .Version(v) => {
+            if kiln.version.parse_stable(v).is_none() {
+                fail UpdateError { why: "Invalid release version '${kiln.cli.safe_text(v)}'. Pass MAJOR.MINOR.PATCH such as 0.1.0." }
+            }
+            .None
+        }
+        .Archive(url) => .Some(parse_from_url(url, platform)?)
+    }
+
+    let abs_home = if home_dir.is_empty() { "" } else { absolutize_path(home_dir)? }
+    let abs_kiln_home = if kiln_home.is_empty() { "" } else { absolutize_path(kiln_home)? }
+    let self_path = (try std.sys.Process.self_path()).ok() ?? ""
+    let prefix = match prefix_opt {
+        .Some(p) => absolutize_path(p)?
+        .None => resolve_default_prefix(self_path, abs_home)?
+    }
+
+    // Refuse unmanaged directories, checkouts, and KILN_HOME before creating or downloading anything.
+    check_prefix_ownership(prefix, abs_kiln_home)?
+    let kept = read_active_release(prefix).map { move r => r.version }
+
+    try {
+        install_inner(source, from_target, platform, prefix)?
+    } catch {
+        UpdateError { why } => fail UpdateError { why: format_failure(why, kept, prefix) }
+    }
+}
+
+fn install_inner(
+    source: Source
+    from_target: Option<FromTarget>
+    platform: Platform
+    prefix: str
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    // Fast path for explicit `--version X.Y.Z`: check already-active or retained verified release
+    // before touching the network, so rollback works immediately even offline.
+    if source is .Version(want_ver) {
+        if read_active_release(prefix) is .Some(cur) {
+            if cur.version == want_ver && verify_retained_release(prefix, cur.digest, platform).is_some() {
+                finalize_current_locked(prefix, true)?
+                return .AlreadyCurrent { version: cur.version }
+            }
+        }
+        if find_retained_version(prefix, want_ver, platform) is .Some(meta) {
+            let rel_dir = "$prefix/releases/${meta.digest}"
+            let (probe_stage, busy_fd) = create_locked_staging_dir(prefix, "probe")?
+            defer {
+                std.sys.Fs.close_quiet(move busy_fd)
+                let _ = remove_tree_if_present(probe_stage)
+            }
+            probe_staged_binary(rel_dir, meta.version, platform, probe_stage, .None)?
+            let verified = Verified {
+                version: meta.version
+                digest: meta.digest
+                platform
+                staged_release_dir: ""
+                members: meta.members
+            }
+            return activate_verified(prefix, verified, true)?
+        }
+    }
+
+    // Create prefix + unique 0700 staging dir with its `.busy` flock acquired atomically under
+    // `<prefix>/.lock` so concurrent sweepers never delete a live staging tree, while a SIGKILL
+    // releases `.busy` immediately for the next run to clean up.
+    let (stage_dir, busy_fd) = create_locked_staging_dir(prefix, "stage")?
+    defer {
+        std.sys.Fs.close_quiet(move busy_fd)
+        let _ = remove_tree_if_present(stage_dir)
+    }
+
+    let sums_path = "$stage_dir/SHA256SUMS"
+    let archive_path = "$stage_dir/${platform.asset_name()}"
+
+    match source {
+        .Latest => {
+            let rel = resolve_github_latest(platform, stage_dir)?
+            if read_active_release(prefix) is .Some(cur) {
+                if kiln.version.parse_stable(cur.version) is .Some(cs) && kiln.version.parse_stable(rel.version) is .Some(ns) {
+                    if cs.is_newer_than(ns) {
+                        finalize_current_locked(prefix, false)?
+                        return .KeptNewer { current: cur.version, candidate: rel.version }
+                    }
+                    if cs == ns && verify_retained_release(prefix, cur.digest, platform).is_some() {
+                        finalize_current_locked(prefix, true)?
+                        return .AlreadyCurrent { version: cur.version }
+                    }
+                }
+            }
+            https_download(rel.sums_url, sums_path, stage_dir, MAX_SUMS_BYTES, true, false, "SHA256SUMS")?
+            https_download(rel.archive_url, archive_path, stage_dir, MAX_ARCHIVE_COMPRESSED_BYTES, true, false, platform.asset_name())?
+            let verified = verify_staged_pair(sums_path, archive_path, stage_dir, platform, .Some(rel.version), .None)?
+            activate_verified(prefix, verified, false)?
+        }
+        .Version(want_ver) => {
+            let rel = resolve_github_version(want_ver, platform, stage_dir)?
+            https_download(rel.sums_url, sums_path, stage_dir, MAX_SUMS_BYTES, true, false, "SHA256SUMS")?
+            https_download(rel.archive_url, archive_path, stage_dir, MAX_ARCHIVE_COMPRESSED_BYTES, true, false, platform.asset_name())?
+            let verified = verify_staged_pair(sums_path, archive_path, stage_dir, platform, .Some(want_ver.clone()), .None)?
+            activate_verified(prefix, verified, true)?
+        }
+        .Archive(_) => {
+            let .Some(target) = from_target else {
+                fail UpdateError { why: "Missing --from target" }
+            }
+            match target {
+                .File { archive_path: src_archive, sums_path: src_sums, .. } => {
+                    copy_local_bounded(src_sums, sums_path, MAX_SUMS_BYTES, "SHA256SUMS next to archive")?
+                    copy_local_bounded(src_archive, archive_path, MAX_ARCHIVE_COMPRESSED_BYTES, platform.asset_name())?
+                    let verified = verify_staged_pair(sums_path, archive_path, stage_dir, platform, .None, .Some(src_archive.clone()))?
+                    activate_verified(prefix, verified, true)?
+                }
+                .Https { archive_url, sums_url, .. } => {
+                    https_download(sums_url, sums_path, stage_dir, MAX_SUMS_BYTES, false, false, "SHA256SUMS")?
+                    https_download(archive_url, archive_path, stage_dir, MAX_ARCHIVE_COMPRESSED_BYTES, false, false, platform.asset_name())?
+                    let verified = verify_staged_pair(sums_path, archive_path, stage_dir, platform, .None, .None)?
+                    activate_verified(prefix, verified, true)?
+                }
+            }
+        }
+    }
+}

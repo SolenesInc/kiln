@@ -1,0 +1,194 @@
+namespace kiln.client
+
+/// The build runs on this machine instead. An empty `why` is not worth a line.
+@derive(Show, Eq)
+pub struct Local { pub why: str }
+
+/// A misconfiguration that must fail loudly rather than silently falling back to local cargo.
+@derive(Show, Eq)
+pub struct Fatal { pub why: str }
+
+@derive(std.Json)
+pub struct CrateTarget { pub kind: Vec<str>, pub name: str, pub src_path: str, pub doctest: bool = false }
+
+@derive(std.Json)
+pub struct Package {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub manifest_path: str
+    pub authors: Vec<str> = []
+    pub description: Option<str> = .None
+    pub homepage: Option<str> = .None
+    pub repository: Option<str> = .None
+    pub license: Option<str> = .None
+    pub license_file: Option<str> = .None
+    pub readme: Option<str> = .None
+    pub rust_version: Option<str> = .None
+    pub default_run: Option<str> = .None
+    pub targets: Vec<CrateTarget>
+}
+
+@derive(std.Json)
+pub struct DepKind { pub kind: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Dep { pub pkg: str, pub dep_kinds: Vec<DepKind> = [] }
+
+@derive(std.Json)
+pub struct Node { pub id: str, pub deps: Vec<Dep> = [] }
+
+@derive(std.Json)
+pub struct Resolve { pub nodes: Vec<Node> }
+
+/// The parts of `cargo metadata` that kiln uses.
+@derive(std.Json)
+pub struct Metadata {
+    pub packages: Vec<Package>
+    pub workspace_members: Vec<str>
+    pub workspace_default_members: Vec<str> = []
+    pub workspace_root: str
+    pub target_directory: str
+    pub resolve: Resolve
+}
+
+pub struct Toolchain { pub rust: str, pub host: str }
+
+fn local(why: str) -> Local { Local { why: why.clone() } }
+
+/// The nearest folder with a `kiln.toml`, from `dir` upward.
+pub fn find_project(dir: str, allow_http_fetch: bool = false) -> kiln.project.Project needs { std.sys.Fs } fails { Local } {
+    try { kiln.project.find(dir, allow_http_fetch)? } catch { kiln.project.Bad { why } => fail Local { why } }
+}
+
+/// Runs a helper and answers what it printed. What it says on stderr goes to the user.
+fn read_command(program: str, args: Vec<str>, dir: str, what: str) -> str needs { std.sys.Process } fails { Local } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    try { std.sys.Process.run(c)?.stdout } catch { _ => fail local(what) }
+}
+
+/// Asks the local cargo about the project. This also brings `Cargo.lock` up to date, which the worker
+/// cannot do because it shows the project read-only.
+pub fn read_metadata(cargo: str, dir: str, target: str, lock: Vec<str>, manifest_path: Option<str>) -> Metadata needs { std.sys.Process } fails { Local } {
+    let args: Vec<str> = ["metadata", "--format-version", "1", "--filter-platform", target.clone()]
+    if manifest_path is .Some(mp) { args.push("--manifest-path"); args.push(mp.clone()) }
+    for l in lock { args.push(l.clone()) }
+    let text = read_command(cargo, args, dir, "Local cargo metadata failed")?
+    try { std.json.decode<Metadata>(text)? } catch { _ => fail local("Could not parse cargo metadata JSON output") }
+}
+
+pub fn read_toolchain(cargo: str, dir: str) -> Toolchain needs { std.sys.Process } fails { Local } {
+    let t = Toolchain { rust: "", host: "" }
+    for line in read_command(cargo, ["-vV"], dir, "Could not read Rust toolchain version from cargo -vV")?.lines() {
+        if line.starts_with("release: ") { t.rust = line[9..line.len()].clone() }
+        if line.starts_with("host: ") { t.host = line[6..line.len()].clone() }
+    }
+    if t.rust.is_empty() || t.host.is_empty() { fail local("Could not read Rust toolchain version from cargo -vV") }
+    t
+}
+
+/// Sorted, deduplicated relative paths of existing files from `git ls-files` plus declared
+/// `extra_inputs`, excluding unstaged deletions (`--deleted`) and `.env` secrets.
+pub fn raw_project_paths(p: kiln.project.Project) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Local } {
+    try { kiln.project.raw_paths(p)? } catch { kiln.project.Bad { why } => fail Local { why } }
+}
+
+/// The project's files as git knows them (plus declared `extra_inputs`): tracked and new ones,
+/// without what git ignores, `.env` secrets, target folders, or active `[[fetch]]` destinations.
+/// Uses `cache` to avoid re-hashing unchanged files. Returns `(files, wrote_cache)`.
+pub fn list_files_cached(
+    p: kiln.project.Project
+    raw_paths: Vec<str>
+    workspace: str
+    target_dir: str
+    extra_target_dir: str
+    mut cache: FileCache
+    fetches: Vec<kiln.wire.Fetch> = []
+) -> (Vec<kiln.wire.File>, bool) needs { std.sys.Fs } fails { Local } {
+    let paths = raw_paths.clone()
+    if kiln.wire.within(p.root, "$workspace/Cargo.lock") is .Some(lock) {
+        if !paths.contains(lock) {
+            paths.push(lock)
+            paths.sort()
+        }
+    }
+    let out: Vec<kiln.wire.File> = []
+    let seen: Set<str> = Set.new()
+    let target = kiln.wire.within(p.root, target_dir) ?? ""
+    let extra_target = kiln.wire.within(p.root, extra_target_dir) ?? ""
+    for path in paths {
+        if path == "target" || path.starts_with("target/") { continue }
+        if !target.is_empty() && (path == target || path.starts_with("$target/")) { continue }
+        if !extra_target.is_empty() && (path == extra_target || path.starts_with("$extra_target/")) { continue }
+        if kiln.project.is_covered_by_fetch(path, fetches) { continue }
+        if read_file_cached("${p.root}/$path", path, mut cache, mut seen)? is .Some(f) { out.push(f) }
+    }
+    let wrote = cache.save(seen)
+    (out, wrote)
+}
+
+fn read_file_cached(full: str, path: str, mut cache: FileCache, mut seen: Set<str>) -> Option<kiln.wire.File> needs { std.sys.Fs } fails { Local } {
+    let at = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { path: p, .. } => fail local("Could not read $p")
+    }
+    try {
+        if at.kind == .Symlink { return .Some(kiln.wire.File { path: path.clone(), link: std.sys.Fs.read_link(full)? }) }
+        if at.kind == .Dir { fail local("$path is a git submodule, which kiln does not send to workers") }
+        let _ = seen.insert(path.clone())
+        let content = cache.describe(path, full, at)?
+        .Some(kiln.wire.File { path: path.clone(), exec: at.mode & 64 != 0, size: content.size, pieces: content.pieces })
+    } catch {
+        std.sys.IoError { path: p, .. } => fail local("Could not read $p")
+        Local { why } => fail Local { why }
+    }
+}
+
+/// The variables that change what cargo compiles, plus those explicitly declared in `kiln.toml`.
+pub fn build_variables(declared: Vec<str>) -> Vec<str> needs { std.sys.Env } fails { Local } {
+    let vars: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        vars.push((std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value)))
+    }
+    try { kiln.project.select_env(declared, vars)? } catch { kiln.project.Bad { why } => fail Local { why } }
+}
+
+/// The packages that a command is about, chosen as cargo chooses them.
+pub fn chosen_packages(m: Metadata, c: kiln.cargo.Command, dir: str) -> Vec<Package> needs { std.sys.Fs } {
+    let here = dir.clone()
+    while here.len() > 1 && !(std.sys.Fs.exists("$here/Cargo.toml") ?? false) { here = std.path.parent(here) ?? "/" }
+    let out: Vec<Package> = []
+    for p in m.packages {
+        if !m.workspace_members.contains(p.id) { continue }
+        let chosen = if c.workspace { !c.excluded.contains(p.name) } else if !c.packages.is_empty() { c.packages.contains(p.name) } else if here == m.workspace_root { m.workspace_default_members.contains(p.id) } else { p.manifest_path == "$here/Cargo.toml" }
+        if chosen { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The variables that cargo sets for a program that it runs.
+pub fn package_variables(cargo: str, p: Package) -> Vec<str> {
+    let parts = p.version.split("-")
+    let numbers = parts[0].split(".")
+    [
+        "CARGO=$cargo"
+        "CARGO_MANIFEST_DIR=${std.path.parent(p.manifest_path) ?? ""}"
+        "CARGO_MANIFEST_PATH=${p.manifest_path}"
+        "CARGO_PKG_NAME=${p.name}"
+        "CARGO_PKG_VERSION=${p.version}"
+        "CARGO_PKG_VERSION_MAJOR=${numbers.get_cloned(0) ?? ""}"
+        "CARGO_PKG_VERSION_MINOR=${numbers.get_cloned(1) ?? ""}"
+        "CARGO_PKG_VERSION_PATCH=${(numbers.get_cloned(2) ?? "").split("+")[0]}"
+        "CARGO_PKG_VERSION_PRE=${if parts.len() > 1 { p.version[parts[0].len() + 1..p.version.len()].clone() } else { "" }}"
+        "CARGO_PKG_AUTHORS=${std.text.join(p.authors, ":")}"
+        "CARGO_PKG_DESCRIPTION=${p.description ?? ""}"
+        "CARGO_PKG_HOMEPAGE=${p.homepage ?? ""}"
+        "CARGO_PKG_REPOSITORY=${p.repository ?? ""}"
+        "CARGO_PKG_LICENSE=${p.license ?? ""}"
+        "CARGO_PKG_LICENSE_FILE=${p.license_file ?? ""}"
+        "CARGO_PKG_README=${p.readme ?? ""}"
+        "CARGO_PKG_RUST_VERSION=${p.rust_version ?? ""}"
+    ]
+}

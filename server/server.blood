@@ -1,0 +1,174 @@
+namespace kiln.server
+
+const HEALTH: u32 = 1
+const JOIN: u32 = 2
+const APPROVE: u32 = 3
+const REVOKE: u32 = 4
+const STATUS: u32 = 5
+const ASK: u32 = 6
+const TURN: u32 = 7
+const LEAVE: u32 = 8
+const BEAT: u32 = 9
+const TICKET: u32 = 10
+const LOST: u32 = 11
+const DONE: u32 = 12
+const LOG: u32 = 13
+const WARM_LIST: u32 = 14
+const WARM_ADD: u32 = 15
+const WARM_REMOVE: u32 = 16
+const WARM_POLL: u32 = 17
+const WARM_KEY: u32 = 18
+const PEER: u32 = 19
+
+/// A worker's first report names all its results, 200 bytes each. 64 MB holds 300,000 of them.
+const MAX_BODY: u64 = 64_000_000
+
+pub struct Settings {
+    pub address: u32
+    pub port: u16
+    pub database: str
+    pub scratch: str
+    /// The checksum of the token that lets a person approve machines.
+    pub admin: str
+    /// Optional TOML file with `[[warm]]` entries synced on server startup.
+    pub config: str = ""
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Refusal } {
+    try { std.text.to_hex(std.sys.Random.bytes(bytes)?) } catch { _ => fail Refusal { status: 500, why: "System random source failed" } }
+}
+
+fn body<T: std.Json>(req: http.Request) -> T fails { Refusal } {
+    try { std.json.decode_bytes<T>(req.body_bytes())? } catch { _ => fail Refusal { status: 400, why: "Malformed JSON request body" } }
+}
+
+fn id_of(req: http.Request) -> i64 fails { Refusal } {
+    try { std.num.parse_i64(req.param(0) ?? "")? } catch { _ => fail Refusal { status: 400, why: "Invalid numeric id in request path" } }
+}
+
+fn with_status_version(move s: kiln.wire.Status) -> kiln.wire.Status {
+    s.server_version = kiln.version.current()
+    s
+}
+
+fn with_turn_version(move t: kiln.wire.Turn) -> kiln.wire.Turn {
+    t.server_version = kiln.version.current()
+    t
+}
+
+fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Refusal } {
+    let now = now_ms()
+    let route = req.route_id()
+    if route == HEALTH {
+        let _ = db.query("SELECT 1 FROM machines")?
+        return http.Response.text(200, "kiln\n")
+    }
+    let secret = kiln.wire.sum(std.bytes.of_str(req.bearer() ?? ""))
+    if route == APPROVE || route == REVOKE || route == WARM_ADD || route == WARM_REMOVE || route == WARM_POLL {
+        if secret != admin { fail Refusal { status: 403, why: "Admin action requires KILN_ADMIN_TOKEN" } }
+        if route == APPROVE { return http.Response.json(200, approve(mut db, body<kiln.wire.Code>(req)?.code)?) }
+        if route == REVOKE { return http.Response.json(200, revoke(mut db, body<kiln.wire.Named>(req)?.name, now)?) }
+        if route == WARM_ADD { return http.Response.json(200, upsert_warm_ref(mut db, body<kiln.wire.WarmSpec>(req)?)?) }
+        if route == WARM_REMOVE { remove_warm_ref(mut db, id_of(req)?)?; return http.Response.no_content() }
+        trigger_warm_poll(mut db)?
+        return http.Response.no_content()
+    }
+    if route == JOIN {
+        if (req.bearer() ?? "").len() != 64 { fail Refusal { status: 400, why: "Machine key must be a 64-character hex token" } }
+        return http.Response.json(200, join(mut db, secret, body<kiln.wire.Join>(req)?, random_hex(4)?, now)?)
+    }
+    if route == STATUS && secret == admin { settle(mut db, now)?; return http.Response.json(200, with_status_version(move status(mut db, now)?)) }
+    if route == LOG && secret == admin { return http.Response.json(200, log(mut db, now)?) }
+    if route == WARM_LIST && secret == admin { return http.Response.json(200, kiln.wire.WarmList { refs: list_warm_refs(mut db)? }) }
+
+    let role = if route == BEAT || route == TICKET || route == WARM_KEY || route == PEER { "worker" } else { "client" }
+    let .Some(m) = find_machine(mut db, secret)? else {
+        let why = if role == "worker" {
+            "This worker is not approved. Run kiln worker join and approve it on the server"
+        } else {
+            "This machine is not approved. Run kiln join client and approve it on the server"
+        }
+        fail Refusal { status: 403, why }
+    }
+    if route != STATUS && route != LOG && route != WARM_LIST && m.role != role { fail Refusal { status: 403, why: "This endpoint requires a $role key, not a ${m.role} key" } }
+    match route {
+        STATUS => { settle(mut db, now)?; http.Response.json(200, with_status_version(move status(mut db, now)?)) }
+        ASK => http.Response.json(200, with_turn_version(move ask(mut db, m, body<kiln.wire.Ask>(req)?, random_hex(32)?, now)?))
+        TURN => http.Response.json(200, turn_of(mut db, m, id_of(req)?, now)?)
+        LEAVE => { leave(mut db, m, id_of(req)?, now)?; http.Response.no_content() }
+        LOST => http.Response.json(200, lose(mut db, m, id_of(req)?, body<kiln.wire.Lost>(req)?, now)?)
+        DONE => { done(mut db, m, id_of(req)?, body<kiln.wire.Took>(req)?, now)?; http.Response.no_content() }
+        LOG => http.Response.json(200, log(mut db, now)?)
+        WARM_LIST => http.Response.json(200, kiln.wire.WarmList { refs: list_warm_refs(mut db)? })
+        BEAT => http.Response.json(200, beat(mut db, m, body<kiln.wire.Beat>(req)?, now)?)
+        TICKET => http.Response.json(200, grant(mut db, m, body<kiln.wire.Ticket>(req)?.ticket)?)
+        WARM_KEY => http.Response.json(200, report_warm_key(mut db, m, body<kiln.wire.WarmKey>(req)?, now)?)
+        PEER => { check_peer(mut db, body<kiln.wire.PeerCheck>(req)?.key)?; http.Response.no_content() }
+        _ => http.Response.status(404)
+    }
+}
+
+/// Answers one request in one transaction, so a request that fails changes nothing.
+fn respond(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try {
+        db.transaction_immediate({ mut tx => answer(mut tx, req, admin)? })?
+    } catch {
+        Refusal { status, why } => http.Response.json(status, kiln.wire.Problem { error: why })
+        e => {
+            std.sys.Stdio.eprintln("kiln: server database failed: $e")
+            http.Response.json(500, kiln.wire.Problem { error: "Server database error" })
+        }
+    }
+}
+
+pub layer Api(db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, admin: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HEALTH)?
+        b.add(.Post, "/v1/join", JOIN)?
+        b.add(.Post, "/v1/approve", APPROVE)?
+        b.add(.Post, "/v1/revoke", REVOKE)?
+        b.add(.Get, "/v1/status", STATUS)?
+        b.add(.Post, "/v1/asks", ASK)?
+        b.add(.Get, "/v1/asks/{id}", TURN)?
+        b.add(.Delete, "/v1/asks/{id}", LEAVE)?
+        b.add(.Post, "/v1/asks/{id}/lost", LOST)?
+        b.add(.Post, "/v1/asks/{id}/done", DONE)?
+        b.add(.Get, "/v1/log", LOG)?
+        b.add(.Get, "/v1/warm", WARM_LIST)?
+        b.add(.Post, "/v1/warm", WARM_ADD)?
+        b.add(.Delete, "/v1/warm/{id}", WARM_REMOVE)?
+        b.add(.Post, "/v1/warm/poll", WARM_POLL)?
+        b.add(.Post, "/v1/worker/beat", BEAT)?
+        b.add(.Post, "/v1/worker/ticket", TICKET)?
+        b.add(.Post, "/v1/worker/warm-key", WARM_KEY)?
+        b.add(.Post, "/v1/worker/peer", PEER)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(missing) { return missing }
+        std.sync.Shared.with_mutex(db, { mut d => respond(mut d, req, admin) })
+    }
+}
+
+fn close_db(move db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    match std.sync.Shared.try_unwrap_mutex(move db) {
+        .Ok(d) => d.close()
+        .Err(shared) => std.sync.Shared.release_mutex_with(move shared, { move d => bsqlite.Database.close(move d) })
+    }
+}
+
+/// Runs the server until it is stopped.
+pub fn serve(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, bsqlite.Error, http.RouteConflict, Refusal } {
+    let raw_db = open_store(s.database, s.scratch, now_ms())?
+    if !s.config.is_empty() {
+        try { raw_db.transaction_immediate({ mut tx => load_warm_config(mut tx, s.config)? })? } catch { e => { raw_db.close(); fail e } }
+    }
+    let db = std.sync.Shared.new_mutex(move raw_db)
+    defer close_db(move db)
+    provide { Api(db, s.admin) } {
+        std.sys.Stdio.eprintln("kiln: server listening on port ${s.port}")
+        http.serve_with(s.port, http.ServeOptions { addr: s.address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
+    }
+}

@@ -1,0 +1,151 @@
+namespace kiln.cli
+
+fn selected_label(worker: str, machine: str) -> str {
+    if worker.is_empty() { "${safe_text(machine)} (local)" } else { safe_text(worker) }
+}
+
+fn measured_total_ms(k: kiln.wire.Took) -> u64 {
+    k.preparing_ms + k.waiting_ms + k.sending_ms + k.compiling_ms + k.fetching_ms + k.linking_ms
+}
+
+fn time_cell(took: Option<kiln.wire.Took>, o: Options) -> str {
+    match took {
+        .Some(k) => format_duration_ms(measured_total_ms(k))
+        .None => style_dim(o, "no timing")
+    }
+}
+
+/// Renders human-readable `kiln log`, showing the newest decisions first while keeping
+/// server order untouched for `kiln log --json`.
+pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
+    if log.runs.is_empty() {
+        return "No recent builds recorded.\n"
+    }
+
+    let n = log.runs.len()
+    if !verbose {
+        if o.is_narrow() {
+            let out = ""
+            for idx in 0..n {
+                let r = log.runs[n - 1 - idx]
+                let when = format_ago(r.seconds_ago)
+                let from = safe_text(r.machine)
+                let sel = selected_label(r.worker, r.machine)
+                let tm = time_cell(r.took, o)
+                let cmd_budget = if o.width > 6 { o.width - 4 } else { 20 }
+                let cmd = truncate_cols(safe_text(r.command), cmd_budget)
+                out.push("$when · $from -> $sel · $tm\n")
+                out.push("  $cmd\n")
+            }
+            out.push("\n${style_dim(o, "Run kiln log --verbose for full commands and timings.")}\n")
+            return out
+        }
+
+        // Compute fixed columns first so the Command column adapts to terminal width without overflowing.
+        let when_w: u64 = 4
+        let from_w: u64 = 4
+        let sel_w: u64 = 8
+        let time_w: u64 = 4
+        for idx in 0..n {
+            let r = log.runs[n - 1 - idx]
+            let w1 = visible_width(format_ago(r.seconds_ago))
+            let w2 = visible_width(safe_text(r.machine))
+            let w3 = visible_width(selected_label(r.worker, r.machine))
+            let w4 = visible_width(match r.took { .Some(k) => format_duration_ms(measured_total_ms(k)), .None => "no timing" })
+            if w1 > when_w { when_w = w1 }
+            if w2 > from_w { from_w = w2 }
+            if w3 > sel_w { sel_w = w3 }
+            if w4 > time_w { time_w = w4 }
+        }
+        let fixed = when_w + from_w + sel_w + time_w + 8
+        let cmd_max: u64 = if o.width > fixed + 20 { o.width - fixed } else { 24 }
+
+        let rows: Vec<Vec<str>> = []
+        for idx in 0..n {
+            let r = log.runs[n - 1 - idx]
+            rows.push([
+                format_ago(r.seconds_ago)
+                safe_text(r.machine)
+                selected_label(r.worker, r.machine)
+                time_cell(r.took, o)
+                truncate_cols(safe_text(r.command), cmd_max)
+            ])
+        }
+        let out = render_table(["When", "From", "Selected", "Time", "Command"], rows, o)
+        out.push("\n${style_dim(o, "Run kiln log --verbose for full commands, candidate estimates and phase timings.")}\n")
+        return out
+    }
+
+    // Verbose: full command, explicit fresh-folder label, candidate estimates, and measured phases.
+    let out = ""
+    let narrow = o.is_narrow()
+    for idx in 0..n {
+        let r = log.runs[n - 1 - idx]
+        if idx > 0 { out.push("\n") }
+        let cmd = safe_text(r.command)
+        let when = format_ago(r.seconds_ago)
+        let from = safe_text(r.machine)
+        let sel = selected_label(r.worker, r.machine)
+        let lb = selected_label(r.least_busy, r.machine)
+        let fresh_note = if r.fresh { " · new build folder" } else { "" }
+
+        out.push("${style_bold(o, cmd)}\n")
+        if narrow {
+            out.push("  $when · from $from\n")
+            out.push("  Selected: $sel$fresh_note\n")
+            out.push("  Load-based pick: $lb\n")
+        } else {
+            out.push("  $when · from $from · Selected: $sel$fresh_note · Load-based pick: $lb\n")
+        }
+
+        if !r.machines.is_empty() {
+            let name_w: u64 = 0
+            for e in r.machines {
+                let w = visible_width(selected_label(e.machine, r.machine))
+                if w > name_w { name_w = w }
+            }
+            for e in r.machines {
+                let label = selected_label(e.machine, r.machine)
+                if !e.closed.is_empty() {
+                    let why = friendly_closed_reason(e.closed)
+                    if narrow {
+                        out.push("  $label: unavailable ($why)\n")
+                    } else {
+                        out.push("  ${pad_right(label, name_w)}  unavailable ($why)\n")
+                    }
+                    continue
+                }
+                let est_total = e.waiting + e.sending + e.compiling + e.fetching
+                let breakdown = "wait ${format_seconds_f64(e.waiting)}, send ${format_seconds_f64(e.sending)}, compile ${format_seconds_f64(e.compiling)}, fetch ${format_seconds_f64(e.fetching)}"
+                if narrow {
+                    out.push("  $label: expected ${format_seconds_f64(est_total)} · busyness ${tenths(e.busy)}\n")
+                    out.push("    ($breakdown)\n")
+                } else {
+                    out.push("  ${pad_right(label, name_w)}  expected ${format_seconds_f64(est_total)} ($breakdown) · busyness ${tenths(e.busy)}\n")
+                }
+            }
+        }
+
+        match r.took {
+            .Some(k) => {
+                let total = format_duration_ms(measured_total_ms(k))
+                let phases = "prepare ${format_duration_ms(k.preparing_ms)}, wait ${format_duration_ms(k.waiting_ms)}, send ${format_duration_ms(k.sending_ms)}, compile ${format_duration_ms(k.compiling_ms)}, fetch ${format_duration_ms(k.fetching_ms)}, link ${format_duration_ms(k.linking_ms)}"
+                let xfer = if k.sent_bytes > 0 || k.fetched_bytes > 0 {
+                    " · sent ${format_bytes(k.sent_bytes)}, fetched ${format_bytes(k.fetched_bytes)}"
+                } else {
+                    ""
+                }
+                if narrow {
+                    out.push("  Measured: $total$xfer\n")
+                    out.push("    ($phases)\n")
+                } else {
+                    out.push("  Measured: $total ($phases)$xfer\n")
+                }
+            }
+            .None => {
+                out.push("  Measured: ${style_dim(o, "no timing recorded (built locally, interrupted, or still running)")}\n")
+            }
+        }
+    }
+    out
+}

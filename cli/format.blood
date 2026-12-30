@@ -1,0 +1,367 @@
+namespace kiln.cli
+
+/// Below this column width, tables stack details under each row name so narrow terminals stay readable.
+/// Measured: 4-column status needs Worker (~10) + 2 + Active (~7) + 2 + Cached (~6) + 2 + Status (~38) = 67 cols;
+/// 5-column log needs When (~8) + 2 + From (~10) + 2 + Selected (~10) + 2 + Time (~9) + 2 + Command (~22) = 67 cols.
+pub const NARROW_WIDTH: u64 = 68
+
+/// Default column width when output is piped and `COLUMNS` is not set.
+pub const DEFAULT_WIDTH: u64 = 100
+
+/// Display settings for human-readable CLI output.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub width: u64 = DEFAULT_WIDTH
+    pub tty: bool = false
+    pub color: bool = false
+}
+
+pub fn Options.is_narrow(o: Options) -> bool { o.width < NARROW_WIDTH }
+
+/// Detects stdout TTY status, color preference (`NO_COLOR`, `CLICOLOR=0`, `TERM=dumb`), and terminal width.
+pub fn detect_options() -> Options needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let no_color = !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+        || (std.sys.Env.var("CLICOLOR") ?? "") == "0"
+        || (std.sys.Env.var("TERM") ?? "") == "dumb"
+    let color = tty && !no_color
+    let width: u64 = 0
+    if tty {
+        let fd = std.os.from_raw(1)
+        let ws = (try std.sys.Tty.winsize(fd)).ok()
+        let _ = std.os.into_raw(move fd)
+        if ws is .Some(sz) && sz.cols > 0 { width = sz.cols.to_u64() }
+    }
+    if width == 0 {
+        let cols_env = (std.sys.Env.var("COLUMNS") ?? "").trim()
+        if !cols_env.is_empty() {
+            let parsed = (try std.num.parse_u64(cols_env)).ok() ?? 0
+            if parsed > 0 { width = parsed }
+        }
+    }
+    if width == 0 { width = DEFAULT_WIDTH }
+    Options { width, tty, color }
+}
+
+pub fn style_bold(o: Options, s: str) -> str {
+    if o.color { "\u{1b}[1m$s\u{1b}[0m" } else { s.clone() }
+}
+
+pub fn style_dim(o: Options, s: str) -> str {
+    if o.color { "\u{1b}[2m$s\u{1b}[0m" } else { s.clone() }
+}
+
+pub fn style_green(o: Options, s: str) -> str {
+    if o.color { "\u{1b}[32m$s\u{1b}[0m" } else { s.clone() }
+}
+
+pub fn style_yellow(o: Options, s: str) -> str {
+    if o.color { "\u{1b}[33m$s\u{1b}[0m" } else { s.clone() }
+}
+
+pub fn style_red(o: Options, s: str) -> str {
+    if o.color { "\u{1b}[31m$s\u{1b}[0m" } else { s.clone() }
+}
+
+/// Strips ANSI CSI/OSC escape sequences and replaces control characters (including newlines, carriage
+/// returns, tabs, and C1 controls) with spaces so untrusted names, commands, and errors stay on one safe line.
+pub fn safe_text(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let last_space = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 27 {
+            if i + 1 < raw.len() && raw.byte(i + 1) == '[' {
+                i += 2
+                while i < raw.len() && !(raw.byte(i) >= 0x40 && raw.byte(i) <= 0x7e) { i += 1 }
+                if i < raw.len() { i += 1 }
+                continue
+            }
+            if i + 1 < raw.len() && raw.byte(i + 1) == ']' {
+                i += 2
+                while i < raw.len() {
+                    if raw.byte(i) == 7 { i += 1; break }
+                    if raw.byte(i) == 27 && i + 1 < raw.len() && raw.byte(i + 1) == '\\' { i += 2; break }
+                    i += 1
+                }
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b < 32 || b == 127 {
+            if !out.is_empty() && !last_space {
+                out.push(" ")
+                last_space = true
+            }
+            i += 1
+            continue
+        }
+        let dec = std.text.decode_char(raw, i)
+        let cp: u32 = dec.c
+        if cp >= 0x80 && cp <= 0x9f {
+            i += dec.len
+            continue
+        }
+        if cp == 32 {
+            if !out.is_empty() && !last_space {
+                out.push(" ")
+                last_space = true
+            }
+        } else {
+            std.text.push_char(mut out, dec.c)
+            last_space = false
+        }
+        i += dec.len
+    }
+    out.trim()
+}
+
+/// Removes `user:pass@` or `user@` userinfo from a URL before printing it.
+pub fn redact_url(raw: str) -> str {
+    let s = raw.trim()
+    if (try s.find("://")).ok() is .Some(scheme_end) {
+        let auth_start = scheme_end + 3
+        let auth_end = s.len()
+        let at_pos: Option<u64> = .None
+        let i = auth_start
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == '/' || b == '?' || b == '#' { auth_end = i; break }
+            if b == '@' { at_pos = .Some(i) }
+            i += 1
+        }
+        if at_pos is .Some(at) && at < auth_end {
+            return "${s[0..auth_start]}${s[at + 1..s.len()]}"
+        }
+        return s.clone()
+    }
+    // SCP-like git URL: `user:secret@host:org/repo.git` -> `host:org/repo.git` (last `@` before `/`).
+    let slash = (try s.find("/")).ok() ?? s.len()
+    let last_at: Option<u64> = .None
+    for i in 0..slash {
+        if s.byte(i) == '@' { last_at = .Some(i) }
+    }
+    if last_at is .Some(at) {
+        let colon = (try s.find(":")).ok() ?? s.len()
+        if colon < slash {
+            return s[at + 1..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Redacts credentials in any `scheme://user:pass@host` URLs embedded inside free-form error messages.
+pub fn redact_urls_in_text(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let probe_end = raw.floor_char_boundary(std.num.min(i + 8, raw.len()))
+        let rest = kiln.wire.ascii_lower(raw[i..probe_end].clone())
+        if rest.starts_with("http://") || rest.starts_with("https://") || rest.starts_with("ssh://") || rest.starts_with("git://") {
+            let end = i
+            while end < raw.len() {
+                let b = raw.byte(end)
+                if b <= 32 || b == '"' || b == '\'' || b == ')' || b == ']' || b == '>' || b == ',' { break }
+                end += 1
+            }
+            out.push(redact_url(raw[i..end]))
+            i = end
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            std.text.push_char(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+/// Short display name for a repository URL (credentials stripped, trailing `.git` removed).
+pub fn repo_short_name(raw: str) -> str {
+    let clean = redact_url(raw)
+    let end = clean.len()
+    while end > 0 && clean.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = clean[0..end].clone()
+    let start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == ':' { start = i + 1 }
+    }
+    let leaf = if start < trimmed.len() { trimmed[start..trimmed.len()].clone() } else { trimmed }
+    let bare = if leaf.ends_with(".git") && leaf.len() > 4 { leaf[0..leaf.len() - 4].clone() } else { leaf }
+    let shown = safe_text(bare)
+    if shown.is_empty() { safe_text(clean) } else { shown }
+}
+
+pub fn short_sha(sha: str) -> str {
+    let s = safe_text(sha)
+    if s.len() <= 8 { return s }
+    let end = s.floor_char_boundary(8)
+    s[0..end].clone()
+}
+
+/// Visible column width of `s`, ignoring ANSI CSI sequences.
+pub fn visible_width(s: str) -> u64 {
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 27 && i + 1 < s.len() && s.byte(i + 1) == '[' {
+            i += 2
+            while i < s.len() && !(s.byte(i) >= 0x40 && s.byte(i) <= 0x7e) { i += 1 }
+            if i < s.len() { i += 1 }
+            continue
+        }
+        let dec = std.text.decode_char(s, i)
+        cols += std.text.char_width(dec.c)
+        i += dec.len
+    }
+    cols
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let w = visible_width(s)
+    if w >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - w)}"
+}
+
+/// Truncates plain text to at most `max_cols` display columns, appending `…` if shortened.
+pub fn truncate_cols(s: str, max_cols: u64) -> str {
+    if max_cols == 0 { return "" }
+    if visible_width(s) <= max_cols { return s.clone() }
+    if max_cols == 1 { return "…" }
+    let limit = max_cols - 1
+    let out = ""
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cw = std.text.char_width(dec.c)
+        if cols + cw > limit { break }
+        std.text.push_char(mut out, dec.c)
+        cols += cw
+        i += dec.len
+    }
+    out = out.trim()
+    out.push("…")
+    out
+}
+
+pub fn tenths(x: f64) -> str {
+    let text = ""
+    std.text.push_f64(mut text, x, 1)
+    text
+}
+
+pub fn plural(count: u64, singular: str, many: str) -> str {
+    if count == 1 { "$count $singular" } else { "$count $many" }
+}
+
+/// Compact elapsed duration for running/waiting work and poll intervals (e.g. `12s`, `2m 15s`, `1h 5m`).
+pub fn format_elapsed(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 {
+        let m = seconds / 60
+        let s = seconds % 60
+        return if s == 0 { "${m}m" } else { "${m}m ${s}s" }
+    }
+    if seconds < 86400 {
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        return if m == 0 { "${h}h" } else { "${h}h ${m}m" }
+    }
+    let d = seconds / 86400
+    let h = (seconds % 86400) / 3600
+    if h == 0 { "${d}d" } else { "${d}d ${h}h" }
+}
+
+/// Relative age for history and build folders (e.g. `12s ago`, `57m ago`, `2h ago`, `3d ago`).
+pub fn format_ago(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86400}d ago"
+}
+
+/// Formats measured build duration in milliseconds (`10.8s`, or `2m 5.1s` for >= 60s).
+pub fn format_duration_ms(ms: u64) -> str {
+    let total_tenths = (ms + 50) / 100
+    if total_tenths < 600 {
+        return "${total_tenths / 10}.${total_tenths % 10}s"
+    }
+    let mins = total_tenths / 600
+    let rem_tenths = total_tenths % 600
+    "${mins}m ${rem_tenths / 10}.${rem_tenths % 10}s"
+}
+
+pub fn format_seconds_f64(secs: f64) -> str {
+    let clamped = if secs < 0.0 { 0.0 } else { secs }
+    "${tenths(clamped)}s"
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${tenths(bytes.to_f64() / 1000.0)} KB" }
+    "${tenths(bytes.to_f64() / 1_000_000.0)} MB"
+}
+
+pub fn format_target(target: str) -> str {
+    match target {
+        "aarch64-apple-darwin" => "macOS arm64"
+        "x86_64-unknown-linux-gnu" => "Linux x86_64"
+        _ => safe_text(target)
+    }
+}
+
+pub fn friendly_closed_reason(raw: str) -> str {
+    match raw {
+        "does not answer" => "offline"
+        "has just started" => "starting up"
+        "has too little memory" => "low memory"
+        "has too little disk" => "low disk space"
+        "is busy with other work" => "busy with other work"
+        "gave this build up" => "stopped this build earlier"
+        "cannot be reached from this machine" => "unreachable from this computer"
+        _ => safe_text(raw)
+    }
+}
+
+/// Renders an aligned plain table with 2-space column gaps and optional bold header.
+pub fn render_table(headers: Vec<str>, rows: Vec<Vec<str>>, o: Options) -> str {
+    let cols = headers.len()
+    let widths: Vec<u64> = []
+    for c in 0..cols {
+        let w = visible_width(headers[c])
+        for row in rows {
+            if c < row.len() {
+                let rw = visible_width(row[c])
+                if rw > w { w = rw }
+            }
+        }
+        widths.push(w)
+    }
+    let out = ""
+    for c in 0..cols {
+        let cell = style_bold(o, headers[c])
+        if c + 1 < cols {
+            out.push(pad_right(cell, widths[c]))
+            out.push("  ")
+        } else {
+            out.push(cell)
+        }
+    }
+    out.push("\n")
+    for row in rows {
+        for c in 0..cols {
+            let cell = if c < row.len() { row[c].clone() } else { "" }
+            if c + 1 < cols {
+                out.push(pad_right(cell, widths[c]))
+                out.push("  ")
+            } else {
+                out.push(cell)
+            }
+        }
+        out.push("\n")
+    }
+    out
+}

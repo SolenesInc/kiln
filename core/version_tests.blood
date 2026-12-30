@@ -1,0 +1,84 @@
+namespace kiln.version
+
+test "parse_stable accepts strict MAJOR.MINOR.PATCH and rejects dev, pre-release, and malformed strings" {
+    assert parse_stable("0.0.0") == .Some(Stable { major: 0, minor: 0, patch: 0 })
+    assert parse_stable("0.1.0") == .Some(Stable { major: 0, minor: 1, patch: 0 })
+    assert parse_stable("1.23.456") == .Some(Stable { major: 1, minor: 23, patch: 456 })
+
+    for bad in [
+        ""
+        "dev"
+        "0.1.0-dev"
+        "0.1.0-rc.1"
+        "0.1.0+build"
+        "v0.1.0"
+        "0.1"
+        "0.1.0.0"
+        "01.1.0"
+        "0.01.0"
+        "0.1.00"
+        " 0.1.0"
+        "0.1.0 "
+        "0.1.0\n"
+        "-1.0.0"
+        "0.1.-2"
+        "0.1.0\u{1b}[31m"
+        "99999999999999999999999.0.0"
+        ".1.0"
+        "0.1."
+    ] {
+        assert parse_stable(bad).is_none()
+    }
+}
+
+test "stable version comparison is numeric across major, minor, and patch" {
+    let v0_1_0 = parse_stable("0.1.0") ?? Stable { major: 0, minor: 0, patch: 0 }
+    let v0_2_0 = parse_stable("0.2.0") ?? Stable { major: 0, minor: 0, patch: 0 }
+    let v0_10_0 = parse_stable("0.10.0") ?? Stable { major: 0, minor: 0, patch: 0 }
+    let v0_10_1 = parse_stable("0.10.1") ?? Stable { major: 0, minor: 0, patch: 0 }
+    let v1_0_0 = parse_stable("1.0.0") ?? Stable { major: 0, minor: 0, patch: 0 }
+    let v2_0_0 = parse_stable("2.0.0") ?? Stable { major: 0, minor: 0, patch: 0 }
+
+    // 0.10.0 > 0.2.0 numerically (lexicographical comparison would get this backwards).
+    assert v0_10_0.is_newer_than(v0_2_0)
+    assert !v0_2_0.is_newer_than(v0_10_0)
+    assert v0_2_0.is_newer_than(v0_1_0)
+    assert v0_10_1.is_newer_than(v0_10_0)
+    assert v1_0_0.is_newer_than(v0_10_1)
+    assert v2_0_0.is_newer_than(v1_0_0)
+    assert !v0_2_0.is_newer_than(v0_2_0)
+    assert !v0_1_0.is_newer_than(v0_2_0)
+}
+
+test "newer_server_release gates advice on updater availability, stable versions, and strict ordering" {
+    let newer = newer_server_release("0.1.0", "0.2.0", true)
+    assert newer == .Some(Stable { major: 0, minor: 2, patch: 0 })
+    if newer is .Some(v) {
+        assert status_advice(v) == "Server 0.2.0 is newer. Run kiln update to update this client."
+        assert cargo_advice(v) == "Server 0.2.0 is newer. Run kiln update."
+    }
+
+    assert newer_server_release("0.2.0", "0.10.0", true) == .Some(Stable { major: 0, minor: 10, patch: 0 })
+
+    // Updater unavailable skips advice even for a newer stable server.
+    assert newer_server_release("0.1.0", "0.2.0", false).is_none()
+
+    // Same, older, dev, empty, and malformed versions never produce advice.
+    assert newer_server_release("0.2.0", "0.2.0", true).is_none()
+    assert newer_server_release("0.2.0", "0.1.9", true).is_none()
+    assert newer_server_release("0.10.0", "0.2.0", true).is_none()
+    assert newer_server_release("dev", "0.2.0", true).is_none()
+    assert newer_server_release("0.1.0", "dev", true).is_none()
+    assert newer_server_release("0.1.0", "", true).is_none()
+    assert newer_server_release("0.1.0", "v0.2.0", true).is_none()
+    assert newer_server_release("0.1.0", "0.2.0-rc1", true).is_none()
+    assert newer_server_release("0.1.0", "malformed", true).is_none()
+
+    // Compiled version is either `"dev"` (plain source build) or a valid stamped stable release.
+    let cur = current()
+    assert cur == "dev" || parse_stable(cur).is_some()
+    assert format_cli_version() == "kiln $cur\n"
+    assert format_cli_version("dev") == "kiln dev\n"
+    assert format_cli_version("0.1.0") == "kiln 0.1.0\n"
+    assert UPDATER_AVAILABLE
+}

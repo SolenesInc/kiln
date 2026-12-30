@@ -1,0 +1,514 @@
+namespace kiln.client
+
+/// This machine's kiln folder and what it says.
+pub struct Machine { pub folder: str, pub server: str, pub key: str }
+
+/// 5 GB: a large binary link uses ~300 MB of pieces, so this holds the pieces of several projects.
+const STORE_LIMIT: u64 = 5_000_000_000
+
+pub fn read_machine(folder: str) -> Machine needs { std.sys.Fs } fails { Local } {
+    let server = try { std.sys.Fs.read_text("$folder/server")?.trim() } catch { _ => fail local("This machine has not joined a kiln server. Run kiln join client") }
+    if server.is_empty() { fail local("This machine has not joined a kiln server. Run kiln join client") }
+    let key = try { std.sys.Fs.read_text("$folder/key")?.trim() } catch { _ => fail local("This machine has no kiln key in $folder/key. Run kiln join client") }
+    if key.is_empty() { fail local("This machine has no kiln key in $folder/key. Run kiln join client") }
+    Machine { folder: folder.clone(), server, key }
+}
+
+fn server_error(e: kiln.remote.Failed) -> str {
+    if e.status == 0 {
+        if e.why == "malformed reply" {
+            "Kiln server returned a malformed reply"
+        } else {
+            "Could not reach kiln server: ${e.why}"
+        }
+    } else {
+        "Kiln server: ${e.why}"
+    }
+}
+
+/// Waits until a worker has the result or is ready for this build.
+fn take_turn(machine: Machine, first: kiln.wire.Turn, mut notice_version: str, out: Output, signals: std.sys.SignalWatcher) -> kiln.wire.Turn needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { Local, Interrupted } {
+    let turn = first.clone()
+    let last_notice = ""
+    while turn.state == "waiting" {
+        let notice = if !turn.why.is_empty() {
+            "Waiting for ${turn.worker}. ${finish_sentence(turn.why)}"
+        } else if turn.ahead == 0 {
+            "Waiting for ${turn.worker}."
+        } else {
+            "Waiting for ${turn.worker}. ${turn.ahead} build${if turn.ahead == 1 { "" } else { "s" }} ahead."
+        }
+        if notice != last_notice {
+            out.kiln(notice)
+            last_notice = notice
+            if !notice_version.is_empty() {
+                notice_once(machine, notice_version, out)
+                notice_version = ""
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+        try { check_signals(signals)? } catch { e => { let _ = try kiln.remote.delete("${machine.server}/v1/asks/${first.ask}", machine.key); fail e } }
+        turn = try { kiln.remote.get<kiln.wire.Turn>("${machine.server}/v1/asks/${first.ask}", machine.key)? } catch { e => fail local(server_error(e)) }
+    }
+    if turn.state != "held" && turn.state != "yours" { fail Local { why: turn.why } }
+    turn
+}
+
+/// Has a worker do the build, and brings the result here. When a worker cannot go on, the server names another one,
+/// and this client goes there.
+fn build_somewhere(
+    machine: Machine
+    real_root: str
+    target_dir: str
+    host_target: str
+    explicit_target: Option<str>
+    sectcreate: Option<MacSectCreate>
+    ask: kiln.wire.Ask
+    body: Vec<u8>
+    request: kiln.wire.Request
+    preparing_ms: u64
+    out: Output
+    signals: std.sys.SignalWatcher
+) -> (u8, Vec<kiln.wire.Program>) needs { kiln.machine.Native, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    let took = kiln.wire.Took { preparing_ms }
+    let asked = std.sys.Clock.now()
+    let first = try { kiln.remote.post<kiln.wire.Turn, kiln.wire.Ask>("${machine.server}/v1/asks", machine.key, ask)? } catch { e => fail local(server_error(e)) }
+    let url = "${machine.server}/v1/asks/${first.ask}"
+    let notice_version = first.server_version.clone()
+    if first.state == "none" {
+        if sectcreate.is_none() && !notice_version.is_empty() {
+            notice_once(machine, notice_version, out)
+        }
+        fail Local { why: first.why }
+    }
+    let next = first.clone()
+    loop {
+        let turn = take_turn(machine, next, mut notice_version, out, signals)?
+        took.waiting_ms = ms_since(asked)
+        let p = Place { url: turn.url, ticket: first.ticket.clone(), worker: turn.worker }
+        try {
+            let deferred: Vec<str> = []
+            if turn.state == "yours" {
+                out.kiln("Building on ${p.worker}")
+                if !notice_version.is_empty() {
+                    notice_once(machine, notice_version, out)
+                    notice_version = ""
+                }
+                let (code, def) = build(p, real_root, body, request, mut took, out, signals)?
+                if code != 0 { return (code, []) }
+                deferred = def
+            }
+            let held_notice = if turn.state == "held" { notice_version.clone() } else { "" }
+            notice_version = ""
+            let programs = receive(machine, p, real_root, target_dir, host_target, explicit_target, sectcreate, turn.state == "held", held_notice, deferred, mut took, out, signals)?
+            let _ = try kiln.remote.post_bytes("$url/done", machine.key, std.bytes.of_str(std.json.encode(took)))
+            return (0, programs)
+        } catch {
+            // Without the delete, the next build waits until the server notices that this client is gone.
+            Interrupted {} => {
+                leave(p)
+                let _ = try kiln.remote.delete(url, machine.key)
+                fail Interrupted {}
+            }
+            Local { why } => {
+                let _ = try kiln.remote.delete(url, machine.key)
+                fail Local { why }
+            }
+            Fatal { why } => {
+                let _ = try kiln.remote.delete(url, machine.key)
+                fail Fatal { why }
+            }
+            Gone { why, reached } => {
+                notice_version = ""
+                let detail = if why.is_empty() { "" } else { ": $why" }
+                out.kiln("Leaving ${p.worker}$detail. Reassigning.")
+                next = try { kiln.remote.post<kiln.wire.Turn, kiln.wire.Lost>("$url/lost", machine.key, kiln.wire.Lost { worker: p.worker.clone(), reached, attempt: turn.attempt })? } catch { e => fail local(server_error(e)) }
+            }
+        }
+    }
+}
+
+fn ms_since(then: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - then) / 1_000_000 }
+
+fn resolve_color(color: str) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let wish = if color == "auto" { std.sys.Env.var("CARGO_TERM_COLOR") ?? "auto" } else { color.clone() }
+    match wish { "always" => true, "never" => false, _ => std.sys.Stdio.is_tty(2) }
+}
+
+fn is_colored(c: kiln.cargo.Command) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    resolve_color(c.color)
+}
+
+/// Resolves a user-supplied path relative to `dir`, resolving symlinks on existing paths or parents.
+fn resolve_user_path(dir: str, raw: str) -> str needs { std.sys.Fs } {
+    let joined = if raw.starts_with("/") { raw.clone() } else { std.path.join(dir, raw) }
+    if (try std.sys.Fs.resolve(joined)).ok() is .Some(real) { return real }
+    let norm = std.path.normalize(joined)
+    if (try std.path.parent(norm)).ok() is .Some(parent) {
+        if (try std.sys.Fs.resolve(parent)).ok() is .Some(real_parent) {
+            if (try std.path.file_name(norm)).ok() is .Some(leaf) {
+                return std.path.join(real_parent, leaf)
+            }
+        }
+    }
+    norm
+}
+
+/// What is left to do on this machine after the build.
+enum Next { Exit(u8), Run, Test(bool) }
+
+struct Built {
+    command: kiln.cargo.Command
+    metadata: Metadata
+    target_dir: str
+    manifest_path: Option<str>
+    programs: Vec<kiln.wire.Program>
+    env: Vec<str>
+    next: Next
+    out: Output
+}
+
+/// Runs a cargo command through kiln, and through the local `cargo` when kiln cannot.
+pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { kiln.machine.Native, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } {
+    let (early_quiet, early_color) = kiln.cargo.display_options(args)
+    let early_out = Output { color: resolve_color(early_color), quiet: early_quiet }
+    try {
+        let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { _ => fail local("Signal handling is unavailable on this machine") }
+        let b = {
+            defer close_signals(move signals)
+            build_remotely(args, cargo, folder, dir, signals)?
+        }
+        match b.next {
+            .Exit(code) => code
+            .Run => run_program(b.metadata, b.target_dir, b.command, b.programs, dir, cargo, b.env, b.out)?
+            .Test(doc_tests) => {
+                let code = run_tests(b.metadata, b.target_dir, b.command, b.programs, dir, cargo, b.env, b.out)
+                if !doc_tests || code != 0 { return code }
+                b.out.kiln("Running doc tests locally.")
+                let words: Vec<str> = [cargo.clone(), "test", "--doc"]
+                if b.manifest_path is .Some(mp) { words.push("--manifest-path"); words.push(mp.clone()) }
+                if b.command.target is .Some(t) { words.push("--target"); words.push(t.clone()) }
+                if b.command.target_dir is .Some(_) { words.push("--target-dir"); words.push(b.target_dir.clone()) }
+                if b.command.color != "auto" { words.push("--color"); words.push(b.command.color.clone()) }
+                match b.command.message_format {
+                    .Human => {}
+                    .Short => { words.push("--message-format"); words.push("short") }
+                    .Json => { words.push("--message-format"); words.push("json") }
+                    .JsonRenderDiagnostics => { words.push("--message-format"); words.push("json-render-diagnostics") }
+                }
+                if b.command.quiet { words.push("--quiet") }
+                if b.command.no_fail_fast { words.push("--no-fail-fast") }
+                for l in b.command.lock { words.push(l.clone()) }
+                for a in b.command.choices { words.push(a.clone()) }
+                if !b.command.program.is_empty() { words.push("--") }
+                for a in b.command.program { words.push(a.clone()) }
+                kiln.machine.become(words)
+            }
+        }
+    } catch {
+        Interrupted {} => 130
+        Fatal { why } => {
+            early_out.kiln_error(why)
+            1
+        }
+        Local { why } => {
+            early_out.kiln_local(why)
+            let words: Vec<str> = [cargo.clone()]
+            for a in args { words.push(a.clone()) }
+            kiln.machine.become(words)
+        }
+    }
+}
+
+fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.SignalWatcher.close(move signals) }
+
+struct PreparedProject {
+    command: kiln.cargo.Command
+    project: kiln.project.Project
+    resolved_manifest: Option<str>
+    effective_dir: str
+}
+
+struct PreparedRequest {
+    command: kiln.cargo.Command
+    project: kiln.project.Project
+    resolved_manifest: Option<str>
+    effective_dir: str
+    toolchain: Toolchain
+    effective_target: str
+    active_fetches: Vec<kiln.wire.Fetch>
+    metadata: Metadata
+    client_target_dir: str
+    wargs: Vec<str>
+    files: Vec<kiln.wire.File>
+    request: kiln.wire.Request
+    body: Vec<u8>
+}
+
+fn prepare_project(args: Vec<str>, dir: str) -> PreparedProject needs { std.sys.Env, std.sys.Fs } fails { Local } {
+    let c = try { kiln.cargo.parse(args)? } catch { kiln.cargo.Unhandled { why } => fail Local { why } }
+    let allow_http = std.sys.Env.var("KILN_ALLOW_HTTP_FETCH") == .Some("1")
+    let resolved_manifest: Option<str> = .None
+    let effective_dir = dir.clone()
+    if c.manifest_path is .Some(mp) {
+        let full_mp = resolve_user_path(dir, mp)
+        resolved_manifest = .Some(full_mp.clone())
+        effective_dir = std.path.parent(full_mp) ?? dir.clone()
+    }
+    let project = find_project(effective_dir, allow_http)?
+    PreparedProject { command: c, project, resolved_manifest, effective_dir }
+}
+
+fn prepare_request(
+    move prep: PreparedProject
+    cargo: str
+    cache_dir: Option<str>
+    dir: str
+) -> PreparedRequest needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Local } {
+    let c = prep.command
+    let project = prep.project
+    let resolved_manifest = prep.resolved_manifest
+    let effective_dir = prep.effective_dir
+    let extra_manifest_arg: Option<str> = .None
+    if resolved_manifest is .Some(full_mp) {
+        let .Some(s_mp) = kiln.wire.sandbox_path(project.root, full_mp) else {
+            fail local("The manifest lies outside ${project.root} (the kiln.toml project root)")
+        }
+        if (try std.path.file_name(full_mp)).ok() != .Some("Cargo.toml") {
+            extra_manifest_arg = .Some(s_mp)
+        }
+    }
+    let toolchain = read_toolchain(cargo, effective_dir)?
+    let effective_target = (c.target ?? toolchain.host).clone()
+    if !kiln.wire.is_target(effective_target) { fail local("kiln does not support target $effective_target") }
+    if (c.kind == .Run || c.kind == .Test) && effective_target != toolchain.host {
+        let what = if c.kind == .Run { "run" } else { "test" }
+        fail local("Local Cargo handles cross-target $what execution for $effective_target (use cargo build --target $effective_target to compile on a worker)")
+    }
+    let active_fetches = kiln.project.select_fetches(project.fetches, effective_target)
+    let raw_paths = raw_project_paths(project)?
+    let file_cache = if cache_dir is .Some(cd) { FileCache.load(cd, kiln.project.manifest_dir(project)) } else { FileCache.empty() }
+    let extra_target_dir = if c.target_dir is .Some(td) { resolve_user_path(dir, td) } else { "" }
+    let (m, wrote_meta) = if cache_dir is .Some(cd) {
+        read_metadata_cached(cd, project, raw_paths, cargo, effective_dir, toolchain, c.lock, resolved_manifest, extra_target_dir, file_cache, effective_target, active_fetches)?
+    } else {
+        (read_metadata(cargo, effective_dir, effective_target, c.lock, resolved_manifest)?, false)
+    }
+    if kiln.wire.within(project.root, m.workspace_root) is .None { fail local("The Cargo workspace lies outside ${project.root} (the kiln.toml project root)") }
+    let client_target_dir = if !extra_target_dir.is_empty() { extra_target_dir } else { m.target_directory.clone() }
+    let wargs = kiln.cargo.worker_args(c)
+    if extra_manifest_arg is .Some(s_mp) {
+        wargs.push("--manifest-path")
+        wargs.push(s_mp)
+    }
+    if c.kind == .Run { for a in name_program(m, c, effective_dir)? { wargs.push(a.clone()) } }
+    let (files, wrote_files) = list_files_cached(project, raw_paths, m.workspace_root, m.target_directory, client_target_dir, mut file_cache, active_fetches)?
+    if cache_dir is .Some(cd) {
+        if wrote_meta || wrote_files { let _ = try prune_cache(cd, CACHE_LIMIT) }
+    }
+    let vars = build_variables(project.env)?
+    let request = try {
+        kiln.project.make_request(
+            project.root
+            effective_dir
+            m.workspace_root
+            effective_target
+            toolchain.rust
+            wargs
+            vars
+            files
+            active_fetches
+        )?
+    } catch { kiln.project.Bad { why } => fail Local { why } }
+    let body = std.bytes.of_str(std.json.encode(request))
+    PreparedRequest {
+        command: c
+        project
+        resolved_manifest
+        effective_dir
+        toolchain
+        effective_target
+        active_fetches
+        metadata: m
+        client_target_dir
+        wargs
+        files
+        request
+        body
+    }
+}
+
+/// Diagnostic: prints the canonical request key (or JSON request body) for a cargo command without
+/// reading `$KILN_HOME/server` or contacting a server.
+pub fn debug_key(args: Vec<str>, cargo: str, dir: str, show_request: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let cargo_bin = if cargo.is_empty() { "cargo" } else { cargo.clone() }
+    let p = try {
+        let proj = prepare_project(args, dir)?
+        prepare_request(move proj, cargo_bin, .None, dir)?
+    } catch {
+        Local { why } => {
+            std.sys.Stdio.eprintln("kiln: ${if why.is_empty() { "Unsupported Cargo command." } else { finish_sentence(why) }}")
+            return 1
+        }
+    }
+    if show_request {
+        std.sys.Stdio.write_out("${std.text.from_utf8_lossy(p.body)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${kiln.wire.key(p.body)}\n")?
+    }
+    0
+}
+
+fn build_remotely(args: Vec<str>, cargo: str, folder: str, dir: str, signals: std.sys.SignalWatcher) -> Built needs { kiln.machine.Native, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    let began = std.sys.Clock.now()
+    let proj = prepare_project(args, dir)?
+    let machine = read_machine(folder)?
+    let p = prepare_request(move proj, cargo, .Some("${machine.folder}/cache"), dir)?
+    let c = p.command
+    let project = p.project
+    let resolved_manifest = p.resolved_manifest
+    let effective_dir = p.effective_dir
+    let toolchain = p.toolchain
+    let effective_target = p.effective_target
+    let active_fetches = p.active_fetches
+    let m = p.metadata
+    let client_target_dir = p.client_target_dir
+    let wargs = p.wargs
+    let files = p.files
+    let request = p.request
+    let body = p.body
+    let sectcreate: Option<MacSectCreate> = if effective_target == MAC && toolchain.host == MAC { read_mac_sectcreate()? } else { .None }
+    let env: Vec<str> = try {
+        if c.kind == .Run || (c.kind == .Test && !c.no_run) {
+            runtime_env(dir, config_paths(dir))?
+        } else {
+            []
+        }
+    } catch {
+        Local { why } if sectcreate.is_some() => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE is set, but the remote build did not finish ($why). Refusing to run local Cargo without -sectcreate" }
+        e => fail e
+    }
+    let output_target_dir = if c.target == .Some("x86_64-unknown-linux-gnu") { "$client_target_dir/x86_64-unknown-linux-gnu" } else { client_target_dir.clone() }
+    let out = Output { color: is_colored(c), quiet: c.quiet, interactive: std.sys.Stdio.is_tty(2), format: c.message_format, root: project.root.clone(), target_dir: output_target_dir }
+    let size: u64 = 0
+    for f in files { size += f.size }
+    // Never offer this machine as a local build choice when the build depends on remote-only capabilities
+    // (cross-target compilation, worker-provisioned `[[fetch]]` assets, or client-local `KILN_MAC_LINK_SECTCREATE`).
+    let can_build_here = effective_target == toolchain.host
+        && sectcreate.is_none()
+        && active_fetches.is_empty()
+        && std.sys.Env.var("KILN") != .Some("remote")
+    let ask = kiln.wire.Ask {
+        key: kiln.wire.key(body)
+        worktree: kiln.project.manifest_dir(project)
+        profile: c.profile.clone()
+        target: effective_target.clone()
+        image: project.image.clone()
+        rust: toolchain.rust.clone()
+        command: "cargo ${std.text.join(wargs, " ")}"
+        here: can_build_here
+        cores: kiln.machine.Native.cores().to_u64()
+        load: kiln.machine.Native.load()
+        mode: if c.kind == .Check || c.kind == .Clippy { "check" } else if c.profile == "dev" || c.profile == "test" { "debug" } else { "release" }
+        crates: crates_of(m, chosen_packages(m, c, effective_dir), c.kind == .Test, project.root, files)
+        size
+        priority: kiln.wire.normalize_priority(std.sys.Env.var("KILN_PRIORITY") ?? "user")
+    }
+    let (code, programs) = try {
+        build_somewhere(machine, project.root, client_target_dir, toolchain.host, c.target, sectcreate, ask, body, request, ms_since(began), out, signals)?
+    } catch {
+        // When KILN_MAC_LINK_SECTCREATE is active, never silently fall back to local cargo (which ignores it and omits the Mach-O section).
+        Local { why } if sectcreate.is_some() => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE is set, but the remote build did not finish ($why). Refusing to run local Cargo without -sectcreate" }
+        e => fail e
+    }
+    let done = Built {
+        command: c
+        metadata: m
+        target_dir: client_target_dir
+        manifest_path: resolved_manifest
+        programs
+        env
+        next: .Exit(code)
+        out: out.clone()
+    }
+    if code != 0 { return done }
+    if done.command.kind == .Run { done.next = .Run }
+    if done.command.kind == .Test { done.next = .Test(has_doc_tests(project, done.metadata, done.command, effective_dir, files)) }
+    done
+}
+
+/// Brings a result into the target folder and rewrites sandbox metadata back to the asking client's worktree.
+fn receive(
+    machine: Machine
+    p: Place
+    real_root: str
+    target_dir: str
+    host_target: str
+    explicit_target: Option<str>
+    sectcreate: Option<MacSectCreate>
+    kept: bool
+    held_notice: str
+    deferred: Vec<str>
+    mut took: kiln.wire.Took
+    out: Output
+    signals: std.sys.SignalWatcher
+) -> Vec<kiln.wire.Program> needs { kiln.machine.Native, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Gone, Interrupted } {
+    let store = kiln.pieces.Store { dir: "${machine.folder}/pieces" }
+    let unpacked = "${machine.folder}/unpacked"
+    let began = std.sys.Clock.now()
+    let cores = kiln.machine.Native.cores().to_u64()
+    let result = read_result(p)?
+    let pending = pending_programs(target_dir, result.programs, explicit_target, sectcreate, cores)
+    if host_target != MAC {
+        for prog in pending {
+            if prog.kit.is_some() { fail local("Linking Mac binary ${prog.name} requires a macOS host and Apple SDK") }
+        }
+    }
+    check_pending_kits(pending)?
+    let wants = needed_for(pending)
+    if kept {
+        wants.push(kiln.wire.File { path: "output", size: kiln.wire.PIECE * result.output.len(), pieces: result.output.clone() })
+        if !result.messages.is_empty() {
+            wants.push(kiln.wire.File { path: "messages", size: kiln.wire.PIECE * result.messages.len(), pieces: result.messages.clone() })
+        }
+    }
+    let fetched = fetch(p, store, wants, signals)?
+    took.fetching_ms = ms_since(began)
+    took.fetched_bytes = fetched
+    let fetched_at = std.sys.Clock.now()
+    let unpacked_any = put_programs_pending(store, unpacked, target_dir, pending, cores, explicit_target, sectcreate)?
+    took.linking_ms = ms_since(fetched_at)
+    if kept {
+        let kept_outputs: Vec<str> = []
+        for piece in result.output {
+            let text = try { kiln.pieces.unpack(piece, kiln.pieces.packed(store, piece)?)? } catch { _ => fail local("Cached build pieces in ${store.dir} are unreadable") }
+            kept_outputs.push(std.text.from_utf8_lossy(text))
+        }
+        let msg_text = ""
+        for piece in result.messages {
+            let text = try { kiln.pieces.unpack(piece, kiln.pieces.packed(store, piece)?)? } catch { _ => fail local("Cached build pieces in ${store.dir} are unreadable") }
+            msg_text.push(std.text.from_utf8_lossy(text))
+        }
+        out.kiln("Using cached build from ${p.worker}")
+        if !held_notice.is_empty() {
+            notice_once(machine, held_notice, out)
+        }
+        for chunk in kept_outputs {
+            out.show_kept(chunk)
+        }
+        let seen_rendered: Set<str> = Set.new()
+        let empty_deferred: Vec<str> = []
+        for line in msg_text.lines() {
+            out.handle_message_line(line, mut seen_rendered, mut empty_deferred, true)
+        }
+    } else {
+        out.flush_deferred(deferred)
+    }
+    if fetched > 0 { let _ = try kiln.pieces.prune(store, STORE_LIMIT) }
+    if unpacked_any { let _ = try prune_unpacked(unpacked, UNPACKED_LIMIT) }
+    let rewritten: Vec<kiln.wire.Program> = []
+    for prog in result.programs {
+        rewritten.push(kiln.wire.rewrite_program(prog, real_root, target_dir))
+    }
+    rewritten
+}

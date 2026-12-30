@@ -1,0 +1,74 @@
+namespace kiln.cli
+
+pub fn render_join_client(name: str, answer: kiln.wire.Joined) -> str {
+    let safe_name = safe_text(name)
+    if answer.approved {
+        return "This computer ($safe_name) is already approved as a client.\nRun kiln status to check available workers, or keep using cargo in projects with a kiln.toml file.\n"
+    }
+    let code = safe_text(answer.code)
+    "Client access requested for $safe_name.\nSend this command to your administrator (they should verify the code with you before approving):\n  kiln approve $code\n\nPending requests expire after 24 hours. Run this command again to check approval status.\n"
+}
+
+pub fn render_worker_pending(code: str) -> str {
+    "kiln: worker access requested. Verify this code with your administrator, then run: kiln approve ${safe_text(code)}"
+}
+
+pub fn render_approve(named: kiln.wire.Named) -> str {
+    let name = safe_text(named.name)
+    "Approved access for $name.\nIf $name already had an approved key for that role, the new key replaced it.\nRun kiln status --verbose to see its roles.\n"
+}
+
+pub fn render_revoke(named: kiln.wire.Named) -> str {
+    let name = safe_text(named.name)
+    "Removed all access and pending requests for $name.\nTo reconnect, join again and ask an administrator for approval.\n"
+}
+
+/// Translates HTTP/network errors for CLI commands into plain-English, actionable messages
+/// without ever echoing secrets, tokens, or URL credentials.
+pub fn format_remote_error(action: str, subject: str, status: u16, why: str, url: str, home: str) -> str {
+    let safe_url = safe_text(redact_url(url))
+    let safe_why = safe_text(redact_urls_in_text(why))
+    let safe_subj = safe_text(subject)
+
+    if status == 0 {
+        match why {
+            "no connection" | "could not connect" => return "could not connect to the kiln server ($safe_url). Check that the server is running and reachable."
+            "its name is unknown" | "could not resolve host name" => return "could not resolve the kiln server address ($safe_url). Check KILN_SERVER and your network."
+            "no answer in time" | "timed out waiting for a reply" => return "the kiln server did not answer in time ($safe_url)."
+            "its certificate is wrong" | "TLS certificate check failed" => return "TLS certificate verification failed for $safe_url."
+            "it speaks another version of kiln" | "malformed reply" => return "the kiln server returned an unexpected reply ($safe_url). It may be running a different version or returned malformed data."
+            "a wrong key" | "invalid authentication key" => return "the saved access key or KILN_ADMIN_TOKEN is malformed."
+            _ => return "could not reach the kiln server ($safe_url): $safe_why"
+        }
+    }
+
+    if status == 403 && why.contains("KILN_ADMIN_TOKEN") {
+        return "the server rejected KILN_ADMIN_TOKEN. Check that it matches the server's admin token."
+    }
+    if status == 403 && (why == "this machine is not approved" || why.starts_with("This machine is not approved")) {
+        return "this computer is not approved on the server yet. Run kiln join client (or set KILN_ADMIN_TOKEN) and ask an administrator to approve it."
+    }
+    if status == 409 && why.contains("already belongs to a ") {
+        let folder = safe_text(home)
+        let rest = if safe_why.starts_with("this kiln folder ") {
+            safe_why[17..safe_why.len()].clone()
+        } else {
+            safe_why
+        }
+        return "this kiln folder ($folder) $rest"
+    }
+    if action == "approve" && status == 404 {
+        return "no pending request matches code '$safe_subj'. The code may be mistyped, already approved, or expired (requests expire after 24 hours). Ask the requester to join again."
+    }
+    if action == "revoke" && status == 404 {
+        return "no approved or pending computer is named '$safe_subj'. Run kiln status --verbose to see registered names."
+    }
+    if action == "warm remove" && status == 404 {
+        return "no warm build exists with ID #$safe_subj. Run kiln warm list to see configured warm builds."
+    }
+    if action == "join" && status == 400 && (why.contains("machine's name") || why.contains("Machine name")) {
+        return "invalid name '$safe_subj': use letters, digits, dots, dashes, or underscores (do not start with a dot)."
+    }
+
+    "the server refused $action: $safe_why"
+}

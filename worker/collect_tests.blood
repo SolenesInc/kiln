@@ -1,0 +1,150 @@
+namespace kiln.worker
+
+layer WorkerWallClock(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn wchmod(path: str, mode: str) needs { std.sys.Process } {
+    let c = std.sys.command("chmod")
+    c.args = [mode.clone(), path.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+fn artifact_line(exe: str, name: str) -> str {
+    "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src#demo@0.1.0\",\"manifest_path\":\"/src/Cargo.toml\",\"target\":{\"kind\":[\"test\"],\"name\":\"$name\",\"src_path\":\"/src/tests/$name.rs\"},\"profile\":{\"test\":true},\"filenames\":[\"$exe\"],\"executable\":\"$exe\"}"
+}
+
+fn make_kit(target_dir: str, kits_dir: str, rel: str, id: str, input_sources: Vec<(str, str)>) needs { std.sys.Fs } {
+    let exe = "$target_dir/$rel"
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(exe) ?? target_dir)
+    let _ = try std.sys.write_text(exe, "KILNKIT $id\n")
+    let kit_in = "$kits_dir/$id/in"
+    let _ = try std.sys.Fs.remove_tree("$kits_dir/$id")
+    let _ = try std.sys.Fs.make_dir_all(kit_in)
+    let args_text = ""
+    for (name, src) in input_sources {
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str("$kit_in/$name"))
+        args_text.push("IN/$name\n")
+    }
+    let _ = try std.sys.write_text("$kits_dir/$id/args", args_text)
+}
+
+test "worker collect caches across unlink+relink, verifies store, sweeps abandoned tmp and pool orphans, and refuses symlinks" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-collect-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let target_dir = "$root/target"
+        let kits_dir = "$root/kits"
+        let pool_dir = "$kits_dir/.pool"
+        let _ = try std.sys.Fs.make_dir_all(target_dir)
+        let _ = try std.sys.Fs.make_dir_all(pool_dir)
+
+        let shared_rlib = "$pool_dir/shared_rlib"
+        let orphan_rlib = "$pool_dir/orphan_rlib"
+        let leaked_pool = "$pool_dir/leaked_pool"
+        let leaked_tmp = "$pool_dir/.tmp.999.1"
+        let _ = try std.sys.write_text(shared_rlib, "shared-rlib-content-v1")
+        let _ = try std.sys.write_text(orphan_rlib, "orphan-no-kit-links-me")
+        let _ = try std.sys.write_text(leaked_pool, "abandoned-between-link-and-unlink")
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(leaked_pool), std.path.OsPath.from_str(leaked_tmp))
+
+        let id1 = "00000000000000000000000000000001"
+        let id2 = "00000000000000000000000000000002"
+        make_kit(target_dir, kits_dir, "debug/deps/t1", id1, [("1-libshared.rlib", shared_rlib.clone())])
+        make_kit(target_dir, kits_dir, "debug/deps/t2", id2, [("2-libshared.rlib", shared_rlib.clone())])
+
+        let req = kiln.wire.Request {
+            root: "/src"
+            dir: "/src"
+            workspace: "/src"
+            target_dir: "/target"
+            target: "aarch64-apple-darwin"
+            rust: "1.100.0"
+            args: ["test", "--no-run"]
+            env: []
+            files: []
+        }
+        let msgs = "${artifact_line("/target/debug/deps/t1", "t1")}\n${artifact_line("/target/debug/deps/t2", "t2")}\n"
+        let w = Writable { target: target_dir.clone(), kits: kits_dir.clone(), mbx: "$root/mbx", zig: "$root/zig" }
+        let cache = std.sync.Shared.new_mutex(KitCache.new())
+        defer std.sync.Shared.release_mutex(move cache)
+
+        // 1. Build 1 in racily-clean window: does NOT persist entry; sweeps orphan AND leaked .tmp.* pair!
+        let real_now = std.sys.Clock.wall().ns
+        provide { WorkerWallClock(real_now) } {
+            let progs1 = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { assert false; return } }
+            assert progs1.len() == 2
+        }
+        assert std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.len() }) == 0
+        assert !(std.sys.Fs.exists(orphan_rlib) ?? true)
+        assert !(std.sys.Fs.exists(leaked_tmp) ?? true)
+        assert !(std.sys.Fs.exists(leaked_pool) ?? true)
+        assert std.sys.Fs.exists(shared_rlib) ?? false
+
+        // 2. After > 2 s: build 2 populates persistent KitCache; then unlink+relink (bumping st_ctime!)
+        //    AND make shared_rlib unreadable (chmod 000): build 3 MUST hit KitCache without opening the file!
+        let future = real_now + 10_000_000_000
+        provide { WorkerWallClock(future) } {
+            let progs2 = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { assert false; return } }
+            assert std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.len() }) == 1
+
+            // Simulate mac-link on the next edit: remove_tree($kit) + link($pool, $kit/in/$name), which bumps st_ctime.
+            make_kit(target_dir, kits_dir, "debug/deps/t1", id1, [("1-libshared.rlib", shared_rlib.clone())])
+            make_kit(target_dir, kits_dir, "debug/deps/t2", id2, [("2-libshared.rlib", shared_rlib.clone())])
+            wchmod(shared_rlib, "000")
+            let progs3 = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { wchmod(shared_rlib, "644"); assert false; return } }
+            wchmod(shared_rlib, "644")
+            assert progs3 == progs2
+
+            // 3. If a piece was pruned from the zone's store, KitCache MUST miss and re-add the piece!
+            let sum = match progs3[0].kit { .Some(k) => k.inputs[0].pieces[0].clone(), .None => "" }
+            assert !sum.is_empty()
+            let _ = try std.sys.Fs.remove("${store.dir}/${sum[0..2]}/$sum")
+            assert !kiln.pieces.holds(store, sum)
+            let _ = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { assert false; return } }
+            assert kiln.pieces.holds(store, sum)
+
+            // 4. Symlink planted inside `$kits/$id/in/` MUST be refused before touching cache or store!
+            let secret = "$root/host-secret"
+            let _ = try std.sys.write_text(secret, "TOP-SECRET-HOST-DATA")
+            let _ = try std.sys.Fs.symlink(secret, "$kits_dir/$id1/in/9-evil.rlib")
+            let res: Result<Vec<kiln.wire.Program>, kiln.wire.Refused> = try {
+                try { collect(store, "own", req, msgs, w, cache)? } catch {
+                    kiln.wire.Refused { why } => fail kiln.wire.Refused { why }
+                    std.sys.IoError { path, .. } => fail kiln.wire.Refused { why: "io $path" }
+                }
+            }
+            assert res.is_err()
+            assert !kiln.pieces.holds(store, kiln.wire.sum(std.bytes.of_str("TOP-SECRET-HOST-DATA")))
+            let _ = try std.sys.Fs.remove("$kits_dir/$id1/in/9-evil.rlib")
+
+            // 5. Symlink planted at `/kits/.pool` pointing to a host folder MUST be unlinked without touching host files!
+            let victim_dir = "$root/host-victim"
+            let victim_file = "$victim_dir/important.txt"
+            let _ = try std.sys.Fs.make_dir_all(victim_dir)
+            let _ = try std.sys.write_text(victim_file, "do-not-delete")
+            let _ = try std.sys.Fs.remove_tree(pool_dir)
+            let _ = try std.sys.Fs.symlink(victim_dir, pool_dir)
+            let _ = try { collect(store, "own", req, "", w, cache)? } catch { _ => { assert false; return } }
+            assert std.sys.Fs.exists(victim_file) ?? false
+            assert !(std.sys.Fs.exists(pool_dir) ?? true)
+
+            // 6. Crafted 41-byte UTF-8 file where byte 40 is mid-character must not trap in `kit_of`, and plain binaries cache cleanly.
+            let crafted = "$target_dir/debug/deps/utf8_bin"
+            let _ = try std.sys.write_text(crafted, "KILNKIT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé")
+            let st_c = try { std.sys.Fs.lstat(crafted)? } catch { _ => { assert false; return } }
+            assert st_c.len == 41
+            assert (try { kit_of(crafted, st_c)? } catch { _ => { assert false; return } }).is_none()
+            let plain_msg = artifact_line("/target/debug/deps/utf8_bin", "utf8_bin")
+            let plain_progs = try { collect(store, "own", req, plain_msg, w, cache)? } catch { _ => { assert false; return } }
+            assert plain_progs.len() == 1
+            assert plain_progs[0].kit.is_none()
+            assert plain_progs[0].size == 41
+        }
+    } }
+}

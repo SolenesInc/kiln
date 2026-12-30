@@ -1,0 +1,899 @@
+namespace kiln.server
+
+/// A worker reports every 3 seconds, and a report that hangs gives up after 15. So a worker that is well is never
+/// silent for this long. A client notices a dead worker sooner by itself.
+const GONE_MS: i64 = 25_000
+/// A waiting client asks twice a second. One that stops asking has gone away.
+const LEFT_MS: i64 = 30_000
+/// How long the client whose turn it is may take to reach the worker, before the next one gets the turn.
+const OPEN_MS: i64 = 30_000
+const DAY_MS: i64 = 86_400_000
+/// A machine's load is an average over a minute, so a build counts beside it for that long.
+const LOAD_MS: i64 = 60_000
+/// How long a worker that a client could not reach is not offered to that client again. Each try costs the client
+/// the 3 s after which it gives up a connection, so this is 1% of its time.
+const UNREACHED_MS: i64 = 300_000
+/// The version of the tables. Everything but the approved machines and warm refs can be learned again, so a change of the
+/// tables starts them empty.
+const TABLES: i64 = 6
+/// How long the log of choices is kept. Three machines did 860 builds in four hours (28 December 2026), and a line has
+/// about 1 kB, so a week has less than 40 MB.
+const LOG_MS: i64 = 7 * DAY_MS
+
+/// Why the server did not do what a request asked for.
+pub struct Refusal { pub status: u16, pub why: str }
+
+pub struct Machine { pub name: str, pub role: str, pub zone: str }
+
+fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+fn n(i: i64) -> bsqlite.OwnedVal { .Int(i) }
+
+fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    if rows.cell(row, column) is .Some(c) { c.as_str() ?? "" } else { "" }
+}
+
+fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    if rows.cell(row, column) is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+}
+
+/// Opens the server's state. Every clock that others keep running starts again, because nobody could reach
+/// the server while it was down.
+pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer_trusted(path, scratch)?
+    errdefer db.close()
+    // A backup job may copy the database while the server runs, holding the write lock briefly. Without a wait, 3 of
+    // about 60 requests failed.
+    bsqlite.Database.set_busy_timeout(mut db, std.time.seconds(5))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    if int_at(db.query("PRAGMA user_version")?, 0, 0) != TABLES {
+        for name in ["workers", "homes", "builds", "asks", "results", "unreached", "crates", "compiled", "learned", "runs"] { let _ = db.exec("DROP TABLE IF EXISTS $name")? }
+        let _ = db.exec("PRAGMA user_version = $TABLES")?
+    }
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS machines(secret TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, zone TEXT NOT NULL, code TEXT NOT NULL, asked_at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS warm_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, ref TEXT NOT NULL, dir TEXT NOT NULL, command TEXT NOT NULL, target TEXT NOT NULL, env TEXT NOT NULL, poll_seconds INTEGER NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', checked_at INTEGER NOT NULL DEFAULT 0, tried_commit TEXT NOT NULL DEFAULT '', built_commit TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '', UNIQUE(repo, ref, dir, command, target))"
+        "CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, beat TEXT NOT NULL, beat_at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS homes(id TEXT PRIMARY KEY, machine TEXT NOT NULL, worktree TEXT NOT NULL, profile TEXT NOT NULL, target TEXT NOT NULL, worker TEXT NOT NULL, used_at INTEGER NOT NULL, fresh_ms INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS builds(id INTEGER PRIMARY KEY AUTOINCREMENT, zone TEXT NOT NULL, image TEXT NOT NULL, key TEXT NOT NULL, home TEXT NOT NULL, worker TEXT NOT NULL, machine TEXT NOT NULL, command TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, ask TEXT NOT NULL, fresh INTEGER NOT NULL, lost_by TEXT NOT NULL, expected_ms INTEGER NOT NULL, work_ms INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 1, preempted INTEGER NOT NULL DEFAULT 0, warm_id INTEGER NOT NULL DEFAULT 0, warm_commit TEXT NOT NULL DEFAULT '', attempt INTEGER NOT NULL DEFAULT 1)"
+        "CREATE TABLE IF NOT EXISTS asks(id INTEGER PRIMARY KEY AUTOINCREMENT, build INTEGER NOT NULL, machine TEXT NOT NULL, ticket TEXT NOT NULL, polled_at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS results(zone TEXT NOT NULL, image TEXT NOT NULL, key TEXT NOT NULL, worker TEXT NOT NULL, PRIMARY KEY(zone, image, key, worker))"
+        "CREATE TABLE IF NOT EXISTS unreached(machine TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(machine, worker))"
+        "CREATE TABLE IF NOT EXISTS crates(name TEXT NOT NULL, mode TEXT NOT NULL, ms REAL NOT NULL, PRIMARY KEY(name, mode)) WITHOUT ROWID"
+        "CREATE TABLE IF NOT EXISTS compiled(machine TEXT NOT NULL, name TEXT NOT NULL, id TEXT NOT NULL, mode TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(machine, name, id, mode, target)) WITHOUT ROWID"
+        "CREATE TABLE IF NOT EXISTS learned(name TEXT PRIMARY KEY, value REAL NOT NULL, at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS runs(build INTEGER PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, command TEXT NOT NULL, fresh INTEGER NOT NULL, worker TEXT NOT NULL, least_busy TEXT NOT NULL, machines TEXT NOT NULL, took TEXT NOT NULL)"
+        "CREATE INDEX IF NOT EXISTS runs_at ON runs(at)"
+        "CREATE INDEX IF NOT EXISTS compiled_at ON compiled(at)"
+        "CREATE INDEX IF NOT EXISTS asks_ticket ON asks(ticket)"
+        "CREATE INDEX IF NOT EXISTS asks_build ON asks(build)"
+        "CREATE INDEX IF NOT EXISTS builds_state_worker ON builds(state, worker)"
+        "CREATE INDEX IF NOT EXISTS builds_warm ON builds(warm_id, state)"
+    ] {
+        let _ = db.exec(sql)?
+    }
+    let warm_cols = db.query("PRAGMA table_info(warm_refs)")?
+    let has_warm_worker = false
+    for i in 0..warm_cols.len() { if text_at(warm_cols, i, 1) == "worker" { has_warm_worker = true } }
+    if !has_warm_worker { let _ = db.exec("ALTER TABLE warm_refs ADD COLUMN worker TEXT NOT NULL DEFAULT ''")? }
+    let _ = db.exec_params("UPDATE workers SET beat_at = ?1", [n(now)])?
+    let _ = db.exec_params("UPDATE asks SET polled_at = ?1", [n(now)])?
+    let _ = db.exec_params("UPDATE builds SET since = ?1 WHERE state = 'yours'", [n(now)])?
+    db
+}
+
+pub fn find_machine(mut db: bsqlite.Database, secret: str) -> Option<Machine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT name, role, zone FROM machines WHERE secret = ?1 AND code = ''", [t(secret)])?
+    if rows.is_empty() { return .None }
+    .Some(Machine { name: text_at(rows, 0, 0), role: text_at(rows, 0, 1), zone: text_at(rows, 0, 2) })
+}
+
+/// Records that a machine wants to join. Asking again answers the same code, or that it is approved.
+pub fn join(mut db: bsqlite.Database, secret: str, wants: kiln.wire.Join, fresh_code: str, now: i64) -> kiln.wire.Joined needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if !kiln.wire.is_name(wants.name) { fail Refusal { status: 400, why: "Machine name may contain only ASCII letters, digits, dots, underscores, and dashes" } }
+    if wants.role != "client" && wants.role != "worker" { fail Refusal { status: 400, why: "Machine role must be 'client' or 'worker'" } }
+    let _ = db.exec_params("DELETE FROM machines WHERE code <> '' AND asked_at < ?1", [n(now - DAY_MS)])?
+    let rows = db.query_params("SELECT code, role FROM machines WHERE secret = ?1", [t(secret)])?
+    if !rows.is_empty() {
+        let role = text_at(rows, 0, 1)
+        if role != wants.role { fail Refusal { status: 409, why: "this kiln folder already belongs to a $role; set a separate KILN_HOME for a ${wants.role}" } }
+        let code = text_at(rows, 0, 0)
+        return kiln.wire.Joined { approved: code.is_empty(), code }
+    }
+    let _ = db.exec_params(
+        "INSERT INTO machines(secret, name, role, zone, code, asked_at) VALUES(?1, ?2, ?3, 'own', ?4, ?5)"
+        [t(secret), t(wants.name), t(wants.role), t(fresh_code), n(now)]
+    )?
+    kiln.wire.Joined { approved: false, code: fresh_code.clone() }
+}
+
+/// Approves the machine that shows `code`. It takes the place of an older key with the same name and role.
+pub fn approve(mut db: bsqlite.Database, code: str) -> kiln.wire.Named needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params("SELECT name, role FROM machines WHERE code = ?1 AND code <> ''", [t(code)])?
+    if rows.is_empty() { fail Refusal { status: 404, why: "No pending machine matches approval code $code (it may have expired or already been approved)" } }
+    let name = text_at(rows, 0, 0)
+    let _ = db.exec_params("DELETE FROM machines WHERE code = '' AND name = ?1 AND role = ?2", [t(name), t(text_at(rows, 0, 1))])?
+    let _ = db.exec_params("UPDATE machines SET code = '' WHERE code = ?1", [t(code)])?
+    kiln.wire.Named { name }
+}
+
+/// Forgets a machine: its keys, its permissions, and as a worker its homes and results. Another machine gets the
+/// builds that it had.
+pub fn revoke(mut db: bsqlite.Database, name: str, now: i64) -> kiln.wire.Named needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if db.exec_params("DELETE FROM machines WHERE name = ?1", [t(name)])? == 0 { fail Refusal { status: 404, why: "No machine named $name is registered" } }
+    for sql in [
+        "DELETE FROM asks WHERE machine = ?1"
+        "DELETE FROM workers WHERE name = ?1"
+        "DELETE FROM homes WHERE machine = ?1 OR worker = ?1"
+        "DELETE FROM results WHERE worker = ?1"
+        "DELETE FROM unreached WHERE machine = ?1 OR worker = ?1"
+        "DELETE FROM compiled WHERE machine = ?1 OR machine = 'client/' || ?1"
+        "DELETE FROM learned WHERE name = 'pace/' || ?1"
+        "UPDATE warm_refs SET worker = '' WHERE worker = ?1"
+    ] {
+        let _ = db.exec_params(sql, [t(name)])?
+    }
+    settle(mut db, now)?
+    kiln.wire.Named { name: name.clone() }
+}
+
+/// Brings the queue up to date with the time: drops who left, moves builds away from workers that are gone,
+/// gives turns in priority order (`landing` > `user` > `github` > `warm`), and preempts lower-priority
+/// builds when a higher-priority build is waiting for a place. Every request does this first, so the server
+/// needs no timer.
+pub fn settle(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let _ = db.exec_params("DELETE FROM asks WHERE polled_at < ?1 AND build IN (SELECT id FROM builds WHERE state IN ('waiting', 'coalesced'))", [n(now - LEFT_MS)])?
+    let _ = db.exec("DELETE FROM builds WHERE warm_id = 0 AND state IN ('waiting', 'yours', 'coalesced') AND id NOT IN (SELECT build FROM asks)")?
+    let _ = db.exec_params("UPDATE builds SET state = 'lost', why = 'Client did not connect to the worker within 30 s' WHERE warm_id = 0 AND state = 'yours' AND since < ?1", [n(now - OPEN_MS)])?
+    let stale_warm = db.query_params("SELECT id, warm_id, warm_commit FROM builds WHERE warm_id > 0 AND state = 'yours' AND since < ?1", [n(now - OPEN_MS)])?
+    for i in 0..stale_warm.len() {
+        let _ = db.exec_params("DELETE FROM builds WHERE id = ?1", [n(int_at(stale_warm, i, 0))])?
+        let _ = db.exec_params("UPDATE warm_refs SET status = 'waiting' WHERE id = ?1 AND commit_sha = ?2", [n(int_at(stale_warm, i, 1)), t(text_at(stale_warm, i, 2))])?
+    }
+    let gone = db.query_params(
+        "SELECT id, worker, warm_id, warm_commit FROM builds WHERE state IN ('waiting', 'yours', 'building') AND worker NOT IN (SELECT name FROM workers WHERE beat_at >= ?1) ORDER BY id"
+        [n(now - GONE_MS)]
+    )?
+    for i in 0..gone.len() {
+        let id = int_at(gone, i, 0)
+        let wid = int_at(gone, i, 2)
+        if wid > 0 {
+            let _ = db.exec_params("DELETE FROM builds WHERE id = ?1", [n(id)])?
+            let _ = db.exec_params("UPDATE warm_refs SET status = 'waiting' WHERE id = ?1 AND commit_sha = ?2", [n(wid), t(text_at(gone, i, 3))])?
+        } else {
+            move_build(mut db, id, text_at(gone, i, 1), true, now)?
+        }
+    }
+    // Drop waiting warm builds on workers that closed so schedule_warm can pick another open worker.
+    let waiting_warm = db.query("SELECT b.id, b.warm_id, b.warm_commit, w.beat, b.priority FROM builds b JOIN workers w ON w.name = b.worker WHERE b.warm_id > 0 AND b.state = 'waiting'")?
+    for i in 0..waiting_warm.len() {
+        if !worker_closed_for(read_beat(text_at(waiting_warm, i, 3))?, int_at(waiting_warm, i, 4), false).is_empty() {
+            let _ = db.exec_params("DELETE FROM builds WHERE id = ?1", [n(int_at(waiting_warm, i, 0))])?
+            let _ = db.exec_params("UPDATE warm_refs SET status = 'waiting' WHERE id = ?1 AND commit_sha = ?2", [n(int_at(waiting_warm, i, 1)), t(text_at(waiting_warm, i, 2))])?
+        }
+    }
+    resolve_coalesced(mut db, now)?
+    give_turns(mut db, now)?
+    preempt_workers(mut db, now)?
+    let _ = db.exec_params("DELETE FROM asks WHERE polled_at < ?1", [n(now - DAY_MS)])?
+    let _ = db.exec("DELETE FROM builds WHERE state IN ('held', 'ended', 'lost') AND id NOT IN (SELECT build FROM asks)")?
+    // Until now a build of a client's own counted beside its load. From here on, its crates count as compiled there.
+    let here = db.query_params("SELECT id, machine, ask FROM builds WHERE state = 'here' AND since < ?1", [n(now - LOAD_MS)])?
+    for i in 0..here.len() {
+        let wants = try { std.json.decode<kiln.wire.Ask>(text_at(here, i, 2))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+        for c in wants.crates { add_compiled(mut db, client_store(text_at(here, i, 1)), wants, c, now)? }
+        let _ = db.exec_params("DELETE FROM builds WHERE id = ?1", [n(int_at(here, i, 0))])?
+    }
+}
+
+/// Resolves client builds that are waiting (`coalesced`) on a matching in-flight warm build:
+/// - If any answering, reachable worker now holds `(zone, image, key)` in `results`, transitions to `held`.
+/// - If a matching warm build is still active on an answering, reachable worker, keeps waiting and preserves priority elevation.
+/// - Otherwise (the warm build failed, was superseded, or its worker disconnected), rescues the client onto normal scheduling.
+fn resolve_coalesced(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query(
+        "SELECT id, zone, image, key, worker, machine, home, ask, priority FROM builds WHERE state = 'coalesced' ORDER BY id"
+    )?
+    if rows.is_empty() { return }
+    for i in 0..rows.len() {
+        let id = int_at(rows, i, 0)
+        let zone = text_at(rows, i, 1)
+        let image = text_at(rows, i, 2)
+        let key = text_at(rows, i, 3)
+        let cur_worker = text_at(rows, i, 4)
+        let machine = text_at(rows, i, 5)
+        let home = text_at(rows, i, 6)
+        let ask_json = text_at(rows, i, 7)
+        let prio = int_at(rows, i, 8)
+
+        let held = db.query_params(
+            "SELECT r.worker FROM results r JOIN workers w ON w.name = r.worker WHERE r.zone = ?1 AND r.image = ?2 AND r.key = ?3 AND w.beat_at >= ?4 ORDER BY CASE WHEN r.worker = ?6 THEN 0 WHEN r.worker = ?5 THEN 1 ELSE 2 END, r.worker ASC"
+            [t(zone), t(image), t(key), n(now - GONE_MS), t(cur_worker), t(machine)]
+        )?
+        let holder = ""
+        for j in 0..held.len() {
+            let candidate = text_at(held, j, 0)
+            if !was_unreached(mut db, machine, candidate, now)? {
+                holder = candidate
+                break
+            }
+        }
+        if !holder.is_empty() {
+            let _ = db.exec_params("UPDATE builds SET worker = ?2, state = 'held', since = ?3 WHERE id = ?1", [n(id), t(holder), n(now)])?
+            let _ = db.exec_params("UPDATE asks SET polled_at = ?1 WHERE build = ?2", [n(now), n(id)])?
+            continue
+        }
+
+        let active = db.query_params(
+            "SELECT b.id, b.worker FROM builds b JOIN workers w ON w.name = b.worker WHERE b.zone = ?1 AND b.image = ?2 AND b.key = ?3 AND b.warm_id > 0 AND b.state IN ('waiting', 'yours', 'building') AND b.preempted <> 2 AND w.beat_at >= ?4 ORDER BY b.id ASC"
+            [t(zone), t(image), t(key), n(now - GONE_MS)]
+        )?
+        let warm_bid: i64 = 0
+        let warm_worker = ""
+        for j in 0..active.len() {
+            let candidate = text_at(active, j, 1)
+            if !was_unreached(mut db, machine, candidate, now)? {
+                warm_bid = int_at(active, j, 0)
+                warm_worker = candidate
+                break
+            }
+        }
+        if warm_bid > 0 {
+            let _ = db.exec_params("UPDATE builds SET priority = min(priority, ?2) WHERE id = ?1", [n(warm_bid), n(prio)])?
+            if warm_worker != cur_worker {
+                let _ = db.exec_params("UPDATE builds SET worker = ?2 WHERE id = ?1", [n(id), t(warm_worker)])?
+            }
+            continue
+        }
+
+        let wants = try { std.json.decode<kiln.wire.Ask>(ask_json)? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+        let chosen = choose_for(mut db, machine, wants, home, [], now)?
+        let _ = db.exec_params(
+            "UPDATE builds SET worker = ?2, image = ?3, state = ?4, why = ?5, fresh = ?6, since = ?7, expected_ms = ?8, work_ms = ?9, preempted = 0, attempt = attempt + 1 WHERE id = ?1"
+            [n(id), t(chosen.worker), t(chosen.image), t(chosen.state), t(chosen.why), n(if chosen.fresh { 1 } else { 0 }), n(now), n(chosen.expected_ms), n(chosen.work_ms)]
+        )?
+        note_run(mut db, id, chosen, now)?
+        let _ = db.exec_params("UPDATE asks SET polled_at = ?1 WHERE build = ?2", [n(now), n(id)])?
+    }
+}
+
+fn worker_closed_for(beat: kiln.wire.Beat, priority: i64, is_own: bool) -> str {
+    if priority == 0 || is_own { beat.hard_closed.clone() } else { beat.closed.clone() }
+}
+
+fn is_own_build(mut db: bsqlite.Database, build_id: i64, worker: str, machine: str, warm_id: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if warm_id != 0 { return false }
+    if machine == worker { return true }
+    !db.query_params("SELECT 1 FROM asks WHERE build = ?1 AND machine = ?2", [n(build_id), t(worker)])?.is_empty()
+}
+
+/// A worker does as many remote/warm builds at once as it has places, in priority order
+/// (`landing` > `user` > `github` > `warm`), with FIFO ordering within a tier and at most one build
+/// in each home. A build from the worker's own machine (or coalesced with an ask from that machine)
+/// starts without waiting for a place (only serializing within the same home), since it would start
+/// at once locally anyway. Remote `landing` builds count only non-own active builds against `places`
+/// so they start alongside own builds without pointless preemption or livelock.
+fn give_turns(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let waiting = db.query("SELECT b.id, b.worker, b.home, w.beat, b.priority, b.machine, b.warm_id FROM builds b JOIN workers w ON w.name = b.worker WHERE b.state = 'waiting' ORDER BY b.priority ASC, b.id ASC")?
+    for i in 0..waiting.len() {
+        let bid = int_at(waiting, i, 0)
+        let worker_name = text_at(waiting, i, 1)
+        let b_home = text_at(waiting, i, 2)
+        let beat = read_beat(text_at(waiting, i, 3))?
+        let prio = int_at(waiting, i, 4)
+        let is_own = is_own_build(mut db, bid, worker_name, text_at(waiting, i, 5), int_at(waiting, i, 6))?
+        if !worker_closed_for(beat, prio, is_own).is_empty() { continue }
+        let active = db.query_params("SELECT id, home, machine, warm_id FROM builds WHERE worker = ?1 AND state IN ('yours', 'building')", [t(worker_name)])?
+        let same_home = false
+        let non_own: i64 = 0
+        for j in 0..active.len() {
+            if text_at(active, j, 1) == b_home { same_home = true }
+            if !is_own_build(mut db, int_at(active, j, 0), worker_name, text_at(active, j, 2), int_at(active, j, 3))? {
+                non_own += 1
+            }
+        }
+        if same_home { continue }
+        let places = beat.places.to_i64()
+        let full = if is_own {
+            false
+        } else if prio == 0 {
+            non_own >= places
+        } else {
+            active.len().to_i64() >= places
+        }
+        if full { continue }
+        let _ = db.exec_params("UPDATE builds SET state = 'yours', since = ?1 WHERE id = ?2", [n(now), n(bid)])?
+    }
+}
+
+struct RunningEntry { id: i64, priority: i64, home: str, is_own: bool, preempted: bool }
+
+/// Marks strictly lower-priority running builds on a worker for preemption when higher-priority
+/// builds are waiting and cannot start without a freed place (or freed home).
+fn preempt_workers(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    for w in all_workers(mut db, now)? {
+        if !w.answers { continue }
+        let waiting = db.query_params(
+            "SELECT id, priority, home, machine, warm_id FROM builds WHERE worker = ?1 AND state = 'waiting' ORDER BY priority ASC, id ASC"
+            [t(w.name)]
+        )?
+        if waiting.is_empty() { continue }
+        let active = db.query_params(
+            "SELECT id, priority, home, machine, warm_id, preempted FROM builds WHERE worker = ?1 AND state IN ('yours', 'building') ORDER BY priority DESC, id DESC"
+            [t(w.name)]
+        )?
+        if active.is_empty() { continue }
+        let running: Vec<RunningEntry> = []
+        let non_own_live: i64 = 0
+        let total_live: i64 = 0
+        for i in 0..active.len() {
+            let aid = int_at(active, i, 0)
+            let entry = RunningEntry {
+                id: aid
+                priority: int_at(active, i, 1)
+                home: text_at(active, i, 2)
+                is_own: is_own_build(mut db, aid, w.name, text_at(active, i, 3), int_at(active, i, 4))?
+                preempted: int_at(active, i, 5) != 0
+            }
+            if !entry.preempted {
+                total_live += 1
+                if !entry.is_own { non_own_live += 1 }
+            }
+            running.push(entry)
+        }
+        let places = w.beat.places.to_i64()
+        let free_non_own: i64 = if places > non_own_live { places - non_own_live } else { 0 }
+        let free_total: i64 = if places > total_live { places - total_live } else { 0 }
+        let claimed_homes: Set<str> = Set.new()
+        for i in 0..waiting.len() {
+            let wid_b = int_at(waiting, i, 0)
+            let b_prio = int_at(waiting, i, 1)
+            let b_home = text_at(waiting, i, 2)
+            let is_own = is_own_build(mut db, wid_b, w.name, text_at(waiting, i, 3), int_at(waiting, i, 4))?
+            if !worker_closed_for(w.beat, b_prio, is_own).is_empty() { continue }
+            // Skip if an active build (already stopping or equal-or-higher priority) or an earlier waiting build
+            // already holds this home: freeing a place on another home cannot unblock `b_home`.
+            if claimed_homes.contains(b_home) { continue }
+            let home_blocked = false
+            let same_idx: Option<u64> = .None
+            for r_i in 0..running.len() {
+                if running[r_i].home == b_home {
+                    if !running[r_i].preempted && running[r_i].priority > b_prio { same_idx = .Some(r_i) } else { home_blocked = true }
+                    break
+                }
+            }
+            if home_blocked { continue }
+            let _ = claimed_homes.insert(b_home.clone())
+            if same_idx is .Some(idx) {
+                let victim = running[idx].id
+                let _ = db.exec_params("UPDATE builds SET preempted = 1 WHERE id = ?1", [n(victim)])?
+                running[idx].preempted = true
+                continue
+            }
+            // Own-machine builds never wait for a place on another home, so they never preempt a different home.
+            if is_own { continue }
+            if b_prio == 0 {
+                if free_non_own > 0 { free_non_own -= 1; continue }
+            } else {
+                if free_total > 0 { free_total -= 1; continue }
+            }
+            // Pick the lowest-priority live non-own running build strictly below `b_prio` (already sorted priority DESC, id DESC).
+            let vic_idx: Option<u64> = .None
+            for r_i in 0..running.len() {
+                if !running[r_i].preempted && !running[r_i].is_own && running[r_i].priority > b_prio {
+                    vic_idx = .Some(r_i)
+                    break
+                }
+            }
+            if vic_idx is .Some(idx) {
+                let victim = running[idx].id
+                let _ = db.exec_params("UPDATE builds SET preempted = 1 WHERE id = ?1", [n(victim)])?
+                running[idx].preempted = true
+            }
+        }
+    }
+}
+
+struct Worker { name: str, beat: kiln.wire.Beat, answers: bool }
+
+fn all_workers(mut db: bsqlite.Database, now: i64) -> Vec<Worker> needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query("SELECT name, beat, beat_at FROM workers ORDER BY name")?
+    let out: Vec<Worker> = []
+    for i in 0..rows.len() { out.push(Worker { name: text_at(rows, i, 0), beat: read_beat(text_at(rows, i, 1))?, answers: int_at(rows, i, 2) >= now - GONE_MS }) }
+    out
+}
+
+fn read_beat(json: str) -> kiln.wire.Beat fails { Refusal } {
+    try { std.json.decode<kiln.wire.Beat>(json)? } catch { _ => fail Refusal { status: 500, why: "Stored worker report is corrupted" } }
+}
+
+fn none(why: str) -> kiln.wire.Turn { kiln.wire.Turn { state: "none", why: why.clone() } }
+
+fn was_unreached(mut db: bsqlite.Database, machine: str, worker: str, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM unreached WHERE machine = ?1 AND worker = ?2 AND at >= ?3", [t(machine), t(worker), n(now - UNREACHED_MS)])?.is_empty()
+}
+
+/// Every machine that could do the build, with what the server knows about it now.
+/// When the asking machine runs an answering worker of its own, that worker stands for "this machine"
+/// (and CPU load does not close it to its own builds), so no separate unsandboxed `is_client` choice is added.
+fn machines_for(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, lost_by: Vec<str>, now: i64) -> Vec<kiln.choose.Machine> needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let out: Vec<kiln.choose.Machine> = []
+    let prio = kiln.wire.priority_rank(wants.priority)
+    let has_own_worker = false
+    for w in all_workers(mut db, now)? {
+        let is_own = w.name == machine
+        if is_own && w.answers { has_own_worker = true }
+        let w_closed = worker_closed_for(w.beat, prio, is_own)
+        let closed = if !w.answers { "does not answer" } else if lost_by.contains(w.name) { "gave this build up" } else if was_unreached(mut db, machine, w.name, now)? { "cannot be reached from this machine" } else { w_closed }
+        let coming = db.query_params("SELECT count(*) FROM builds WHERE worker = ?1 AND priority <= ?3 AND (state IN ('waiting', 'yours') OR state = 'building' AND since >= ?2)", [t(w.name), n(now - LOAD_MS), n(prio)])?
+        out.push(kiln.choose.Machine {
+            name: w.name.clone()
+            closed
+            image: w.beat.image.clone()
+            rusts: w.beat.rusts.clone()
+            targets: w.beat.targets.clone()
+            cores: w.beat.cores
+            load: w.beat.load
+            coming: int_at(coming, 0, 0).to_u64()
+        })
+    }
+    if wants.here && !has_own_worker {
+        let coming = db.query_params("SELECT count(*) FROM builds WHERE state = 'here' AND machine = ?1 AND since >= ?2", [t(machine), n(now - LOAD_MS)])?
+        out.push(kiln.choose.Machine { name: "", is_client: true, cores: wants.cores, load: wants.load, coming: int_at(coming, 0, 0).to_u64() })
+    }
+    out
+}
+
+/// Where a build goes: a worker, or "" for the machine that asks, or nowhere. A build is `fresh` where its folder
+/// is not yet.
+///
+/// `work_ms` is the expected time without the worker's pace. The pace is learned against it.
+struct Chosen { worker: str = "", image: str = "", state: str, why: str = "", fresh: bool = false, expected_ms: i64 = 0, work_ms: i64 = 0, run: Option<kiln.wire.Run> = .None }
+
+/// Chooses the machine for a build and makes it the build's home.
+fn choose_for(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, home: str, lost_by: Vec<str>, now: i64) -> Chosen needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let kept = db.query_params("SELECT worker, fresh_ms FROM homes WHERE id = ?1", [t(home)])?
+    let needs = kiln.choose.Needs { image: wants.image.clone(), rust: wants.rust.clone(), target: wants.target.clone() }
+    if !kept.is_empty() {
+        needs.home = .Some(text_at(kept, 0, 0))
+        if int_at(kept, 0, 1) > 0 { needs.fresh_seconds = .Some(int_at(kept, 0, 1).to_f64() / 1000.0) }
+    }
+    let machines = machines_for(mut db, machine, wants, lost_by, now)?
+    let expected = expect(mut db, machine, wants, home, mut machines, now)?
+    let chosen = match kiln.choose.choose(needs, machines) {
+        .Nowhere(why) => return Chosen { state: "lost", why: why.clone() }
+        .Here(why) => Chosen { state: "here", why: why.clone() }
+        .On(name) => Chosen { state: "waiting", worker: name.clone() }
+    }
+    for m in machines { if !m.is_client && m.name == chosen.worker { chosen.image = m.image.clone() } }
+    chosen.fresh = kept.is_empty() || text_at(kept, 0, 0) != chosen.worker
+    for e in expected {
+        if e.machine != chosen.worker { continue }
+        chosen.expected_ms = std.f64.floor(e.compiling * 1000.0).to_i64()
+        chosen.work_ms = std.f64.floor(e.compiling * 1000.0 / pace_of(mut db, e.machine, now)?).to_i64()
+    }
+    chosen.run = .Some(kiln.wire.Run { seconds_ago: 0, machine: machine.clone(), command: wants.command.clone(), fresh: chosen.fresh, worker: chosen.worker.clone(), least_busy: picked(kiln.choose.least_busy(needs, machines)), machines: expected })
+    let _ = db.exec_params(
+        "INSERT INTO homes(id, machine, worktree, profile, target, worker, used_at, fresh_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0) ON CONFLICT(id) DO UPDATE SET used_at = excluded.used_at, worker = excluded.worker, fresh_ms = CASE WHEN worker = excluded.worker THEN fresh_ms ELSE 0 END"
+        [t(home), t(machine), t(wants.worktree), t(wants.profile), t(wants.target), t(chosen.worker), n(now)]
+    )?
+    chosen
+}
+
+/// Moves a build displaced by higher-priority preemption: sends it to another available worker if one
+/// can take it, or re-queues it as `waiting` on the same worker behind the higher-priority build.
+pub fn move_preempted_build(mut db: bsqlite.Database, id: i64, worker: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params("SELECT machine, home, ask, lost_by, warm_id, warm_commit FROM builds WHERE id = ?1 AND worker = ?2 AND state IN ('yours', 'building')", [n(id), t(worker)])?
+    if rows.is_empty() { return }
+    let warm_id = int_at(rows, 0, 4)
+    if warm_id > 0 {
+        // Re-queue warm build on another open worker if available, else wait on this worker.
+        let target_rows = db.query_params("SELECT target FROM warm_refs WHERE id = ?1", [n(warm_id)])?
+        let target = if target_rows.is_empty() { "x86_64-unknown-linux-gnu" } else { text_at(target_rows, 0, 0) }
+        let alt: Option<Worker> = .None
+        for w in all_workers(mut db, now)? {
+            if w.name != worker && w.answers && w.beat.closed.is_empty() && w.beat.targets.contains(target) {
+                alt = .Some(w.clone())
+                break
+            }
+        }
+        if alt is .Some(other) {
+            let _ = db.exec_params("UPDATE builds SET worker = ?2, image = ?3, state = 'waiting', preempted = 0, since = ?4, attempt = attempt + 1 WHERE id = ?1", [n(id), t(other.name), t(other.beat.image), n(now)])?
+        } else {
+            let _ = db.exec_params("UPDATE builds SET state = 'waiting', preempted = 0, since = ?2, attempt = attempt + 1 WHERE id = ?1", [n(id), n(now)])?
+        }
+        let _ = db.exec_params("UPDATE warm_refs SET status = 'queued' WHERE id = ?1 AND commit_sha = ?2", [n(warm_id), t(text_at(rows, 0, 5))])?
+        return
+    }
+    let wants = try { std.json.decode<kiln.wire.Ask>(text_at(rows, 0, 2))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+    let lost_by = try { std.json.decode<Vec<str>>(text_at(rows, 0, 3))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+    let alt_lost = lost_by.clone()
+    alt_lost.push(worker.clone())
+    let chosen = choose_for(mut db, text_at(rows, 0, 0), wants, text_at(rows, 0, 1), alt_lost.clone(), now)?
+    if chosen.state == "lost" {
+        // No other worker is available: keep waiting in this worker's queue behind the higher-priority build.
+        let _ = db.exec_params(
+            "UPDATE builds SET state = 'waiting', why = '', preempted = 0, since = ?2, attempt = attempt + 1 WHERE id = ?1"
+            [n(id), n(now)]
+        )?
+    } else {
+        let _ = db.exec_params(
+            "UPDATE builds SET worker = ?2, image = ?3, state = ?4, why = ?5, fresh = ?6, lost_by = ?7, since = ?8, expected_ms = ?9, work_ms = ?10, preempted = 0, attempt = attempt + 1 WHERE id = ?1"
+            [n(id), t(chosen.worker), t(chosen.image), t(chosen.state), t(chosen.why), n(if chosen.fresh { 1 } else { 0 }), t(std.json.encode(alt_lost)), n(now), n(chosen.expected_ms), n(chosen.work_ms)]
+        )?
+        note_run(mut db, id, chosen, now)?
+    }
+    let _ = db.exec_params("UPDATE asks SET polled_at = ?1 WHERE build = ?2", [n(now), n(id)])?
+}
+
+/// Finds a machine again for a build that `worker` did not finish. With `for_good` it is another one. Does nothing
+/// when somebody did that already.
+fn move_build(mut db: bsqlite.Database, id: i64, worker: str, for_good: bool, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params("SELECT machine, home, ask, lost_by FROM builds WHERE id = ?1 AND worker = ?2 AND state <> 'lost'", [n(id), t(worker)])?
+    if rows.is_empty() { return }
+    let wants = try { std.json.decode<kiln.wire.Ask>(text_at(rows, 0, 2))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+    let lost_by = try { std.json.decode<Vec<str>>(text_at(rows, 0, 3))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+    if for_good { lost_by.push(worker.clone()) }
+    let chosen = choose_for(mut db, text_at(rows, 0, 0), wants, text_at(rows, 0, 1), lost_by, now)?
+    let _ = db.exec_params(
+        "UPDATE builds SET worker = ?2, image = ?3, state = ?4, why = ?5, fresh = ?6, lost_by = ?7, since = ?8, expected_ms = ?9, work_ms = ?10, preempted = 0, attempt = attempt + 1 WHERE id = ?1"
+        [n(id), t(chosen.worker), t(chosen.image), t(chosen.state), t(chosen.why), n(if chosen.fresh { 1 } else { 0 }), t(std.json.encode(lost_by)), n(now), n(chosen.expected_ms), n(chosen.work_ms)]
+    )?
+    note_run(mut db, id, chosen, now)?
+    // Its clients last asked before the build began.
+    let _ = db.exec_params("UPDATE asks SET polled_at = ?1 WHERE build = ?2", [n(now), n(id)])?
+}
+
+/// Finds a result or a machine for a build, and gives the client its place in the queue.
+pub fn ask(mut db: bsqlite.Database, m: Machine, raw_wants: kiln.wire.Ask, ticket: str, now: i64) -> kiln.wire.Turn needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if !kiln.wire.is_sum(raw_wants.key) || !kiln.wire.is_target(raw_wants.target) { fail Refusal { status: 400, why: "Invalid build key or unsupported target" } }
+    let wants = raw_wants.clone()
+    wants.priority = if m.zone == "own" { kiln.wire.normalize_priority(raw_wants.priority) } else { "github" }
+    let prio = kiln.wire.priority_rank(wants.priority)
+    settle(mut db, now)?
+    let parts: Vec<str> = [m.zone.clone(), m.name.clone(), wants.worktree.clone(), wants.profile.clone(), wants.target.clone()]
+    let home = kiln.wire.sum(std.bytes.of_str(std.json.encode(parts)))
+
+    let workers = all_workers(mut db, now)?
+    // Check the asking machine's own worker first for held results so local hits avoid a remote fetch.
+    let held_worker: Option<Worker> = .None
+    for w in workers {
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || was_unreached(mut db, m.name, w.name, now)? { continue }
+        let at = [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
+        if !db.query_params("SELECT 1 FROM results WHERE zone = ?1 AND image = ?2 AND key = ?3 AND worker = ?4", at)?.is_empty() {
+            if w.name == m.name { held_worker = .Some(w.clone()); break }
+            if held_worker is .None { held_worker = .Some(w.clone()) }
+        }
+    }
+    if held_worker is .Some(w) {
+        let build = add_build(mut db, m, wants, home, Chosen { worker: w.name.clone(), image: w.beat.image.clone(), state: "held" }, prio, now)?
+        return add_ask(mut db, m, build, ticket, now)?
+    }
+    for w in workers {
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || was_unreached(mut db, m.name, w.name, now)? { continue }
+        let at = [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
+        let same = db.query_params(
+            "SELECT id, warm_id FROM builds WHERE zone = ?1 AND image = ?2 AND key = ?3 AND key <> '' AND worker = ?4 AND state IN ('waiting', 'yours', 'building') AND preempted = 0 ORDER BY warm_id ASC, id ASC"
+            at
+        )?
+        if !same.is_empty() {
+            let bid = int_at(same, 0, 0)
+            let warm_id = int_at(same, 0, 1)
+            let _ = db.exec_params("UPDATE builds SET priority = min(priority, ?2) WHERE id = ?1", [n(bid), n(prio)])?
+            if warm_id == 0 {
+                return add_ask(mut db, m, bid, ticket, now)?
+            }
+            let build = add_build(mut db, m, wants, home, Chosen { worker: w.name.clone(), image: w.beat.image.clone(), state: "coalesced" }, prio, now)?
+            return add_ask(mut db, m, build, ticket, now)?
+        }
+    }
+
+    let chosen = choose_for(mut db, m.name, wants, home, [], now)?
+    if chosen.state == "lost" { return none(chosen.why) }
+    let build = add_build(mut db, m, wants, home, chosen, prio, now)?
+    if chosen.state == "here" { return none(chosen.why) }
+    add_ask(mut db, m, build, ticket, now)?
+}
+
+fn add_build(mut db: bsqlite.Database, m: Machine, wants: kiln.wire.Ask, home: str, c: Chosen, priority: i64, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO builds(zone, image, key, home, worker, machine, command, state, why, since, ask, fresh, lost_by, expected_ms, work_ms, priority, preempted, warm_id, warm_commit) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, '[]', ?12, ?13, ?14, 0, 0, '')"
+        [t(m.zone), t(c.image), t(wants.key), t(home), t(c.worker), t(m.name), t(wants.command), t(c.state), n(now), t(std.json.encode(wants)), n(if c.fresh { 1 } else { 0 }), n(c.expected_ms), n(c.work_ms), n(priority)]
+    )?
+    let id = db.last_insert_rowid()
+    note_run(mut db, id, c, now)?
+    id
+}
+
+/// Takes a client's word that a worker does not finish its build, and answers where the build goes now.
+pub fn lose(mut db: bsqlite.Database, m: Machine, ask: i64, lost: kiln.wire.Lost, now: i64) -> kiln.wire.Turn needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if !lost.reached {
+        let _ = db.exec_params("INSERT INTO unreached(machine, worker, at) VALUES(?1, ?2, ?3) ON CONFLICT(machine, worker) DO UPDATE SET at = excluded.at", [t(m.name), t(lost.worker), n(now)])?
+    }
+    let rows = db.query_params("SELECT a.build, b.state, b.worker, b.preempted, b.attempt FROM asks a JOIN builds b ON b.id = a.build WHERE a.id = ?1 AND a.machine = ?2", [n(ask), t(m.name)])?
+    if rows.is_empty() { fail Refusal { status: 404, why: "Build ask is no longer active on the server" } }
+    let build = int_at(rows, 0, 0)
+    let state = text_at(rows, 0, 1)
+    let cur_worker = text_at(rows, 0, 2)
+    let preempted = int_at(rows, 0, 3)
+    let cur_attempt = int_at(rows, 0, 4).to_u64()
+    // If beat() already moved/re-queued this build (or advanced its attempt), return its current turn without clobbering it.
+    if cur_worker != lost.worker || state == "waiting" || (lost.attempt > 0 && lost.attempt != cur_attempt) {
+        return turn_of(mut db, m, ask, now)?
+    }
+    if preempted == 1 {
+        move_preempted_build(mut db, build, lost.worker, now)?
+        return turn_of(mut db, m, ask, now)?
+    }
+    // A kept result can be gone from the worker's disk. The worker itself is well, so it may do the build again.
+    let held = db.query_params("SELECT zone, image, key FROM builds WHERE id = ?1 AND worker = ?2 AND state = 'held'", [n(build), t(lost.worker)])?
+    if lost.reached && !held.is_empty() {
+        let _ = db.exec_params("DELETE FROM results WHERE zone = ?1 AND image = ?2 AND key = ?3 AND worker = ?4", [t(text_at(held, 0, 0)), t(text_at(held, 0, 1)), t(text_at(held, 0, 2)), t(lost.worker)])?
+    }
+    move_build(mut db, build, lost.worker, held.is_empty(), now)?
+    turn_of(mut db, m, ask, now)?
+}
+
+fn add_ask(mut db: bsqlite.Database, m: Machine, build: i64, ticket: str, now: i64) -> kiln.wire.Turn needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let _ = db.exec_params("INSERT INTO asks(build, machine, ticket, polled_at) VALUES(?1, ?2, ?3, ?4)", [n(build), t(m.name), t(kiln.wire.sum(std.bytes.of_str(ticket))), n(now)])?
+    let ask = db.last_insert_rowid()
+    settle(mut db, now)?
+    let turn = turn_of(mut db, m, ask, now)?
+    turn.ticket = ticket.clone()
+    turn
+}
+
+/// How an ask stands. Asking is also what keeps it in the queue.
+pub fn turn_of(mut db: bsqlite.Database, m: Machine, ask: i64, now: i64) -> kiln.wire.Turn needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if db.exec_params("UPDATE asks SET polled_at = ?1 WHERE id = ?2 AND machine = ?3", [n(now), n(ask), t(m.name)])? == 0 {
+        fail Refusal { status: 404, why: "Build ask is no longer active on the server" }
+    }
+    settle(mut db, now)?
+    let rows = db.query_params(
+        "SELECT b.id, b.state, b.why, b.worker, w.beat, b.priority, b.attempt FROM asks a JOIN builds b ON b.id = a.build LEFT JOIN workers w ON w.name = b.worker WHERE a.id = ?1"
+        [n(ask)]
+    )?
+    if rows.is_empty() { fail Refusal { status: 404, why: "Build ask is no longer active on the server" } }
+    let state = text_at(rows, 0, 1)
+    if state == "lost" || state == "here" { return none(text_at(rows, 0, 2)) }
+    if state == "coalesced" {
+        return kiln.wire.Turn {
+            ask: ask.to_u64()
+            state: "waiting"
+            ahead: 1
+            worker: text_at(rows, 0, 3)
+            url: read_beat(text_at(rows, 0, 4))?.url
+            why: "A matching warm build is already running"
+            attempt: int_at(rows, 0, 6).to_u64()
+        }
+    }
+    let ahead = db.query_params(
+        "SELECT count(*) FROM builds WHERE worker = ?1 AND state IN ('waiting', 'yours', 'building') AND (state IN ('yours', 'building') OR priority < ?3 OR (priority = ?3 AND id < ?2)) AND id <> ?2"
+        [t(text_at(rows, 0, 3)), n(int_at(rows, 0, 0)), n(int_at(rows, 0, 5))]
+    )?
+    kiln.wire.Turn {
+        ask: ask.to_u64()
+        state: match state { "waiting" => "waiting", "held" => "held", _ => "yours" }
+        ahead: int_at(ahead, 0, 0).to_u64()
+        worker: text_at(rows, 0, 3)
+        url: read_beat(text_at(rows, 0, 4))?.url
+        attempt: int_at(rows, 0, 6).to_u64()
+    }
+}
+
+pub fn leave(mut db: bsqlite.Database, m: Machine, ask: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let _ = db.exec_params("DELETE FROM asks WHERE id = ?1 AND machine = ?2", [n(ask), t(m.name)])?
+    settle(mut db, now)?
+}
+
+/// Takes a worker's report. A worker that the server does not know yet is asked for all its results.
+pub fn beat(mut db: bsqlite.Database, m: Machine, b: kiln.wire.Beat, now: i64) -> kiln.wire.Beaten needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let known = !db.query_params("SELECT 1 FROM workers WHERE name = ?1", [t(m.name)])?.is_empty()
+    if !known && b.results is .None { return kiln.wire.Beaten { send_results: true } }
+    let kept = kiln.wire.Beat {
+        url: b.url.clone()
+        image: b.image.clone()
+        rusts: b.rusts.clone()
+        targets: b.targets.clone()
+        cores: b.cores
+        places: b.places
+        load: b.load
+        free_cores: b.free_cores
+        free_memory_gb: b.free_memory_gb
+        free_disk_gb: b.free_disk_gb
+        closed: b.closed.clone()
+        hard_closed: b.hard_closed.clone()
+        building: b.building.clone()
+        ended: []
+        dropped: []
+    }
+    let _ = db.exec_params(
+        "INSERT INTO workers(name, beat, beat_at) VALUES(?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET beat = excluded.beat, beat_at = excluded.beat_at"
+        [t(m.name), t(std.json.encode(kept)), n(now)]
+    )?
+    if b.results is .Some(all) {
+        // It has just started, so clients that did not reach it before may reach it now.
+        let _ = db.exec_params("DELETE FROM unreached WHERE worker = ?1", [t(m.name)])?
+        let _ = db.exec_params("DELETE FROM results WHERE worker = ?1", [t(m.name)])?
+        for a in all { add_result(mut db, m, a.zone, a.image, a.key)? }
+    }
+    for a in b.dropped {
+        let _ = db.exec_params("DELETE FROM results WHERE zone = ?1 AND image = ?2 AND key = ?3 AND worker = ?4", [t(a.zone), t(a.image), t(a.key), t(m.name)])?
+    }
+    for c in b.timed { learn_crate(mut db, c)? }
+    record_refs_seen(mut db, b.refs, now)?
+    for e in b.ended {
+        let id = n(e.build.to_i64())
+        let meta = db.query_params("SELECT warm_id, warm_commit, preempted, state FROM builds WHERE id = ?1 AND worker = ?2", [id.clone(), t(m.name)])?
+        if meta.is_empty() { continue }
+        let warm_id = int_at(meta, 0, 0)
+        let warm_commit = text_at(meta, 0, 1)
+        let preempted = int_at(meta, 0, 2)
+        let b_state = text_at(meta, 0, 3)
+        if warm_id > 0 {
+            if b_state == "yours" || b_state == "building" {
+                end_warm_build(mut db, m.name, e, warm_id, warm_commit, preempted, now)?
+            }
+            continue
+        }
+        if e.moved {
+            // If client `/lost` already moved or re-queued this build out of `yours`/`building`, do not clobber it.
+            if b_state != "yours" && b_state != "building" { continue }
+            if preempted == 1 {
+                move_preempted_build(mut db, e.build.to_i64(), m.name, now)?
+            } else {
+                move_build(mut db, e.build.to_i64(), m.name, true, now)?
+            }
+            continue
+        }
+        if e.kept {
+            learn_build(mut db, m.name, e, now)?
+            let _ = db.exec_params("UPDATE homes SET fresh_ms = max(fresh_ms, ?3) WHERE worker = ?2 AND id = (SELECT home FROM builds WHERE id = ?1 AND worker = ?2)", [id.clone(), t(m.name), n(e.ms.to_i64())])?
+            let _ = db.exec_params("INSERT OR IGNORE INTO results(zone, image, key, worker) SELECT zone, image, key, worker FROM builds WHERE id = ?1 AND worker = ?2", [id.clone(), t(m.name)])?
+        }
+        let _ = db.exec_params("UPDATE builds SET state = 'ended', since = ?3 WHERE id = ?1 AND worker = ?2", [id, t(m.name), n(now)])?
+    }
+    for id in b.building {
+        let _ = db.exec_params("UPDATE builds SET state = 'building', since = ?3 WHERE id = ?1 AND worker = ?2 AND state = 'yours'", [n(id.to_i64()), t(m.name), n(now)])?
+    }
+    // Preempted/superseded `yours` builds that the worker never reported as `building` free their place right away,
+    // while still sending `Cancel` on this beat in case the worker accepted `/w1/build` while this beat was in flight.
+    let extra_cancels: Vec<kiln.wire.Cancel> = []
+    let stale_yours = db.query_params("SELECT id, preempted FROM builds WHERE worker = ?1 AND state = 'yours' AND preempted <> 0", [t(m.name)])?
+    for i in 0..stale_yours.len() {
+        let bid = int_at(stale_yours, i, 0)
+        if b.building.contains(bid.to_u64()) { continue }
+        let pr = int_at(stale_yours, i, 1)
+        extra_cancels.push(kiln.wire.Cancel { build: bid.to_u64(), preempt: pr == 1 })
+        if pr == 2 {
+            let _ = db.exec_params("UPDATE builds SET state = 'ended', since = ?2 WHERE id = ?1", [n(bid), n(now)])?
+        } else {
+            move_preempted_build(mut db, bid, m.name, now)?
+        }
+    }
+    let working = db.query_params("SELECT id, warm_id, warm_commit, preempted FROM builds WHERE worker = ?1 AND state = 'building'", [t(m.name)])?
+    for i in 0..working.len() {
+        let bid = int_at(working, i, 0)
+        if b.building.contains(bid.to_u64()) { continue }
+        let wid = int_at(working, i, 1)
+        let pr = int_at(working, i, 3)
+        if wid > 0 {
+            end_warm_build(mut db, m.name, kiln.wire.Ended { build: bid.to_u64(), kept: false, moved: true }, wid, text_at(working, i, 2), pr, now)?
+        } else if pr == 1 {
+            move_preempted_build(mut db, bid, m.name, now)?
+        } else {
+            move_build(mut db, bid, m.name, true, now)?
+        }
+    }
+    schedule_warm(mut db, now)?
+    settle(mut db, now)?
+    let cancel_rows = db.query_params("SELECT id, preempted FROM builds WHERE worker = ?1 AND state IN ('yours', 'building') AND preempted <> 0 ORDER BY id", [t(m.name)])?
+    let cancel = extra_cancels
+    let cancel_seen: Set<u64> = Set.new()
+    for c in cancel { let _ = cancel_seen.insert(c.build) }
+    for i in 0..cancel_rows.len() {
+        let bid = int_at(cancel_rows, i, 0).to_u64()
+        if cancel_seen.insert(bid) {
+            cancel.push(kiln.wire.Cancel { build: bid, preempt: int_at(cancel_rows, i, 1) == 1 })
+        }
+    }
+    let check_refs = due_warm_checks(mut db, now)?
+    let warm_jobs = pending_warm_jobs(mut db, m.name, b.building)?
+    let peers = answering_peers(mut db, m.name, b.image, now)?
+    kiln.wire.Beaten { send_results: false, cancel, check_refs, warm_jobs, peers }
+}
+
+/// Returns URLs of other answering workers with the same build image, ordered by name.
+fn answering_peers(mut db: bsqlite.Database, self_name: str, image: str, now: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params("SELECT name, beat FROM workers WHERE name <> ?1 AND beat_at >= ?2 ORDER BY name", [t(self_name), n(now - GONE_MS)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let pb = read_beat(text_at(rows, i, 1))?
+        if pb.image == image && !pb.url.is_empty() { out.push(pb.url) }
+    }
+    out
+}
+
+/// Checks that `key` belongs to an approved worker machine.
+pub fn check_peer(mut db: bsqlite.Database, key: str) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let secret = kiln.wire.sum(std.bytes.of_str(key))
+    let .Some(peer) = find_machine(mut db, secret)? else {
+        fail Refusal { status: 403, why: "Peer worker key is not approved" }
+    }
+    if peer.role != "worker" {
+        fail Refusal { status: 403, why: "only an approved worker may read the shared crate cache" }
+    }
+}
+
+fn add_result(mut db: bsqlite.Database, m: Machine, zone: str, image: str, key: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR IGNORE INTO results(zone, image, key, worker) VALUES(?1, ?2, ?3, ?4)", [t(zone), t(image), t(key), t(m.name)])?
+}
+
+/// Tells a worker what the bearer of a ticket may do there.
+pub fn grant(mut db: bsqlite.Database, m: Machine, ticket: str) -> kiln.wire.Grant needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params(
+        "SELECT b.id, b.zone, b.image, b.key, b.home, b.state, b.priority, b.preempted, b.machine, b.warm_id FROM asks a JOIN builds b ON b.id = a.build WHERE a.ticket = ?1 AND b.worker = ?2 AND b.state IN ('held', 'yours', 'building', 'ended')"
+        [t(kiln.wire.sum(std.bytes.of_str(ticket))), t(m.name)]
+    )?
+    if rows.is_empty() { fail Refusal { status: 403, why: "Build ticket is invalid or expired" } }
+    let state = text_at(rows, 0, 5)
+    if state == "yours" && int_at(rows, 0, 7) != 0 {
+        fail Refusal { status: 403, why: "preempted by a higher-priority build" }
+    }
+    let bid = int_at(rows, 0, 0)
+    kiln.wire.Grant {
+        build: bid.to_u64()
+        address: kiln.wire.Address { zone: text_at(rows, 0, 1), image: text_at(rows, 0, 2), key: text_at(rows, 0, 3) }
+        home: text_at(rows, 0, 4)
+        // A client that shares a build may come when it has just ended. The worker then shows it how that went.
+        may_build: state != "held"
+        priority: kiln.wire.priority_name(int_at(rows, 0, 6))
+        own_machine: is_own_build(mut db, bid, m.name, text_at(rows, 0, 8), int_at(rows, 0, 9))?
+    }
+}
+
+pub fn status(mut db: bsqlite.Database, now: i64) -> kiln.wire.Status needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let s = kiln.wire.Status { workers: [], builds: [], homes: [], machines: [], warm: [] }
+    let workers = db.query("SELECT w.name, w.beat, w.beat_at, (SELECT count(*) FROM results r WHERE r.worker = w.name) FROM workers w ORDER BY w.name")?
+    for i in 0..workers.len() {
+        s.workers.push(kiln.wire.WorkerLine {
+            name: text_at(workers, i, 0)
+            answers: int_at(workers, i, 2) >= now - GONE_MS
+            beat: read_beat(text_at(workers, i, 1))?
+            results: int_at(workers, i, 3).to_u64()
+            speed: speed_of(mut db, text_at(workers, i, 0), now)?
+        })
+    }
+    let builds = db.query("SELECT id, state, worker, machine, command, since, priority FROM builds WHERE state IN ('waiting', 'coalesced', 'yours', 'building') ORDER BY priority ASC, id ASC")?
+    for i in 0..builds.len() {
+        let raw_state = text_at(builds, i, 1)
+        s.builds.push(kiln.wire.BuildLine {
+            id: int_at(builds, i, 0).to_u64()
+            state: if raw_state == "coalesced" { "waiting" } else { raw_state }
+            worker: text_at(builds, i, 2)
+            machine: text_at(builds, i, 3)
+            command: text_at(builds, i, 4)
+            seconds: seconds_since(int_at(builds, i, 5), now)
+            priority: kiln.wire.priority_name(int_at(builds, i, 6))
+        })
+    }
+    let homes = db.query("SELECT machine, worktree, profile, target, worker, used_at FROM homes ORDER BY used_at DESC")?
+    for i in 0..homes.len() {
+        s.homes.push(kiln.wire.HomeLine {
+            machine: text_at(homes, i, 0)
+            worktree: text_at(homes, i, 1)
+            profile: text_at(homes, i, 2)
+            target: text_at(homes, i, 3)
+            worker: text_at(homes, i, 4)
+            idle_seconds: seconds_since(int_at(homes, i, 5), now)
+        })
+    }
+    let machines = db.query("SELECT name, role, zone, code FROM machines ORDER BY name, role")?
+    for i in 0..machines.len() {
+        s.machines.push(kiln.wire.MachineLine { name: text_at(machines, i, 0), role: text_at(machines, i, 1), zone: text_at(machines, i, 2), code: text_at(machines, i, 3) })
+    }
+    s.warm = list_warm_refs(mut db)?
+    s
+}
+
+fn seconds_since(at: i64, now: i64) -> u64 { if now > at { ((now - at) / 1000).to_u64() } else { 0 } }

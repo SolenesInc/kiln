@@ -1,0 +1,552 @@
+namespace kiln.worker
+
+const MBX_MAX_BATCH_ITEMS: u64 = 1000
+/// 32 MiB uncompressed payload per blob pack (~8 MiB zstd-compressed), keeping peak response memory bounded.
+const MBX_MAX_PACK_BYTES: u64 = 33_554_432
+/// 128 MiB maximum single blob size served between workers (aligned with `MBX_MAX_PEER_RESPONSE`).
+const MBX_MAX_BLOB_BYTES: u64 = 134_217_728
+/// Maximum response body accepted from a peer worker for one pack or blob (128 MiB).
+const MBX_MAX_PEER_RESPONSE: u64 = 134_217_728
+/// Minimum payload size worth zstd-compressing on the wire.
+const MBX_ZSTD_THRESHOLD: u64 = 256
+
+const MBX_CT_MANIFEST: str = "application/vnd.mbx.cache-task-action-manifest.v1+json"
+const MBX_CT_ACTION_RESULT: str = "application/vnd.mbx.cache-action-result.v1+json"
+const MBX_CT_ACTION_BATCH: str = "application/vnd.mbx.cache-action-result-batch.v1+json"
+const MBX_CT_DIGEST_LIST: str = "application/vnd.mbx.cache-digests.v1+json"
+const MBX_CT_BLOB: str = "application/octet-stream"
+const MBX_CT_BLOB_PACK: str = "application/vnd.mbx.cache-blob-pack.v1"
+
+const MBX_PEER_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 15_000, total_ms: 60_000, idle_ms: 15_000 }
+
+@derive(std.Json, Eq, Show)
+pub struct MbxDigest {
+    pub algorithm: str
+    pub hash: str
+    pub size: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MbxDigestList {
+    pub digests: Vec<MbxDigest>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MbxPrediction {
+    pub action: MbxDigest
+    pub adapter: str
+    pub invocation: MbxDigest
+    pub payload: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MbxManifest {
+    pub predictions: Vec<MbxPrediction>
+    pub task: str
+    pub version: u8
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+pub fn mbx_generation_task_identity(task: str, generation: u32) -> str {
+    if generation <= 1 { return task.clone() }
+    let canon = "{\"generation\":$generation,\"kind\":\"task_action_manifest_generation\",\"task\":\"$task\"}"
+    blake3_hex(std.bytes.of_str(canon))
+}
+
+pub fn mbx_manifest_selector(task: str) -> (str, u64) {
+    let canon = "{\"kind\":\"task_action_manifest\",\"task\":\"$task\",\"version\":1}"
+    (blake3_hex(std.bytes.of_str(canon)), canon.len())
+}
+
+fn mbx_is_algo(algo: str) -> bool { algo == "blake3" || algo == "sha256" }
+
+fn mbx_decode_hex32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let .Some(hi) = std.enc.hex_nibble(hex.byte(i * 2)) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(hex.byte(i * 2 + 1)) else { return .None }
+        out[i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+fn mbx_encode_hex32(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = bytes[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16)
+        | (bytes[at + 3].to_u64() << 24)
+        | (bytes[at + 4].to_u64() << 32)
+        | (bytes[at + 5].to_u64() << 40)
+        | (bytes[at + 6].to_u64() << 48)
+        | (bytes[at + 7].to_u64() << 56)
+}
+
+fn read_u64_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 56)
+        | (bytes[at + 1].to_u64() << 48)
+        | (bytes[at + 2].to_u64() << 40)
+        | (bytes[at + 3].to_u64() << 32)
+        | (bytes[at + 4].to_u64() << 24)
+        | (bytes[at + 5].to_u64() << 16)
+        | (bytes[at + 6].to_u64() << 8)
+        | bytes[at + 7].to_u64()
+}
+
+/// Decodes and verifies a local mbx binary task action manifest (`MBXM` v1).
+pub fn decode_task_manifest_bin(expected_task: str, bytes: [u8]) -> Option<Vec<MbxPrediction>> {
+    // Header: 4B magic + 1B bin ver + 1B schema ver + 32B task + 4B count = 42B, plus 32B trailing BLAKE3.
+    if bytes.len() < 74 { return .None }
+    if bytes[0] != 77 || bytes[1] != 66 || bytes[2] != 88 || bytes[3] != 77 { return .None } // "MBXM"
+    if bytes[4] != 1 || bytes[5] != 1 { return .None }
+    let body_len = bytes.len() - 32
+    let actual_sum = std.hash.blake3(bytes[0..body_len])
+    for i in 0..32 {
+        if actual_sum[i] != bytes[body_len + i] { return .None }
+    }
+    let task_hex = mbx_encode_hex32(bytes[6..38])
+    if task_hex != expected_task { return .None }
+    let count = read_u32_le(bytes, 38).to_u64()
+    if count > 16_384 { return .None }
+    let out: Vec<MbxPrediction> = []
+    let at: u64 = 42
+    for _ in 0..count {
+        // Two digests (41B each) + u16 adapter_len + u32 payload_len = 88B minimum.
+        if at + 88 > body_len { return .None }
+        let inv_alg = match bytes[at] { 0 => "blake3", 1 => "sha256", _ => return .None }
+        let inv_hash = mbx_encode_hex32(bytes[at + 1..at + 33])
+        let inv_size = read_u64_le(bytes, at + 33)
+        at += 41
+        let act_alg = match bytes[at] { 0 => "blake3", 1 => "sha256", _ => return .None }
+        let act_hash = mbx_encode_hex32(bytes[at + 1..at + 33])
+        let act_size = read_u64_le(bytes, at + 33)
+        at += 41
+        let adapter_len = read_u16_le(bytes, at).to_u64()
+        at += 2
+        if at + adapter_len + 4 > body_len { return .None }
+        let adapter = try { std.text.from_utf8_slice(bytes[at..at + adapter_len])? } catch { _ => return .None }
+        at += adapter_len
+        let payload_len = read_u32_le(bytes, at).to_u64()
+        at += 4
+        if at + payload_len > body_len { return .None }
+        let payload = try { std.text.from_utf8_slice(bytes[at..at + payload_len])? } catch { _ => return .None }
+        at += payload_len
+        out.push(MbxPrediction {
+            action: MbxDigest { algorithm: act_alg, hash: act_hash, size: act_size }
+            adapter
+            invocation: MbxDigest { algorithm: inv_alg, hash: inv_hash, size: inv_size }
+            payload
+        })
+    }
+    if at != body_len { return .None }
+    .Some(out)
+}
+
+fn accepts_zstd(req: http.Request) -> bool {
+    let ae = req.header("accept-encoding") ?? ""
+    ae.contains("zstd") || ae.contains("ZSTD")
+}
+
+fn maybe_zstd_response(status: u16, content_type: str, extra_headers: str, move raw: Vec<u8>, accept_zstd: bool) -> http.Response {
+    if accept_zstd && raw.len() > MBX_ZSTD_THRESHOLD {
+        let compressed = std.compress.zstd.compress(raw)
+        if compressed.len() < raw.len() {
+            let hdrs = "${extra_headers}Content-Encoding: zstd\r\n"
+            return http.Response { status, content_type: content_type.clone(), headers: hdrs, body: .Bytes(move compressed) }
+        }
+    }
+    http.Response { status, content_type: content_type.clone(), headers: extra_headers.clone(), body: .Bytes(move raw) }
+}
+
+pub fn mbx_serve_capabilities() -> http.Response {
+    let body = "{\"protocol\":{\"major\":1,\"minor\":0},\"digest_algorithms\":[\"blake3\",\"sha256\"],\"compressors\":[\"zstd\"],\"features\":{\"action_manifests\":true,\"batch\":false,\"action_batch\":true,\"blob_packs\":true,\"blob_pack_uploads\":false,\"resumable_uploads\":false,\"delegated_transfers\":false,\"action_promises\":false},\"limits\":{\"max_batch_items\":${MBX_MAX_BATCH_ITEMS},\"max_inline_blob_bytes\":0,\"max_blob_bytes\":${MBX_MAX_BLOB_BYTES},\"max_pack_bytes\":${MBX_MAX_PACK_BYTES}}}"
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Bytes(std.bytes.of_str(body)) }
+}
+
+pub fn mbx_serve_manifest(mbx_dir: str, algo: str, hash: str, size: u64, accept_zstd: bool) -> http.Response needs { std.sys.Fs } {
+    if algo != "blake3" || !kiln.wire.is_sum(hash) { return http.Response.status(400) }
+    let dir = "$mbx_dir/actions/task-manifests/v1"
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if !e.name.ends_with(".bin") || e.name.len() != 68 { continue }
+        let task = e.name[0..64].clone()
+        if !kiln.wire.is_sum(task) { continue }
+        let gen2 = mbx_generation_task_identity(task, 2)
+        let (h2, s2) = mbx_manifest_selector(gen2)
+        let (h1, s1) = mbx_manifest_selector(task)
+        let matched_task = if h2 == hash && s2 == size {
+            gen2
+        } else if h1 == hash && s1 == size {
+            task.clone()
+        } else {
+            ""
+        }
+        if matched_task.is_empty() { continue }
+        let raw = try { std.sys.Fs.read("$dir/${e.name}")? } catch { _ => continue }
+        let .Some(preds) = decode_task_manifest_bin(task, raw) else { continue }
+        let json_str = std.json.encode(MbxManifest { predictions: preds, task: matched_task, version: 1 })
+        let json_bytes = std.bytes.of_str(json_str)
+        let etag = "\"${blake3_hex(json_bytes)}\""
+        return maybe_zstd_response(200, MBX_CT_MANIFEST, "ETag: $etag\r\n", move json_bytes, accept_zstd)
+    }
+    http.Response.status(404)
+}
+
+pub fn mbx_serve_action_result(mbx_dir: str, algo: str, hash: str, size: u64, accept_zstd: bool) -> http.Response needs { std.sys.Fs } {
+    if !mbx_is_algo(algo) || !kiln.wire.is_sum(hash) { return http.Response.status(400) }
+    let path = "$mbx_dir/actions/action-results/v1/$algo/${hash[0..2]}/${hash}-${size}.json"
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return http.Response.status(404) }
+    maybe_zstd_response(200, MBX_CT_ACTION_RESULT, "", move raw, accept_zstd)
+}
+
+pub fn mbx_serve_action_results_batch(mbx_dir: str, body: [u8], accept_zstd: bool) -> http.Response needs { std.sys.Fs } {
+    let list = try { std.json.decode_bytes<MbxDigestList>(body)? } catch { _ => return http.Response.status(400) }
+    if list.digests.len() > MBX_MAX_BATCH_ITEMS { return http.Response.status(400) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"results\":[")
+    let seen: Set<str> = Set.new()
+    let first = true
+    for d in list.digests {
+        if !mbx_is_algo(d.algorithm) || !kiln.wire.is_sum(d.hash) { return http.Response.status(400) }
+        if !seen.insert("${d.algorithm}/${d.hash}/${d.size}") { continue }
+        let path = "$mbx_dir/actions/action-results/v1/${d.algorithm}/${d.hash[0..2]}/${d.hash}-${d.size}.json"
+        let raw = try { std.sys.Fs.read(path)? } catch { _ => continue }
+        if (try std.json.decode_bytes<MbxActionResultHead>(raw)).is_err() { continue }
+        if !first { out.push_byte(44) }
+        first = false
+        out.push_bytes(raw)
+    }
+    out.push_str("]}")
+    maybe_zstd_response(200, MBX_CT_ACTION_BATCH, "", std.bytes.Bytes.into_vec(move out), accept_zstd)
+}
+
+pub fn mbx_serve_blob(mbx_dir: str, algo: str, hash: str, size: u64, accept_zstd: bool) -> http.Response needs { std.sys.Fs } {
+    if !mbx_is_algo(algo) || !kiln.wire.is_sum(hash) { return http.Response.status(400) }
+    if size > MBX_MAX_BLOB_BYTES { return http.Response.status(404) }
+    let path = "$mbx_dir/actions/cas/v1/$algo/${hash[0..2]}/${hash}-${size}"
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return http.Response.status(404) }
+    if raw.len() != size { return http.Response.status(404) }
+    maybe_zstd_response(200, MBX_CT_BLOB, "", move raw, accept_zstd)
+}
+
+pub fn mbx_serve_blobs_pack(mbx_dir: str, body: [u8], accept_zstd: bool) -> http.Response needs { std.sys.Fs } {
+    let list = try { std.json.decode_bytes<MbxDigestList>(body)? } catch { _ => return http.Response.status(400) }
+    if list.digests.len() > MBX_MAX_BATCH_ITEMS { return http.Response.status(400) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MBXPACK1")
+    let seen: Set<str> = Set.new()
+    let count: u64 = 0
+    let payload_bytes: u64 = 0
+    for d in list.digests {
+        let alg_byte: u8 = if d.algorithm == "blake3" { 1 } else if d.algorithm == "sha256" { 2 } else { return http.Response.status(400) }
+        let .Some(hash_bytes) = mbx_decode_hex32(d.hash) else { return http.Response.status(400) }
+        if d.size > MBX_MAX_PACK_BYTES || payload_bytes > MBX_MAX_PACK_BYTES - d.size { continue }
+        let k = "${d.algorithm}/${d.hash}/${d.size}"
+        if seen.contains(k) { continue }
+        let path = "$mbx_dir/actions/cas/v1/${d.algorithm}/${d.hash[0..2]}/${d.hash}-${d.size}"
+        let raw = try { std.sys.Fs.read(path)? } catch { _ => continue }
+        if raw.len() != d.size { continue }
+        let _ = seen.insert(k)
+        out.push_byte(alg_byte)
+        out.push_bytes(hash_bytes)
+        out.push_u64_be(raw.len())
+        out.push_bytes(raw)
+        count += 1
+        payload_bytes += raw.len()
+    }
+    let hdrs = "mbx-cache-pack-blobs: $count\r\nmbx-cache-pack-bytes: $payload_bytes\r\n"
+    maybe_zstd_response(200, MBX_CT_BLOB_PACK, hdrs, std.bytes.Bytes.into_vec(move out), accept_zstd)
+}
+
+// Local loopback proxy for `mbx prefetch`: aggregates authenticated requests across peer workers
+// so `mbx` talks to `http://127.0.0.1:<port>` without ever seeing a worker key or leaving the machine.
+
+const PROXY_CAPS: u32 = 1
+const PROXY_MANIFEST: u32 = 2
+const PROXY_ACTION: u32 = 3
+const PROXY_ACTION_BATCH: u32 = 4
+const PROXY_BLOB: u32 = 5
+const PROXY_BLOB_PACK: u32 = 6
+
+fn peer_get(url: str, key: str, accept: str, accept_zstd: bool) -> Option<http.ClientResponse> needs { http.Client } {
+    let r0 = http.ClientRequest.get(url).with_timeout(MBX_PEER_TIMEOUT).with_max_response_bytes(MBX_MAX_PEER_RESPONSE)
+    let r1 = try { r0.with_bearer(key)? } catch { _ => return .None }
+    let r2 = try { r1.with_header("Accept", accept)? } catch { _ => return .None }
+    let r3 = if accept_zstd { try { r2.with_header("Accept-Encoding", "zstd")? } catch { _ => return .None } } else { r2 }
+    let resp = try { http.Client.execute(r3)? } catch { _ => return .None }
+    if resp.is_ok() { .Some(resp) } else { .None }
+}
+
+fn peer_post(url: str, key: str, content_type: str, accept: str, move body: Vec<u8>, accept_zstd: bool) -> Option<http.ClientResponse> needs { http.Client } {
+    let r0 = http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(MBX_PEER_TIMEOUT).with_max_response_bytes(MBX_MAX_PEER_RESPONSE)
+    let r1 = try { r0.with_bearer(key)? } catch { _ => return .None }
+    let r2 = try { r1.with_header("Content-Type", content_type)? } catch { _ => return .None }
+    let r3 = try { r2.with_header("Accept", accept)? } catch { _ => return .None }
+    let r4 = if accept_zstd { try { r3.with_header("Accept-Encoding", "zstd")? } catch { _ => return .None } } else { r3 }
+    let resp = try { http.Client.execute(r4)? } catch { _ => return .None }
+    if resp.is_ok() { .Some(resp) } else { .None }
+}
+
+fn forward_response(move resp: http.ClientResponse, fallback_ct: str) -> http.Response {
+    let ct = resp.header("content-type") ?? fallback_ct.clone()
+    let hdrs = ""
+    if resp.header("etag") is .Some(etag) { hdrs.push("ETag: $etag\r\n") }
+    if resp.header("content-encoding") is .Some(enc) { hdrs.push("Content-Encoding: $enc\r\n") }
+    if resp.header("mbx-cache-pack-blobs") is .Some(b) { hdrs.push("mbx-cache-pack-blobs: $b\r\n") }
+    if resp.header("mbx-cache-pack-bytes") is .Some(b) { hdrs.push("mbx-cache-pack-bytes: $b\r\n") }
+    http.Response { status: resp.status, content_type: ct, headers: hdrs, body: .Bytes(move resp.body) }
+}
+
+fn decompress_if_zstd(move resp: http.ClientResponse) -> Option<Vec<u8>> {
+    let enc = resp.header("content-encoding") ?? ""
+    if enc == "zstd" {
+        (try std.compress.zstd.decompress(resp.body, MBX_MAX_PEER_RESPONSE)).ok()
+    } else {
+        .Some(move resp.body)
+    }
+}
+
+@derive(std.Json)
+struct MbxActionBatchResp {
+    pub results: Vec<MbxActionResultHead> = []
+}
+
+@derive(std.Json)
+struct MbxActionResultHead {
+    pub action: MbxDigest
+    pub metadata: Option<MbxDigest> = .None
+    pub output_root: Option<MbxDigest> = .None
+    pub version: u8 = 1
+}
+
+fn proxy_action_batch(peers: Vec<str>, zone: str, key: str, body: [u8], accept_zstd: bool) -> http.Response needs { http.Client } {
+    if peers.is_empty() {
+        return http.Response { status: 200, content_type: MBX_CT_ACTION_BATCH, headers: "", body: .Bytes(std.bytes.of_str("{\"results\":[]}")) }
+    }
+    if peers.len() == 1 {
+        let req_bytes: Vec<u8> = []
+        for b in body { req_bytes.push(b) }
+        if peer_post("${peers[0]}/m1/$zone/v1/action-results:batch", key, MBX_CT_DIGEST_LIST, MBX_CT_ACTION_BATCH, move req_bytes, accept_zstd) is .Some(resp) {
+            return forward_response(move resp, MBX_CT_ACTION_BATCH)
+        }
+        return http.Response { status: 200, content_type: MBX_CT_ACTION_BATCH, headers: "", body: .Bytes(std.bytes.of_str("{\"results\":[]}")) }
+    }
+    let list = try { std.json.decode_bytes<MbxDigestList>(body)? } catch { _ => return http.Response.status(400) }
+    let remaining = list.digests
+    let found: Vec<MbxActionResultHead> = []
+    let found_keys: Set<str> = Set.new()
+    for peer in peers {
+        if remaining.is_empty() { break }
+        let q = std.bytes.of_str(std.json.encode(MbxDigestList { digests: remaining.clone() }))
+        let .Some(resp) = peer_post("$peer/m1/$zone/v1/action-results:batch", key, MBX_CT_DIGEST_LIST, MBX_CT_ACTION_BATCH, move q, true) else { continue }
+        let .Some(raw) = decompress_if_zstd(move resp) else { continue }
+        let batch = try { std.json.decode_bytes<MbxActionBatchResp>(raw)? } catch { _ => continue }
+        for r in batch.results {
+            let k = "${r.action.algorithm}/${r.action.hash}/${r.action.size}"
+            if found_keys.insert(k) { found.push(r.clone()) }
+        }
+        let next_rem: Vec<MbxDigest> = []
+        for d in remaining {
+            if !found_keys.contains("${d.algorithm}/${d.hash}/${d.size}") { next_rem.push(d.clone()) }
+        }
+        remaining = next_rem
+    }
+    let encoded = std.bytes.of_str(std.json.encode(MbxActionBatchResp { results: found }))
+    maybe_zstd_response(200, MBX_CT_ACTION_BATCH, "", move encoded, accept_zstd)
+}
+
+fn has_mbxpack_magic(raw: [u8]) -> bool {
+    raw.len() >= 8
+        && raw[0] == 77 && raw[1] == 66 && raw[2] == 88 && raw[3] == 80
+        && raw[4] == 65 && raw[5] == 67 && raw[6] == 75 && raw[7] == 49
+}
+
+/// Appends valid, unseen `MBXPACK1` entries from `raw` into `out`, respecting `max_bytes` without overflow.
+pub fn merge_blob_pack_frames(raw: [u8], max_bytes: u64, mut seen: Set<str>, mut out: std.bytes.Bytes, mut count: u64, mut payload_bytes: u64) {
+    if !has_mbxpack_magic(raw) { return }
+    let at: u64 = 8
+    while at + 41 <= raw.len() {
+        let alg = match raw[at] { 1 => "blake3", 2 => "sha256", _ => break }
+        let hash = mbx_encode_hex32(raw[at + 1..at + 33])
+        let sz = read_u64_be(raw, at + 33)
+        if sz > raw.len() - (at + 41) { break }
+        let k = "$alg/$hash/$sz"
+        if !seen.contains(k) && sz <= max_bytes && payload_bytes <= max_bytes - sz {
+            let _ = seen.insert(k)
+            out.push_bytes(raw[at..at + 41 + sz])
+            count += 1
+            payload_bytes += sz
+        }
+        at += 41 + sz
+    }
+}
+
+/// Merges predictions from multiple peer manifests for the same task, deduplicating by invocation digest.
+pub fn merge_manifest_predictions(manifests: Vec<MbxManifest>) -> Option<MbxManifest> {
+    if manifests.is_empty() { return .None }
+    let task = manifests[0].task.clone()
+    let seen_inv: Set<str> = Set.new()
+    let preds: Vec<MbxPrediction> = []
+    for m in manifests {
+        if m.task != task || m.version != 1 { continue }
+        for p in m.predictions {
+            if preds.len() >= 16_384 { break }
+            let k = "${p.invocation.algorithm}/${p.invocation.hash}/${p.invocation.size}"
+            if seen_inv.insert(k) { preds.push(p.clone()) }
+        }
+    }
+    .Some(MbxManifest { predictions: preds, task, version: 1 })
+}
+
+fn proxy_manifest(peers: Vec<str>, zone: str, key: str, algo: str, hash: str, size: str, accept_zstd: bool) -> http.Response needs { http.Client } {
+    if peers.len() == 1 {
+        if peer_get("${peers[0]}/m1/$zone/v1/action-manifests/$algo/$hash/$size", key, MBX_CT_MANIFEST, accept_zstd) is .Some(resp) {
+            return forward_response(move resp, MBX_CT_MANIFEST)
+        }
+        return http.Response.status(404)
+    }
+    let collected: Vec<MbxManifest> = []
+    for peer in peers {
+        let .Some(resp) = peer_get("$peer/m1/$zone/v1/action-manifests/$algo/$hash/$size", key, MBX_CT_MANIFEST, true) else { continue }
+        let .Some(raw) = decompress_if_zstd(move resp) else { continue }
+        let m = try { std.json.decode_bytes<MbxManifest>(raw)? } catch { _ => continue }
+        collected.push(m)
+    }
+    let .Some(merged) = merge_manifest_predictions(collected) else { return http.Response.status(404) }
+    let json_bytes = std.bytes.of_str(std.json.encode(merged))
+    let etag = "\"${blake3_hex(json_bytes)}\""
+    maybe_zstd_response(200, MBX_CT_MANIFEST, "ETag: $etag\r\n", move json_bytes, accept_zstd)
+}
+
+fn proxy_blobs_pack(peers: Vec<str>, zone: str, key: str, body: [u8], accept_zstd: bool) -> http.Response needs { http.Client } {
+    if peers.is_empty() {
+        return http.Response {
+            status: 200
+            content_type: MBX_CT_BLOB_PACK
+            headers: "mbx-cache-pack-blobs: 0\r\nmbx-cache-pack-bytes: 0\r\n"
+            body: .Bytes(std.bytes.of_str("MBXPACK1"))
+        }
+    }
+    if peers.len() == 1 {
+        let req_bytes: Vec<u8> = []
+        for b in body { req_bytes.push(b) }
+        if peer_post("${peers[0]}/m1/$zone/v1/blobs:pack", key, MBX_CT_DIGEST_LIST, MBX_CT_BLOB_PACK, move req_bytes, accept_zstd) is .Some(resp) {
+            return forward_response(move resp, MBX_CT_BLOB_PACK)
+        }
+        return http.Response {
+            status: 200
+            content_type: MBX_CT_BLOB_PACK
+            headers: "mbx-cache-pack-blobs: 0\r\nmbx-cache-pack-bytes: 0\r\n"
+            body: .Bytes(std.bytes.of_str("MBXPACK1"))
+        }
+    }
+    let list = try { std.json.decode_bytes<MbxDigestList>(body)? } catch { _ => return http.Response.status(400) }
+    let remaining = list.digests
+    let out = std.bytes.Bytes.new()
+    out.push_str("MBXPACK1")
+    let seen: Set<str> = Set.new()
+    let count: u64 = 0
+    let payload_bytes: u64 = 0
+    for peer in peers {
+        if remaining.is_empty() || payload_bytes >= MBX_MAX_PACK_BYTES { break }
+        let q = std.bytes.of_str(std.json.encode(MbxDigestList { digests: remaining.clone() }))
+        let .Some(resp) = peer_post("$peer/m1/$zone/v1/blobs:pack", key, MBX_CT_DIGEST_LIST, MBX_CT_BLOB_PACK, move q, true) else { continue }
+        let .Some(raw) = decompress_if_zstd(move resp) else { continue }
+        merge_blob_pack_frames(raw, MBX_MAX_PACK_BYTES, mut seen, mut out, mut count, mut payload_bytes)
+        let next_rem: Vec<MbxDigest> = []
+        for d in remaining {
+            if !seen.contains("${d.algorithm}/${d.hash}/${d.size}") { next_rem.push(d.clone()) }
+        }
+        remaining = next_rem
+    }
+    let hdrs = "mbx-cache-pack-blobs: $count\r\nmbx-cache-pack-bytes: $payload_bytes\r\n"
+    maybe_zstd_response(200, MBX_CT_BLOB_PACK, hdrs, std.bytes.Bytes.into_vec(move out), accept_zstd)
+}
+
+fn mbx_is_u64(s: str) -> bool {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    v.is_some()
+}
+
+layer MbxProxy(state: std.sync.Shared<std.sync.Mutex<State>>, server: Server): http.App needs { http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/p/{zone}/v1/capabilities", PROXY_CAPS)?
+        b.add(.Get, "/p/{zone}/v1/action-manifests/{algo}/{hash}/{size}", PROXY_MANIFEST)?
+        b.add(.Get, "/p/{zone}/v1/action-results/{algo}/{hash}/{size}", PROXY_ACTION)?
+        b.add(.Post, "/p/{zone}/v1/action-results:batch", PROXY_ACTION_BATCH)?
+        b.add(.Get, "/p/{zone}/v1/blobs/{algo}/{hash}/{size}", PROXY_BLOB)?
+        b.add(.Post, "/p/{zone}/v1/blobs:pack", PROXY_BLOB_PACK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(missing) { return missing }
+        let zone = req.param(0) ?? ""
+        if !kiln.wire.is_name(zone) { return http.Response.status(400) }
+        let zstd_ok = accepts_zstd(req)
+        let peers = std.sync.Shared.with_mutex(state, { mut st => st.peers.clone() })
+        match req.route_id() {
+            PROXY_CAPS => mbx_serve_capabilities()
+            PROXY_MANIFEST => {
+                let algo = req.param(1) ?? ""
+                let hash = req.param(2) ?? ""
+                let size_str = req.param(3) ?? ""
+                if algo != "blake3" || !kiln.wire.is_sum(hash) || !mbx_is_u64(size_str) {
+                    return http.Response.status(400)
+                }
+                proxy_manifest(peers, zone, server.key, algo, hash, size_str, zstd_ok)
+            }
+            PROXY_ACTION => {
+                let algo = req.param(1) ?? ""
+                let hash = req.param(2) ?? ""
+                let size_str = req.param(3) ?? ""
+                if !mbx_is_algo(algo) || !kiln.wire.is_sum(hash) || !mbx_is_u64(size_str) {
+                    return http.Response.status(400)
+                }
+                for peer in peers {
+                    if peer_get("$peer/m1/$zone/v1/action-results/$algo/$hash/$size_str", server.key, MBX_CT_ACTION_RESULT, zstd_ok) is .Some(resp) {
+                        return forward_response(move resp, MBX_CT_ACTION_RESULT)
+                    }
+                }
+                http.Response.status(404)
+            }
+            PROXY_ACTION_BATCH => proxy_action_batch(peers, zone, server.key, req.body_bytes(), zstd_ok)
+            PROXY_BLOB => {
+                let algo = req.param(1) ?? ""
+                let hash = req.param(2) ?? ""
+                let size_str = req.param(3) ?? ""
+                if !mbx_is_algo(algo) || !kiln.wire.is_sum(hash) || !mbx_is_u64(size_str) {
+                    return http.Response.status(400)
+                }
+                for peer in peers {
+                    if peer_get("$peer/m1/$zone/v1/blobs/$algo/$hash/$size_str", server.key, MBX_CT_BLOB, zstd_ok) is .Some(resp) {
+                        return forward_response(move resp, MBX_CT_BLOB)
+                    }
+                }
+                http.Response.status(404)
+            }
+            PROXY_BLOB_PACK => proxy_blobs_pack(peers, zone, server.key, req.body_bytes(), zstd_ok)
+            _ => http.Response.status(404)
+        }
+    }
+}

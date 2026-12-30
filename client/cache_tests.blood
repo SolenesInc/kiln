@@ -1,0 +1,418 @@
+namespace kiln.client
+
+/// Clock layer returning a fixed wall timestamp so cache tests exercise the 2-second racily-clean
+/// boundary deterministically without sleeping.
+layer WallClock(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn chmod(path: str, mode: str) needs { std.sys.Process } {
+    let c = std.sys.command("chmod")
+    c.args = [mode.clone(), path.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+fn make_git_project(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all("$dir/src")
+    let _ = try std.sys.write_text("$dir/kiln.toml", "image = \"ubuntu-24.04\"\n")
+    let _ = try std.sys.write_text("$dir/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    let _ = try std.sys.write_text("$dir/Cargo.lock", "version = 4\n")
+    let _ = try std.sys.write_text("$dir/src/lib.rs", "pub fn a() -> u32 { 1 }\n")
+    let g = std.sys.command("git")
+    g.args = ["init", "-q", "."]
+    g.cwd = dir.clone()
+    let _: Option<std.sys.Output> = try std.sys.Process.run(g)
+}
+
+fn git_cmd(dir: str, args: Vec<str>) needs { std.sys.Process } {
+    let g = std.sys.command("git")
+    g.args = args.clone()
+    g.cwd = dir.clone()
+    let _: Option<std.sys.Output> = try std.sys.Process.run(g)
+}
+
+fn call_count(count_file: str) -> u64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(count_file)).ok() ?? ""
+    if text.is_empty() { 0 } else { text.trim().lines().len() }
+}
+
+fn run_meta_once(cache_dir: str, project: kiln.project.Project, stub_cargo: str, tc: Toolchain, lock: Vec<str>, fc: FileCache) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let raw = try { raw_project_paths(project)? } catch { _ => return "" }
+    let (m, _) = try { read_metadata_cached(cache_dir, project, raw, stub_cargo, project.root, tc, lock, .None, "", fc)? } catch { _ => return "" }
+    m.workspace_root
+}
+
+test "file stat cache hits for stable files and re-hashes on rapid, size, mode, and symlink changes" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-cache-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_dir = "$root/cache"
+        let proj_dir = "$root/proj"
+        make_git_project(proj_dir)
+        let project = kiln.project.Project { root: proj_dir.clone(), image: "ubuntu-24.04", inputs: ["."] }
+        let raw = try { raw_project_paths(project)? } catch { _ => { assert false; return } }
+        let lib = "$proj_dir/src/lib.rs"
+        let real_now = std.sys.Clock.wall().ns
+        let future = real_now + 10_000_000_000
+
+        // 1. Racily-clean window (now == file creation time): must hash and NOT persist entries.
+        provide { WallClock(real_now) } {
+            let c1 = FileCache.load(cache_dir, proj_dir)
+            let (f1, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c1)? } catch { _ => { assert false; return } }
+            assert c1.hits == 0
+            assert c1.misses == f1.len()
+            assert c1.entries.is_empty()
+        }
+
+        // Same-size rapid edit right after hashing: still fresh, must observe new content immediately.
+        let _ = try std.sys.write_text(lib, "pub fn a() -> u32 { 2 }\n")
+        let expected_v2 = try { kiln.pieces.describe(lib)? } catch { _ => { assert false; return } }
+        provide { WallClock(real_now) } {
+            let c2 = FileCache.load(cache_dir, proj_dir)
+            let (f2, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c2)? } catch { _ => { assert false; return } }
+            let got = ""
+            for f in f2 { if f.path == "src/lib.rs" { got = f.pieces[0].clone() } }
+            assert got == expected_v2.pieces[0]
+        }
+
+        // 2. After > 2 seconds: first run populates cache, second run hits 100% with zero misses.
+        provide { WallClock(future) } {
+            let c3 = FileCache.load(cache_dir, proj_dir)
+            let (f3, wrote3) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c3)? } catch { _ => { assert false; return } }
+            assert wrote3
+            assert c3.hits == 0
+            assert c3.misses == f3.len()
+            assert c3.entries.len() == f3.len()
+
+            let c4 = FileCache.load(cache_dir, proj_dir)
+            let (f4, wrote4) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c4)? } catch { _ => { assert false; return } }
+            assert !wrote4
+            assert c4.hits == f4.len()
+            assert c4.misses == 0
+        }
+
+        // 3. Size change invalidates only the edited file.
+        let _ = try std.sys.write_text(lib, "pub fn a() -> u32 { 123456 }\n")
+        let expected_v3 = try { kiln.pieces.describe(lib)? } catch { _ => { assert false; return } }
+        let later = std.sys.Clock.wall().ns + 10_000_000_000
+        provide { WallClock(later) } {
+            let c5 = FileCache.load(cache_dir, proj_dir)
+            let (f5, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c5)? } catch { _ => { assert false; return } }
+            assert c5.misses == 1
+            assert c5.hits == f5.len() - 1
+            let got = ""
+            for f in f5 { if f.path == "src/lib.rs" { got = f.pieces[0].clone() } }
+            assert got == expected_v3.pieces[0]
+        }
+
+        // 4. Mode change (chmod +x) invalidates cache entry and reflects new exec bit.
+        chmod(lib, "+x")
+        let even_later = std.sys.Clock.wall().ns + 20_000_000_000
+        provide { WallClock(even_later) } {
+            let c6 = FileCache.load(cache_dir, proj_dir)
+            let (f6, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c6)? } catch { _ => { assert false; return } }
+            assert c6.misses == 1
+            let is_exec = false
+            for f in f6 { if f.path == "src/lib.rs" { is_exec = f.exec } }
+            assert is_exec
+        }
+
+        // 5. Replacing a regular file with a symlink returns the symlink target, not cached bytes.
+        let _ = try std.sys.Fs.remove(lib)
+        let _ = try std.sys.Fs.symlink("other.rs", lib)
+        provide { WallClock(even_later) } {
+            let c7 = FileCache.load(cache_dir, proj_dir)
+            let (f7, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c7)? } catch { _ => { assert false; return } }
+            let link = ""
+            for f in f7 { if f.path == "src/lib.rs" { link = f.link.clone() } }
+            assert link == "other.rs"
+        }
+    }
+}
+
+test "metadata cache invalidates on Cargo.toml, Cargo.lock, new target, unstaged delete/restore, lock flags, and config" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-meta-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_dir = "$root/cache"
+        let proj_dir = "$root/proj"
+        make_git_project(proj_dir)
+        // Track files in git so we can test unstaged deletion of a tracked target file!
+        git_cmd(proj_dir, ["add", "."])
+        let count_file = "$root/meta-calls"
+        let stub_cargo = "$root/stub-cargo"
+        let meta_json = "{\"packages\":[{\"id\":\"demo 0.1.0\",\"name\":\"demo\",\"version\":\"0.1.0\",\"manifest_path\":\"$proj_dir/Cargo.toml\",\"targets\":[{\"kind\":[\"lib\"],\"name\":\"demo\",\"src_path\":\"$proj_dir/src/lib.rs\"}]}],\"workspace_members\":[\"demo 0.1.0\"],\"workspace_default_members\":[\"demo 0.1.0\"],\"workspace_root\":\"$proj_dir\",\"target_directory\":\"$proj_dir/target\",\"resolve\":{\"nodes\":[{\"id\":\"demo 0.1.0\",\"deps\":[]}]}}"
+        let _ = try std.sys.write_text(stub_cargo, "#!/bin/sh\necho x >>\"$count_file\"\nprintf '%s' '$meta_json'\n")
+        chmod(stub_cargo, "+x")
+
+        let project = kiln.project.Project { root: proj_dir.clone(), image: "ubuntu-24.04", inputs: ["."] }
+        let tc = Toolchain { rust: "1.100.0", host: "x86_64-unknown-linux-gnu" }
+
+        let fc0 = FileCache.load(cache_dir, proj_dir)
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 1
+
+        // Editing src/lib.rs: HIT (still 1 call).
+        let _ = try std.sys.write_text("$proj_dir/src/lib.rs", "pub fn a() -> u32 { 99 }\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 1
+
+        // Unstaged deletion of tracked src/lib.rs: MISS (2 calls), then restoring it: MISS (3 calls)!
+        let _ = try std.sys.Fs.remove("$proj_dir/src/lib.rs")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 2
+        let _ = try std.sys.write_text("$proj_dir/src/lib.rs", "pub fn a() -> u32 { 99 }\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 3
+
+        // Editing Cargo.toml immediately (same second!): MISS -> 4 calls, then HIT -> 4.
+        let _ = try std.sys.write_text("$proj_dir/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.1\"\nedition = \"2021\"\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 4
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 4
+
+        // Different lock flag (`--locked`): distinct cache key -> MISS -> 5 calls, then HIT -> 5.
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, ["--locked"], fc0) == proj_dir
+        assert call_count(count_file) == 5
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, ["--locked"], fc0) == proj_dir
+        assert call_count(count_file) == 5
+
+        // Adding a new test target file: MISS -> 6 calls.
+        let _ = try std.sys.Fs.make_dir_all("$proj_dir/tests")
+        let _ = try std.sys.write_text("$proj_dir/tests/extra.rs", "#[test] fn t() {}\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 6
+
+        // Deleting Cargo.lock: MISS -> 7 calls (and does not cache while Cargo.lock is missing).
+        let _ = try std.sys.Fs.remove("$proj_dir/Cargo.lock")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 7
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 8
+
+        // Restoring Cargo.lock with new content: MISS -> 9, then HIT -> 9.
+        let _ = try std.sys.write_text("$proj_dir/Cargo.lock", "version = 4\n# updated\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 9
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 9
+
+        // Adding .cargo/config.toml: MISS -> 10 calls.
+        let _ = try std.sys.Fs.make_dir_all("$proj_dir/.cargo")
+        let _ = try std.sys.write_text("$proj_dir/.cargo/config.toml", "[env]\nFOO = \"1\"\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 10
+
+        // Adding legacy .cargo/config beside .cargo/config.toml: MISS -> 11 calls, then HIT -> 11.
+        let _ = try std.sys.write_text("$proj_dir/.cargo/config", "[env]\nFOO = \"2\"\n")
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 11
+        assert run_meta_once(cache_dir, project, stub_cargo, tc, [], fc0) == proj_dir
+        assert call_count(count_file) == 11
+    }
+}
+
+test "prune_cache removes oldest-used cache files to stay within budget" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-cprune-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache_dir = "${tmp.path()}/cache"
+        let _ = try std.sys.Fs.make_dir_all(cache_dir)
+        let old_f = "$cache_dir/files-old.json"
+        let new_f = "$cache_dir/files-new.json"
+        let _ = try std.sys.write_text(old_f, std.text.repeat("a", 4000))
+        let _ = try std.sys.write_text(new_f, std.text.repeat("b", 4000))
+        let _ = try std.sys.Fs.set_times(old_f, .At(std.time.Timestamp { ns: 1_000_000_000 }), .At(std.time.Timestamp { ns: 1_000_000_000 }))
+        let _ = try std.sys.Fs.set_times(new_f, .At(std.time.Timestamp { ns: 9_000_000_000 }), .At(std.time.Timestamp { ns: 9_000_000_000 }))
+
+        let pruned = try { prune_cache(cache_dir, 5000)? } catch { _ => { assert false; return } }
+        assert pruned
+        assert !(std.sys.Fs.exists(old_f) ?? true)
+        assert std.sys.Fs.exists(new_f) ?? false
+    }
+}
+
+test "crates_of binary search matches only files inside each crate directory" {
+    provide { std.sys.Host } {
+        let root = "/proj"
+        let files: Vec<kiln.wire.File> = [
+            kiln.wire.File { path: "foo-bar/src/lib.rs", size: 500, pieces: ["aaaa"] }
+            kiln.wire.File { path: "foo/Cargo.toml", size: 50, pieces: ["bbbb"] }
+            kiln.wire.File { path: "foo/src/lib.rs", size: 100, pieces: ["cccc"] }
+            kiln.wire.File { path: "foo_bar/src/lib.rs", size: 900, pieces: ["dddd"] }
+        ]
+        let p_foo = Package { id: "foo 0.1.0", name: "foo", version: "0.1.0", manifest_path: "/proj/foo/Cargo.toml", targets: [] }
+        let p_dash = Package { id: "foo-bar 0.1.0", name: "foo-bar", version: "0.1.0", manifest_path: "/proj/foo-bar/Cargo.toml", targets: [] }
+        let m = Metadata {
+            packages: [p_foo.clone(), p_dash.clone()]
+            workspace_members: ["foo 0.1.0", "foo-bar 0.1.0"]
+            workspace_root: "/proj"
+            target_directory: "/proj/target"
+            resolve: Resolve { nodes: [Node { id: "foo 0.1.0", deps: [] }, Node { id: "foo-bar 0.1.0", deps: [] }] }
+        }
+        let crates = crates_of(m, [p_foo, p_dash], false, root, files)
+        assert crates.len() == 2
+        let foo_size: u64 = 0
+        let dash_size: u64 = 0
+        for c in crates {
+            if c.name == "foo" { foo_size = c.size }
+            if c.name == "foo_bar" { dash_size = c.size }
+        }
+        // foo: (50 + 100) / 5 = 30 (excludes foo-bar and foo_bar); foo-bar: 500 / 5 = 100.
+        assert foo_size == 30
+        assert dash_size == 100
+    }
+}
+
+test "kiln.toml env and extra_inputs include gitignored files, cache hashes, and exclude secrets and target" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-extra-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_dir = "$root/cache"
+        let proj_dir = "$root/proj"
+        make_git_project(proj_dir)
+        let _ = try std.sys.write_text("$proj_dir/.gitignore", "third_party/\ntarget/\n")
+        let _ = try std.sys.write_text(
+            "$proj_dir/kiln.toml"
+            "image = \"ubuntu-24.04\"\nenv = [\"DEMO_BUILD_FORMAT\"]\nextra_inputs = [\"third_party/native-lib/linux-x86_64\", \"third_party/missing-platform\"]\n"
+        )
+        let _ = try std.sys.Fs.make_dir_all("$proj_dir/third_party/native-lib/linux-x86_64")
+        let _ = try std.sys.write_text("$proj_dir/third_party/native-lib/linux-x86_64/libdemo.a", "prebuilt-lib")
+        let _ = try std.sys.write_text("$proj_dir/third_party/native-lib/linux-x86_64/.env", "SECRET=1")
+        let _ = try std.sys.write_text("$proj_dir/third_party/native-lib/linux-x86_64/.env.local", "SECRET=2")
+        let _ = try std.sys.write_text("$proj_dir/third_party/native-lib/linux-x86_64/.ENV", "SECRET=3")
+        let _ = try std.sys.write_text("$proj_dir/third_party/native-lib/linux-x86_64/.Env.prod", "SECRET=4")
+        // Intermediate symlink pointing outside the project must not be traversed by extra_inputs.
+        let outside = "$root/outside"
+        let _ = try std.sys.Fs.make_dir_all(outside)
+        let _ = try std.sys.write_text("$outside/secret.txt", "do-not-read")
+        let _ = try std.sys.Fs.symlink(outside, "$proj_dir/third_party/escape_link")
+        let _ = try std.sys.Fs.make_dir_all("$proj_dir/target")
+        let _ = try std.sys.write_text("$proj_dir/target/ignored.o", "obj")
+
+        let proj = try { find_project(proj_dir)? } catch { _ => { assert false; return } }
+        assert proj.env == ["DEMO_BUILD_FORMAT"]
+        assert proj.extra_inputs == ["third_party/native-lib/linux-x86_64", "third_party/missing-platform"]
+
+        let raw = try { raw_project_paths(proj)? } catch { _ => { assert false; return } }
+        assert raw.contains("third_party/native-lib/linux-x86_64/libdemo.a")
+        assert !raw.contains("third_party/native-lib/linux-x86_64/.env")
+        assert !raw.contains("third_party/native-lib/linux-x86_64/.env.local")
+        assert !raw.contains("third_party/native-lib/linux-x86_64/.ENV")
+        assert !raw.contains("third_party/native-lib/linux-x86_64/.Env.prod")
+
+        // Intermediate symlink parent in extra_inputs must be skipped without reading outside files.
+        let sym_proj = proj.clone()
+        sym_proj.extra_inputs = ["third_party/escape_link/secret.txt"]
+        let sym_raw = try { raw_project_paths(sym_proj)? } catch { _ => { assert false; return } }
+        assert !sym_raw.contains("third_party/escape_link/secret.txt")
+
+        // Cached in FileCache on second run.
+        let future = std.sys.Clock.wall().ns + 10_000_000_000
+        provide { WallClock(future) } {
+            let c1 = FileCache.load(cache_dir, proj_dir)
+            let (f1, wrote1) = try { list_files_cached(proj, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c1)? } catch { _ => { assert false; return } }
+            assert wrote1
+            let found_lib = false
+            for f in f1 { if f.path == "third_party/native-lib/linux-x86_64/libdemo.a" { found_lib = true } }
+            assert found_lib
+
+            let c2 = FileCache.load(cache_dir, proj_dir)
+            let (f2, wrote2) = try { list_files_cached(proj, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c2)? } catch { _ => { assert false; return } }
+            assert !wrote2
+            assert c2.hits == f2.len() && c2.misses == 0
+        }
+
+        // select_env forwards declared vars and rejects forbidden sandbox vars.
+        let env_out = try { kiln.project.select_env(proj.env, [("DEMO_BUILD_FORMAT", "v2"), ("UNLISTED", "no"), ("RUSTFLAGS", "-C debuginfo=1")])? } catch { _ => { assert false; return } }
+        assert env_out == ["DEMO_BUILD_FORMAT=v2", "RUSTFLAGS=-C debuginfo=1"]
+
+        // Invalid kiln.toml extra_inputs (path traversal, .git) or forbidden env (PATH, MBX_*) must be rejected.
+        let _ = try std.sys.write_text("$proj_dir/kiln.toml", "image = \"ubuntu-24.04\"\nextra_inputs = [\"../escape\"]\n")
+        assert (try find_project(proj_dir)).is_err()
+        let _ = try std.sys.write_text("$proj_dir/kiln.toml", "image = \"ubuntu-24.04\"\nextra_inputs = [\".git/config\"]\n")
+        assert (try find_project(proj_dir)).is_err()
+        let _ = try std.sys.write_text("$proj_dir/kiln.toml", "image = \"ubuntu-24.04\"\nextra_inputs = [\"sub/.GIT/HEAD\"]\n")
+        assert (try find_project(proj_dir)).is_err()
+        let _ = try std.sys.write_text("$proj_dir/kiln.toml", "image = \"ubuntu-24.04\"\nenv = [\"PATH\"]\n")
+        assert (try find_project(proj_dir)).is_err()
+        let _ = try std.sys.write_text("$proj_dir/kiln.toml", "image = \"ubuntu-24.04\"\nenv = [\"MBX_CACHE_DIR\"]\n")
+        assert (try find_project(proj_dir)).is_err()
+    }
+}
+
+test "output rewrites cargo JSON artifact paths and strips ANSI in plain_json" {
+    let out = Output { color: false, quiet: false, format: .Json, root: "/workspace/wt2", target_dir: "/workspace/wt2/custom-target" }
+    let raw = "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/words#0.1.0\",\"manifest_path\":\"/src/words/Cargo.toml\",\"target\":{\"kind\":[\"test\"],\"name\":\"folder\",\"src_path\":\"/src/words/tests/folder.rs\"},\"profile\":{\"test\":true},\"filenames\":[\"/target/debug/deps/folder-abc\"],\"executable\":\"/target/debug/deps/folder-abc\"}"
+    let rewritten = out.rewrite_json_line(raw)
+    assert rewritten == "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///workspace/wt2/words#0.1.0\",\"manifest_path\":\"/workspace/wt2/words/Cargo.toml\",\"target\":{\"kind\":[\"test\"],\"name\":\"folder\",\"src_path\":\"/workspace/wt2/words/tests/folder.rs\"},\"profile\":{\"test\":true},\"filenames\":[\"/workspace/wt2/custom-target/debug/deps/folder-abc\"],\"executable\":\"/workspace/wt2/custom-target/debug/deps/folder-abc\"}"
+
+    let ansi_json = "{\"rendered\":\"\\u001b[1m\\u001b[33mwarning\\u001b[0m: in /src/a.rs\"}"
+    assert out.rewrite_json_line(ansi_json) == "{\"rendered\":\"warning: in /workspace/wt2/a.rs\"}"
+
+    // Literal escaped backslash `\\u001b[31m` in JSON stays intact, while `\\\u001b[31m` keeps `\\` and strips the ANSI code.
+    let literal_bs = "{\"rendered\":\"\\\\u001b[31mred\\\\\\u001b[0m\"}"
+    assert plain_json(literal_bs) == "{\"rendered\":\"\\\\u001b[31mred\\\\\"}"
+
+    // Unterminated `\u001b[` never eats past closing quotes or braces.
+    let unterminated = "{\"rendered\":\"\\u001b[\",\"ok\":true}"
+    assert plain_json(unterminated) == unterminated
+}
+
+test "list_files_cached excludes local files and symlinks covered by active [[fetch]], and metadata cache separates targets" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-fetch-excl-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_dir = "$root/cache"
+        let proj_dir = "$root/proj"
+        make_git_project(proj_dir)
+
+        // Create a local fetched dir and a symlinked fetch dest (such as third_party/native-lib/<platform>).
+        let _ = try std.sys.Fs.make_dir_all("$proj_dir/third_party/vt_dir/lib")
+        let _ = try std.sys.write_text("$proj_dir/third_party/vt_dir/lib/libvt.a", "huge-local-archive")
+        let _ = try std.sys.Fs.make_dir_all("$root/external-cache")
+        let _ = try std.sys.write_text("$root/external-cache/lib.a", "cached")
+        let _ = try std.sys.Fs.symlink("$root/external-cache", "$proj_dir/third_party/vt_link")
+        let _ = try std.sys.write_text("$proj_dir/third_party/keep.txt", "keep-me")
+
+        let s1 = std.text.repeat("a", 64)
+        let s2 = std.text.repeat("b", 64)
+        let fetches: Vec<kiln.wire.Fetch> = [
+            kiln.wire.Fetch { url: "https://example.com/dir.tar.gz", sha256: s1, dest: "third_party/vt_dir" }
+            kiln.wire.Fetch { url: "https://example.com/link.tar.gz", sha256: s2, dest: "third_party/vt_link" }
+        ]
+        let project = kiln.project.Project { root: proj_dir.clone(), image: "ubuntu-24.04", inputs: ["."], extra_inputs: ["third_party/vt_dir", "third_party/vt_link"] }
+        let raw = try { raw_project_paths(project)? } catch { _ => { assert false; return } }
+        let fc = FileCache.load(cache_dir, proj_dir)
+        let (files, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut fc, fetches)? } catch { _ => { assert false; return } }
+        let paths: Vec<str> = []
+        for f in files { paths.push(f.path.clone()) }
+        assert paths.contains("third_party/keep.txt")
+        assert !paths.contains("third_party/vt_dir/lib/libvt.a")
+        assert !paths.contains("third_party/vt_link")
+
+        // Metadata cache passes effective --filter-platform and separates distinct targets.
+        let platform_log = "$root/platforms"
+        let stub_cargo = "$root/stub-cargo"
+        let meta_json = "{\"packages\":[{\"id\":\"demo 0.1.0\",\"name\":\"demo\",\"version\":\"0.1.0\",\"manifest_path\":\"$proj_dir/Cargo.toml\",\"targets\":[{\"kind\":[\"lib\"],\"name\":\"demo\",\"src_path\":\"$proj_dir/src/lib.rs\"}]}],\"workspace_members\":[\"demo 0.1.0\"],\"workspace_default_members\":[\"demo 0.1.0\"],\"workspace_root\":\"$proj_dir\",\"target_directory\":\"$proj_dir/target\",\"resolve\":{\"nodes\":[{\"id\":\"demo 0.1.0\",\"deps\":[]}]}}"
+        let _ = try std.sys.write_text(stub_cargo, "#!/bin/sh\necho \"$$*\" >>\"$platform_log\"\nprintf '%s' '$meta_json'\n")
+        chmod(stub_cargo, "+x")
+        let tc = Toolchain { rust: "1.100.0", host: "aarch64-apple-darwin" }
+        let _ = try { read_metadata_cached(cache_dir, project, raw, stub_cargo, proj_dir, tc, [], .None, "", fc, "aarch64-apple-darwin", fetches)? } catch { _ => { assert false; return } }
+        let _ = try { read_metadata_cached(cache_dir, project, raw, stub_cargo, proj_dir, tc, [], .None, "", fc, "x86_64-unknown-linux-gnu", fetches)? } catch { _ => { assert false; return } }
+        // Repeat linux target -> cache hit (still 2 calls total).
+        let _ = try { read_metadata_cached(cache_dir, project, raw, stub_cargo, proj_dir, tc, [], .None, "", fc, "x86_64-unknown-linux-gnu", fetches)? } catch { _ => { assert false; return } }
+        let logged = ((try std.sys.Fs.read_text(platform_log)).ok() ?? "").trim().lines()
+        assert logged.len() == 2
+        assert logged[0].contains("--filter-platform aarch64-apple-darwin")
+        assert logged[1].contains("--filter-platform x86_64-unknown-linux-gnu")
+    }
+}

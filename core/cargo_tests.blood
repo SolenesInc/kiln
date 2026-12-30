@@ -1,0 +1,98 @@
+namespace kiln.cargo
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+test "arguments go to the worker, to the program, or to neither" {
+    let run = parse(words("run -q --release -p tool --bin=tool one --release"))?
+    assert worker_args(run) == words("build -q --release -p tool --bin=tool")
+    assert run.program == words("one --release")
+    assert run.profile == "release"
+
+    let tests = parse(words("t -ptool --test runs name -j4 --no-fail-fast -- --nocapture"))?
+    assert worker_args(tests) == words("test --no-run -ptool --test runs")
+    assert tests.program == words("name --nocapture")
+    assert tests.choices == words("-ptool")
+    assert tests.no_fail_fast && tests.picks
+
+    let lint = parse(words("clippy --all-targets --locked -- -D warnings"))?
+    assert lint.lock == words("--locked")
+    assert lint.program == words("-D warnings")
+    assert worker_args(lint) == words("clippy --all-targets -- -D warnings")
+}
+
+test "message-format, target-dir, and manifest-path parse cleanly without changing worker args" {
+    let j = parse(words("test --message-format=json --color=never --tests --no-run"))?
+    assert j.message_format == .Json
+    assert j.color == "never"
+    assert j.no_run && j.picks
+    assert worker_args(j) == words("test --no-run --tests")
+
+    let j2 = parse(words("build --message-format json-render-diagnostics --target-dir /tmp/out --manifest-path=rust/Cargo.toml"))?
+    assert j2.message_format == .JsonRenderDiagnostics
+    assert j2.target_dir == .Some("/tmp/out")
+    assert j2.manifest_path == .Some("rust/Cargo.toml")
+    assert worker_args(j2) == words("build")
+
+    let sh = parse(words("check --message-format short --target-dir=out --manifest-path Cargo.toml"))?
+    assert sh.message_format == .Short
+    assert sh.target_dir == .Some("out")
+    assert sh.manifest_path == .Some("Cargo.toml")
+    assert worker_args(sh) == words("check")
+
+    let hm = parse(words("build --message-format=human"))?
+    assert hm.message_format == .Human
+}
+
+test "supported --target triples parse cleanly without duplicating --target in worker args" {
+    let b1 = parse(words("build --release --target x86_64-unknown-linux-gnu --bin demo"))?
+    assert b1.kind == .Build
+    assert b1.profile == "release"
+    assert b1.target == .Some("x86_64-unknown-linux-gnu")
+    assert worker_args(b1) == words("build --release --bin demo")
+
+    let b2 = parse(words("check --target=aarch64-apple-darwin -p words"))?
+    assert b2.kind == .Check
+    assert b2.target == .Some("aarch64-apple-darwin")
+    assert worker_args(b2) == words("check -p words")
+
+    let b3 = parse(words("clippy --target x86_64-unknown-linux-gnu -- -D warnings"))?
+    assert b3.kind == .Clippy
+    assert b3.target == .Some("x86_64-unknown-linux-gnu")
+    assert worker_args(b3) == words("clippy -- -D warnings")
+
+    // Duplicate --target falls back to local cargo.
+    assert (try parse(words("build --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin"))).is_err()
+}
+
+test "what kiln does not know stays local" {
+    for line in ["", "metadata", "build --target wasm32-wasip1", "build --target=", "build --message-format=json-diagnostic-short", "test --doc", "+nightly build", "build x", "clippy --fix"] {
+        assert (try parse(words(line))).is_err()
+    }
+    // Silent passthrough keeps an empty reason; unsupported flags explain why.
+    match try parse(words("metadata")) {
+        .Err(Unhandled { why }) => assert why.is_empty()
+        .Ok(_) => assert false
+    }
+    match try parse(words("test --doc")) {
+        .Err(Unhandled { why }) => assert why == "Local Cargo runs doc tests"
+        .Ok(_) => assert false
+    }
+    match try parse(words("build --target wasm32-wasip1")) {
+        .Err(Unhandled { why }) => assert why == "kiln does not support target wasm32-wasip1"
+        .Ok(_) => assert false
+    }
+}
+
+test "display_options extracts quiet and color even when another flag is unsupported, and stops at --" {
+    assert display_options(words("build -q --unknown-flag")) == (true, "auto")
+    assert display_options(words("test --doc --quiet --color=always")) == (true, "always")
+    assert display_options(words("build --color never --unknown")) == (false, "never")
+    assert display_options(words("test -- -q --color=always")) == (false, "auto")
+    assert display_options(words("run --bin -q")) == (false, "auto")
+    assert display_options(words("run app -q --color=always")) == (false, "auto")
+    assert display_options(words("metadata -q")) == (false, "auto")
+}

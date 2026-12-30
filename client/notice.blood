@@ -1,0 +1,56 @@
+namespace kiln.client
+
+/// Normalizes a server URL for notice marker hashing (trim whitespace and trailing slashes).
+fn normalize_notice_server(server: str) -> str {
+    let s = server.trim()
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// Deterministic marker file path under `KILN_HOME/notices/` for one `(server, release)` pair.
+pub fn notice_marker_path(folder: str, server: str, release: kiln.version.Stable) -> str {
+    let key = kiln.wire.sum(std.bytes.of_str("kiln notice 1\n${normalize_notice_server(server)}\n${release.text()}"))
+    "$folder/notices/$key"
+}
+
+/// Returns true iff this Cargo output channel is eligible for an advisory update reminder:
+/// interactive stderr, non-quiet, and normal human message format.
+pub fn is_notice_eligible_output(out: Output) -> bool {
+    out.interactive && !out.quiet && out.format == .Human
+}
+
+/// Atomically claims the one-time notice marker for `(server, release)` via `CreateNew` (`O_CREAT | O_EXCL`).
+/// Returns `true` only for the single process that creates the marker; returns `false` if already
+/// claimed or if `KILN_HOME` cannot be written (skipping the reminder without failing the build).
+fn claim_notice_marker(folder: str, server: str, release: kiln.version.Stable) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("$folder/notices")?
+        let path = notice_marker_path(folder, server, release)
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Advises an older release client at most once per `(server, release)` on the first eligible
+/// interactive human Cargo reply. Returns `true` if the reminder was emitted. Never fails the build.
+pub fn notice_once_with(
+    m: Machine
+    server_version: str
+    out: Output
+    local_version: str
+    updater_available: bool
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !is_notice_eligible_output(out) { return false }
+    let .Some(release) = kiln.version.newer_server_release(local_version, server_version, updater_available) else { return false }
+    if !claim_notice_marker(m.folder, m.server, release) { return false }
+    out.kiln(kiln.version.cargo_advice(release))
+    true
+}
+
+/// Production entry point using this binary's compiled version and updater availability.
+pub fn notice_once(m: Machine, version: str, out: Output) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = notice_once_with(m, version, out, kiln.version.current(), kiln.version.UPDATER_AVAILABLE)
+}

@@ -1,0 +1,509 @@
+namespace kiln.update
+
+/// 64 MiB: tripwire well above real compressed release archives (measured on 30 December 2026:
+/// Linux x86_64 archive is ~5.0 MB, macOS arm64 archive is ~4.5 MB; >12x headroom).
+pub const MAX_ARCHIVE_COMPRESSED_BYTES: u64 = 67_108_864
+
+/// 128 MiB: tripwire well above real uncompressed release tar streams (measured on 30 December 2026:
+/// Linux x86_64 tar is ~10.4 MB, macOS arm64 tar is ~9.0 MB; >12x headroom).
+pub const MAX_ARCHIVE_TAR_BYTES: u64 = 134_217_728
+
+/// 64 KiB: tripwire well above real `SHA256SUMS` files (measured: 2 lines, ~180 bytes).
+pub const MAX_SUMS_BYTES: u64 = 65_536
+
+/// 4 KiB: tripwire well above real `release.json` manifests (measured: 48-49 bytes).
+pub const MAX_MANIFEST_BYTES: u64 = 4_096
+
+/// 30 s: tripwire set >60x past the slowest measured cold first launch of a newly written,
+/// never-run binary (measured on 30 December 2026 on an
+/// arm64 Mac with macOS 26.5.2, 10 cores, stripped 9.2 MB kiln, 10 distinct-CDHash binaries each:
+/// idle 281-469 ms [median 360 ms; warm 8-10 ms], all 10 cores busy at 0.0% idle CPU
+/// 250-379 ms [median 262 ms; warm 4-6 ms]).
+pub const PROBE_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// One required member in every kiln release archive.
+@derive(Eq, Show)
+pub struct RequiredMember {
+    pub path: str
+    pub mode: u32
+}
+
+/// Verified member record written into `<prefix>/meta/<digest>.json` for offline rollback integrity.
+@derive(std.Json, Eq, Show)
+pub struct VerifiedMember {
+    pub path: str
+    pub mode: u32
+    pub sha256: str
+}
+
+/// Core members required in every kiln release archive regardless of platform or release layout.
+/// Additional regular files with clean relative paths and mode 0644 or 0755 are accepted so an
+/// installed client can update to later releases that add files (such as platform image helpers).
+pub fn required_members() -> Vec<RequiredMember> {
+    [
+        RequiredMember { path: "LICENSE", mode: 420 }
+        RequiredMember { path: "THIRD-PARTY-NOTICES.md", mode: 420 }
+        RequiredMember { path: "bin/cargo", mode: 493 }
+        RequiredMember { path: "bin/kiln", mode: 493 }
+        RequiredMember { path: "release.json", mode: 420 }
+    ]
+}
+
+fn is_lower_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_safe_asset_basename(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == 127 || b == '/' || b == '\\' { return false }
+    }
+    name != "." && name != ".."
+}
+
+/// Strictly parses `SHA256SUMS` (`<64-lower-hex>  <basename>` per line), rejecting malformed lines,
+/// uppercase digests, path separators, blank lines, duplicate asset entries, and missing entries.
+pub fn parse_sums(raw: [u8], asset_name: str) -> str fails { UpdateError } {
+    if raw.is_empty() { fail UpdateError { why: "Checksum file SHA256SUMS is empty" } }
+    if raw.len() > MAX_SUMS_BYTES { fail UpdateError { why: "Checksum file SHA256SUMS is too large" } }
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        _ => fail UpdateError { why: "Checksum file SHA256SUMS is not valid UTF-8" }
+    }
+    let body = if text.ends_with("\r\n") {
+        text[0..text.len() - 2].clone()
+    } else if text.ends_with("\n") {
+        text[0..text.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+    if body.is_empty() { fail UpdateError { why: "Checksum file SHA256SUMS is empty" } }
+
+    let seen: Set<str> = Set.new()
+    let found: Option<str> = .None
+    for raw_line in body.split("\n") {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1] } else { raw_line }
+        // Exact format: 64 lowercase hex + two ASCII spaces + basename.
+        if line.len() < 67 {
+            fail UpdateError { why: "Malformed line in SHA256SUMS" }
+        }
+        let digest = line[0..64].clone()
+        if !is_lower_hex64(digest) {
+            fail UpdateError { why: "Malformed SHA-256 digest in SHA256SUMS" }
+        }
+        if line.byte(64) != ' ' || line.byte(65) != ' ' {
+            fail UpdateError { why: "Malformed separator in SHA256SUMS" }
+        }
+        let name = line[66..line.len()].clone()
+        if !is_safe_asset_basename(name) {
+            fail UpdateError { why: "Malformed filename in SHA256SUMS" }
+        }
+        if seen.contains(name) {
+            fail UpdateError { why: "Duplicate checksum entry for $name in SHA256SUMS" }
+        }
+        let _ = seen.insert(name.clone())
+        if name == asset_name {
+            found = .Some(digest)
+        }
+    }
+    let .Some(expected) = found else {
+        fail UpdateError { why: "Missing checksum entry for $asset_name in SHA256SUMS" }
+    }
+    expected
+}
+
+/// Decompresses a `.tar.gz` file into `tar_path` in pure Blood under strict compressed and
+/// decompressed size tripwires.
+pub fn decompress_gzip_file(gz_path: str, tar_path: str) needs { std.sys.Fs } fails { UpdateError } {
+    let st = try { std.sys.Fs.stat(gz_path)? } catch {
+        _ => fail UpdateError { why: "Could not inspect downloaded archive" }
+    }
+    if st.len == 0 { fail UpdateError { why: "Archive is empty" } }
+    if st.len > MAX_ARCHIVE_COMPRESSED_BYTES {
+        fail UpdateError { why: "Archive exceeds maximum allowed compressed size" }
+    }
+    let compressed = try { std.sys.Fs.read(gz_path)? } catch {
+        _ => fail UpdateError { why: "Could not read downloaded archive" }
+    }
+    let tar_bytes = try { std.compress.gzip.decompress(compressed, MAX_ARCHIVE_TAR_BYTES)? } catch {
+        _ => fail UpdateError { why: "Archive is corrupted or not a valid gzip stream" }
+    }
+    if tar_bytes.is_empty() {
+        fail UpdateError { why: "Decompressed archive is empty" }
+    }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tar_path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, tar_bytes)?
+    } catch {
+        _ => fail UpdateError { why: "Could not write decompressed archive to staging directory" }
+    }
+}
+
+struct PlannedMember {
+    path: str
+    mode: u32
+    offset: u64
+    size: u64
+}
+
+pub fn check_clean_member_path(path: str) fails { UpdateError } {
+    if path.is_empty() || path.contains("\\") {
+        fail UpdateError { why: "Archive contains an invalid member path" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 {
+            fail UpdateError { why: "Archive contains an invalid member path" }
+        }
+    }
+    if path.starts_with("/") || path.starts_with("./") || path.ends_with("/") {
+        fail UpdateError { why: "Archive contains a disallowed member path ($path)" }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with("._") {
+            fail UpdateError { why: "Archive contains a disallowed member path ($path)" }
+        }
+    }
+}
+
+/// Refuses any member set where one member's path is a parent folder of another member
+/// (e.g., `foo` alongside `foo/bar` in either order).
+pub fn check_no_parent_conflicts(paths: Vec<str>) fails { UpdateError } {
+    let parent_dirs: Set<str> = Set.new()
+    for path in paths {
+        let segs = path.split("/")
+        if segs.len() > 1 {
+            let prefix = segs[0].clone()
+            let _ = parent_dirs.insert(prefix.clone())
+            let i: u64 = 1
+            while i + 1 < segs.len() {
+                prefix.push("/")
+                prefix.push(segs[i])
+                let _ = parent_dirs.insert(prefix.clone())
+                i += 1
+            }
+        }
+    }
+    for path in paths {
+        if parent_dirs.contains(path) {
+            fail UpdateError { why: "Archive member $path conflicts with a parent directory of another member" }
+        }
+    }
+}
+
+/// Validates an uncompressed `.tar` archive strictly through `kiln.archive.walk_tar_with_offsets`:
+/// requires the core members (`bin/kiln`, `bin/cargo` at 0755; `LICENSE`, `THIRD-PARTY-NOTICES.md`,
+/// `release.json` at 0644) and accepts any additional regular files with clean relative paths and
+/// mode 0644 or 0755. Rejects links, directories, duplicates, parent-folder collisions, traversal,
+/// special bits, AppleDouble files, and missing required members before writing any file. Creates
+/// parent folders as needed and extracts each validated regular-file byte range with exact modes.
+pub fn validate_and_extract_tar(
+    tar_path: str
+    out_dir: str
+) -> Vec<VerifiedMember> needs { std.sys.Fs } fails { UpdateError } {
+    let req_list = required_members()
+    let req_map: Map<str, u32> = Map.new()
+    for m in req_list { req_map.insert(m.path.clone(), m.mode) }
+
+    let seen: Set<str> = Set.new()
+    let planned: Vec<PlannedMember> = []
+    let planned_paths: Vec<str> = []
+
+    try {
+        kiln.archive.walk_tar_with_offsets(tar_path, { entry, offset =>
+            check_clean_member_path(entry.path)?
+            let is_reg = entry.typeflag == '0' || entry.typeflag == 0
+            if !is_reg {
+                fail UpdateError { why: "Archive contains non-regular member (${entry.path})" }
+            }
+            if !entry.link.is_empty() {
+                fail UpdateError { why: "Archive member ${entry.path} unexpectedly carries a link target" }
+            }
+            if seen.contains(entry.path) {
+                fail UpdateError { why: "Archive contains duplicate member (${entry.path})" }
+            }
+            // Reject setuid/setgid/sticky bits and any unexpected file-type bits.
+            // Allow only plain permission bits or S_IFREG (0o100000 = 32768).
+            let perm = entry.mode & 4095
+            let high = entry.mode - perm
+            if high != 0 && high != 32768 {
+                fail UpdateError { why: "Archive member ${entry.path} has unexpected permissions" }
+            }
+            let mode_u32: u32 = match req_map.lookup(entry.path) {
+                .Some(want_mode) => {
+                    if perm != want_mode.to_u64() {
+                        fail UpdateError { why: "Archive member ${entry.path} has unexpected permissions" }
+                    }
+                    want_mode
+                }
+                .None => {
+                    if perm != 420 && perm != 493 {
+                        fail UpdateError { why: "Archive member ${entry.path} has unexpected permissions" }
+                    }
+                    perm.to_u32()
+                }
+            }
+            let _ = seen.insert(entry.path.clone())
+            planned_paths.push(entry.path.clone())
+            planned.push(PlannedMember { path: entry.path.clone(), mode: mode_u32, offset, size: entry.size })
+        })?
+    } catch {
+        UpdateError { why } => fail UpdateError { why }
+        kiln.wire.Refused { why } => fail UpdateError { why: "Archive failed tar inspection ($why)" }
+        std.sys.IoError { .. } => fail UpdateError { why: "Could not read tar archive during inspection" }
+    }
+
+    // Verify every required member was present.
+    for m in req_list {
+        if !seen.contains(m.path) {
+            fail UpdateError { why: "Archive is missing required file (${m.path})" }
+        }
+    }
+
+    // Refuse any member whose path is a parent folder of another member.
+    check_no_parent_conflicts(planned_paths)?
+
+    // Ensure required payload files are non-empty before writing anything to disk.
+    for p in planned {
+        if req_map.contains(p.path) && p.size == 0 {
+            fail UpdateError { why: "Archive member ${p.path} is empty" }
+        }
+    }
+
+    // Create out_dir and every parent directory needed by the validated member paths.
+    let created_dirs: Set<str> = Set.new()
+    try {
+        std.sys.Fs.create_dir_mode(out_dir, 493)?
+        for p in planned {
+            let segs = p.path.split("/")
+            if segs.len() > 1 {
+                let rel = ""
+                let i: u64 = 0
+                while i + 1 < segs.len() {
+                    if !rel.is_empty() { rel.push("/") }
+                    rel.push(segs[i])
+                    if !created_dirs.contains(rel) {
+                        std.sys.Fs.create_dir_mode("$out_dir/$rel", 493)?
+                        let _ = created_dirs.insert(rel.clone())
+                    }
+                    i += 1
+                }
+            }
+        }
+    } catch {
+        _ => fail UpdateError { why: "Could not create staged release directories" }
+    }
+
+    let verified: Vec<VerifiedMember> = []
+    let tar_fd = try { std.sys.Fs.open(tar_path, .Read)? } catch {
+        _ => fail UpdateError { why: "Could not open staged tar archive for extraction" }
+    }
+    defer std.sys.Fs.close_quiet(move tar_fd)
+
+    let buf = std.bytes.Bytes.new()
+    for p in planned {
+        let dest = "$out_dir/${p.path}"
+        let sum = std.crypto.Sha256.new()
+        try {
+            let out_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, p.mode)?
+            defer std.sys.Fs.close_quiet(move out_fd)
+            let copied: u64 = 0
+            while copied < p.size {
+                buf.clear()
+                let chunk = std.num.min(262_144, p.size - copied)
+                let n = std.sys.Fs.read_at(tar_fd, p.offset + copied, chunk, mut buf)?
+                if n == 0 { fail UpdateError { why: "Tar archive ended unexpectedly while extracting ${p.path}" } }
+                sum.update(buf)
+                std.sys.Fs.write_all(out_fd, buf)?
+                copied += n
+            }
+            // Enforce exact POSIX mode regardless of process umask.
+            std.sys.set_file_mode(out_fd, p.mode)?
+        } catch {
+            UpdateError { why } => fail UpdateError { why }
+            _ => fail UpdateError { why: "Could not extract ${p.path} into staging directory" }
+        }
+        verified.push(VerifiedMember {
+            path: p.path.clone()
+            mode: p.mode
+            sha256: std.enc.hex_32(sum.finish())
+        })
+    }
+
+    verified
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseManifest {
+    pub version: str
+    pub os: str
+    pub arch: str
+}
+
+/// Validates `release.json`: requires valid `version`, `os`, and `arch` matching the host platform
+/// (and `expected_version` when supplied), ignores unknown keys for forward compatibility, and
+/// refuses duplicate keys.
+pub fn parse_manifest(raw: [u8], platform: Platform, expected_version: Option<str>) -> ReleaseManifest fails { UpdateError } {
+    if raw.is_empty() || raw.len() > MAX_MANIFEST_BYTES {
+        fail UpdateError { why: "release.json is missing or invalid" }
+    }
+    let cursor = std.json.Cursor.new(raw)
+    let kind = try { cursor.kind()? } catch {
+        _ => fail UpdateError { why: "release.json is not valid JSON" }
+    }
+    if kind != .Object {
+        fail UpdateError { why: "release.json must be a JSON object" }
+    }
+    let seen: Set<str> = Set.new()
+    try {
+        while cursor.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if seen.contains(k) {
+                fail UpdateError { why: "release.json contains duplicate field '${kiln.cli.safe_text(k)}'" }
+            }
+            let _ = seen.insert(k)
+        }
+    } catch {
+        UpdateError { why } => fail UpdateError { why }
+        _ => fail UpdateError { why: "release.json is not a valid JSON object" }
+    }
+    if !seen.contains("version") || !seen.contains("os") || !seen.contains("arch") {
+        fail UpdateError { why: "release.json must contain version, os, and arch" }
+    }
+
+    let m = try { std.json.decode_bytes<ReleaseManifest>(raw)? } catch {
+        _ => fail UpdateError { why: "release.json is invalid or has non-string required fields" }
+    }
+    let .Some(stable) = kiln.version.parse_stable(m.version) else {
+        fail UpdateError { why: "release.json version '${kiln.cli.safe_text(m.version)}' is not a valid stable version" }
+    }
+    if m.os != platform.os_name() || m.arch != platform.arch_name() {
+        fail UpdateError { why: "Archive is for ${kiln.cli.safe_text(m.os)}/${kiln.cli.safe_text(m.arch)}, expected ${platform.os_name()}/${platform.arch_name()}" }
+    }
+    if expected_version is .Some(want) {
+        if stable.text() != want {
+            fail UpdateError { why: "Archive manifest version ${stable.text()} does not match expected version $want" }
+        }
+    }
+    m
+}
+
+/// Checks on macOS whether `path` carries `com.apple.quarantine`.
+fn has_macos_quarantine(path: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/xattr")
+    c.args = ["-p", "com.apple.quarantine", path.clone()]
+    c.cwd = "/"
+    c.env = .Some(["PATH=/usr/bin:/bin"])
+    let res = (try std.sys.Process.run_status(c)).ok()
+    match res {
+        .Some(out) => out.status == .Code { code: 0 }
+        .None => false
+    }
+}
+
+fn format_macos_quarantine_hint(source_file_hint: Option<str>, reason: str) -> str {
+    match source_file_hint {
+        .Some(src) =>
+            "$reason. Clear quarantine with: xattr -d com.apple.quarantine '${kiln.cli.safe_text(src)}', then run kiln update again"
+        .None =>
+            "$reason. Download the release archive, clear quarantine on it with xattr -d com.apple.quarantine, and run kiln update --from file:///..."
+    }
+}
+
+/// Formats a startup probe timeout error. Only attributes the timeout to macOS Gatekeeper
+/// quarantine when the staged binary actually carries `com.apple.quarantine`, so a slow Mac
+/// is never misled.
+pub fn format_probe_timeout(platform: Platform, has_quarantine: bool, source_file_hint: Option<str>) -> str {
+    if platform == .MacosArm64 && has_quarantine {
+        return format_macos_quarantine_hint(source_file_hint, "Staged kiln binary carries macOS quarantine and timed out on launch")
+    }
+    "Staged kiln binary timed out during startup verification"
+}
+
+/// Executes `<release_dir>/bin/kiln --version` in a clean environment before activation to prove
+/// the staged binary runs on this host's CPU, libc floor, and OS policy and reports the exact
+/// expected release version without touching `KILN_HOME`.
+pub fn probe_staged_binary(
+    release_dir: str
+    expected_version: str
+    platform: Platform
+    stage_dir: str
+    source_file_hint: Option<str>
+) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let bin = "$release_dir/bin/kiln"
+    let probe_home = "$stage_dir/probe-home"
+    let _ = remove_tree_if_present(probe_home)
+
+    let c = std.sys.command(bin)
+    c.args = ["--version"]
+    c.cwd = "/"
+    c.env = .Some([
+        "PATH=/usr/bin:/bin"
+        "KILN_HOME=$probe_home"
+    ])
+    c.timeout_ns = PROBE_TIMEOUT_NS
+
+    let out = try { std.sys.Process.run_status(c)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            let quarantined = platform == .MacosArm64 && has_macos_quarantine(bin)
+            fail UpdateError { why: format_probe_timeout(platform, quarantined, source_file_hint) }
+        }
+        std.sys.IoError { kind: .Other { code }, .. } => {
+            // ENOEXEC (8 on Linux and macOS) or EBADARCH (86 on macOS).
+            if code == 8 || code == 86 {
+                fail UpdateError { why: "Staged kiln binary cannot run on this CPU architecture" }
+            }
+            fail UpdateError { why: "Staged kiln binary could not be executed (error $code)" }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail UpdateError { why: "Staged kiln binary could not be executed ($kind)" }
+        }
+    }
+
+    if out.timed_out {
+        let quarantined = platform == .MacosArm64 && has_macos_quarantine(bin)
+        fail UpdateError { why: format_probe_timeout(platform, quarantined, source_file_hint) }
+    }
+
+    let ok_exit = out.status == .Code { code: 0 }
+    if !ok_exit {
+        let err_clean = kiln.cli.safe_text(out.stderr.trim())
+        if platform == .LinuxX86_64 && (err_clean.contains("GLIBC_") || err_clean.contains("libc.so") || err_clean.contains("libm.so")) {
+            fail UpdateError { why: "Staged kiln binary cannot run on this Linux system (requires glibc 2.38 or newer)" }
+        }
+        if err_clean.contains("Exec format error") || err_clean.contains("Bad CPU type") || err_clean.contains("cannot execute binary file") {
+            fail UpdateError { why: "Staged kiln binary cannot run on this CPU architecture" }
+        }
+        if platform == .MacosArm64 && has_macos_quarantine(bin) {
+            fail UpdateError {
+                why: format_macos_quarantine_hint(source_file_hint, "Staged kiln binary carries macOS quarantine and was blocked")
+            }
+        }
+        if out.status is .Signal { number } {
+            if platform == .MacosArm64 && number == 9 {
+                fail UpdateError { why: "Staged kiln binary was killed by macOS code signing (signal 9)" }
+            }
+            fail UpdateError { why: "Staged kiln binary crashed during verification (signal $number)" }
+        }
+        if err_clean.is_empty() {
+            fail UpdateError { why: "Staged kiln binary failed startup verification" }
+        }
+        fail UpdateError { why: "Staged kiln binary failed startup verification ($err_clean)" }
+    }
+
+    let got = out.stdout.trim()
+    let want = "kiln $expected_version"
+    if got != want {
+        fail UpdateError { why: "Staged kiln binary reported '${kiln.cli.safe_text(got)}', expected '$want'" }
+    }
+    if (try std.sys.Fs.exists(probe_home)).ok() ?? false {
+        fail UpdateError { why: "Staged kiln --version unexpectedly wrote to KILN_HOME" }
+    }
+}

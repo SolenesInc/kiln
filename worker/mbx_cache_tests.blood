@@ -1,0 +1,184 @@
+namespace kiln.worker
+
+fn encode_test_manifest_bin(task_hex: str, preds: Vec<MbxPrediction>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("MBXM")
+    out.push_byte(1)
+    out.push_byte(1)
+    let .Some(tb) = mbx_decode_hex32(task_hex) else { return [] }
+    out.push_bytes(tb)
+    out.push_u32_le(preds.len().to_u32())
+    for p in preds {
+        let inv_alg: u8 = if p.invocation.algorithm == "blake3" { 0 } else { 1 }
+        let .Some(ih) = mbx_decode_hex32(p.invocation.hash) else { return [] }
+        out.push_byte(inv_alg)
+        out.push_bytes(ih)
+        out.push_u64_le(p.invocation.size)
+        let act_alg: u8 = if p.action.algorithm == "blake3" { 0 } else { 1 }
+        let .Some(ah) = mbx_decode_hex32(p.action.hash) else { return [] }
+        out.push_byte(act_alg)
+        out.push_bytes(ah)
+        out.push_u64_le(p.action.size)
+        out.push_u16_le(p.adapter.len().to_u16())
+        out.push_str(p.adapter)
+        out.push_u32_le(p.payload.len().to_u32())
+        out.push_str(p.payload)
+    }
+    let sum = std.hash.blake3(out.view_of())
+    out.push_bytes(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn resp_bytes(resp: http.Response) -> Vec<u8> {
+    match resp.body {
+        .Bytes(b) => b.clone()
+        .Text(t) => std.bytes.of_str(t)
+        _ => []
+    }
+}
+
+test "decode_task_manifest_bin round-trips valid MBXM and rejects corrupt checksum or wrong task" {
+    let task = blake3_hex(std.bytes.of_str("workspace-task-1"))
+    let inv = MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("inv-1")), size: 123 }
+    let act = MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("act-1")), size: 456 }
+    let pred = MbxPrediction { action: act, adapter: "rustc", invocation: inv, payload: "{\"v\":5}" }
+    let bin = encode_test_manifest_bin(task, [pred.clone()])
+    let .Some(decoded) = decode_task_manifest_bin(task, bin) else { assert false; return }
+    assert decoded.len() == 1 && decoded[0] == pred
+
+    // Wrong task rejected.
+    let other_task = blake3_hex(std.bytes.of_str("other-task"))
+    assert decode_task_manifest_bin(other_task, bin) is .None
+
+    // Corrupted checksum rejected.
+    let bad = bin.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+    assert decode_task_manifest_bin(task, bad) is .None
+}
+
+test "mbx cache endpoints serve manifest, action-result batch, and zstd blob pack from local mbx store" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-mbx-cache-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let mbx = tmp.path()
+
+        // 1. Store a CAS blob (>256B so zstd triggers).
+        let blob_raw = std.bytes.of_str("compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated-compiled-rlib-bytes-repeated")
+        let blob_hash = blake3_hex(blob_raw)
+        let blob_dir = "$mbx/actions/cas/v1/blake3/${blob_hash[0..2]}"
+        std.sys.Fs.make_dir_all(blob_dir)?
+        std.sys.Fs.write("$blob_dir/${blob_hash}-${blob_raw.len()}", blob_raw)?
+
+        // 2. Store an action result JSON.
+        let act_hash = blake3_hex(std.bytes.of_str("action-descriptor-1"))
+        let act_size: u64 = 128
+        let act_json = "{\"action\":{\"algorithm\":\"blake3\",\"hash\":\"$act_hash\",\"size\":$act_size},\"version\":1}"
+        let act_dir = "$mbx/actions/action-results/v1/blake3/${act_hash[0..2]}"
+        std.sys.Fs.make_dir_all(act_dir)?
+        std.sys.write_text("$act_dir/${act_hash}-${act_size}.json", act_json)?
+
+        // 3. Store a local binary task manifest.
+        let task = blake3_hex(std.bytes.of_str("lockfile-task-1"))
+        let pred = MbxPrediction {
+            action: MbxDigest { algorithm: "blake3", hash: act_hash.clone(), size: act_size }
+            adapter: "rustc"
+            invocation: MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("inv-a")), size: 42 }
+            payload: "{\"k\":1}"
+        }
+        let tm_dir = "$mbx/actions/task-manifests/v1"
+        std.sys.Fs.make_dir_all(tm_dir)?
+        std.sys.Fs.write("$tm_dir/${task}.bin", encode_test_manifest_bin(task, [pred.clone()]))?
+
+        // Manifest lookup by generation 2 selector digest succeeds with strong ETag.
+        let gen2 = mbx_generation_task_identity(task, 2)
+        let (sel_hash, sel_size) = mbx_manifest_selector(gen2)
+        let m_resp = mbx_serve_manifest(mbx, "blake3", sel_hash, sel_size, false)
+        assert m_resp.status == 200 && m_resp.headers.contains("ETag: \"")
+        let decoded_m = std.json.decode_bytes<MbxManifest>(resp_bytes(m_resp))?
+        assert decoded_m.version == 1 && decoded_m.task == gen2 && decoded_m.predictions.len() == 1
+
+        // Action result batch returns existing result and skips missing one.
+        let missing_hash = blake3_hex(std.bytes.of_str("missing-action"))
+        let batch_req = std.bytes.of_str(std.json.encode(MbxDigestList {
+            digests: [
+                MbxDigest { algorithm: "blake3", hash: act_hash.clone(), size: act_size }
+                MbxDigest { algorithm: "blake3", hash: missing_hash, size: 99 }
+            ]
+        }))
+        let b_resp = mbx_serve_action_results_batch(mbx, batch_req, false)
+        assert b_resp.status == 200
+        let batch_body = std.text.from_utf8(resp_bytes(b_resp))?
+        assert batch_body.contains(act_hash)
+
+        // Blob pack returns MBXPACK1 with zstd compression and exact headers.
+        let pack_req = std.bytes.of_str(std.json.encode(MbxDigestList {
+            digests: [MbxDigest { algorithm: "blake3", hash: blob_hash.clone(), size: blob_raw.len() }]
+        }))
+        let p_resp = mbx_serve_blobs_pack(mbx, pack_req, true)
+        assert p_resp.status == 200
+        assert p_resp.headers.contains("mbx-cache-pack-blobs: 1")
+        assert p_resp.headers.contains("mbx-cache-pack-bytes: ${blob_raw.len()}")
+        assert p_resp.headers.contains("Content-Encoding: zstd")
+        let unpacked = std.compress.zstd.decompress(resp_bytes(p_resp), 1_000_000)?
+        assert unpacked.len() == 8 + 41 + blob_raw.len()
+        assert unpacked[0] == 77 && unpacked[7] == 49 // "MBXPACK1"
+        assert unpacked[8] == 1 // blake3 algorithm byte in MBXPACK1
+        assert read_u64_be(unpacked, 41) == blob_raw.len()
+
+        // Invalid algorithm / hash rejected with 400.
+        assert mbx_serve_blob(mbx, "md5", blob_hash, blob_raw.len(), false).status == 400
+        assert mbx_serve_blob(mbx, "blake3", "../etc/passwd", 10, false).status == 400
+    }
+}
+
+test "multi-peer manifest and blob pack merging handles deduplication, bad magic, overflow, and byte budget" {
+    let task = blake3_hex(std.bytes.of_str("multi-peer-task"))
+    let p1 = MbxPrediction {
+        action: MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("a1")), size: 10 }
+        adapter: "rustc"
+        invocation: MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("i1")), size: 10 }
+        payload: "{}"
+    }
+    let p2 = MbxPrediction {
+        action: MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("a2")), size: 20 }
+        adapter: "rustc"
+        invocation: MbxDigest { algorithm: "blake3", hash: blake3_hex(std.bytes.of_str("i2")), size: 20 }
+        payload: "{}"
+    }
+    let .Some(merged) = merge_manifest_predictions([
+        MbxManifest { predictions: [p1.clone()], task: task.clone(), version: 1 }
+        MbxManifest { predictions: [p1.clone(), p2.clone()], task: task.clone(), version: 1 }
+    ]) else { assert false; return }
+    assert merged.predictions.len() == 2
+
+    // Build a valid MBXPACK1 frame with two blobs (5B and 8B) and test budget=6 skips the 8B blob without marking it seen.
+    let h1 = blake3_hex(std.bytes.of_str("12345"))
+    let h2 = blake3_hex(std.bytes.of_str("12345678"))
+    let pack = std.bytes.Bytes.new()
+    pack.push_str("MBXPACK1")
+    let .Some(b1) = mbx_decode_hex32(h1) else { assert false; return }
+    let .Some(b2) = mbx_decode_hex32(h2) else { assert false; return }
+    pack.push_byte(1); pack.push_bytes(b1); pack.push_u64_be(5); pack.push_str("12345")
+    pack.push_byte(1); pack.push_bytes(b2); pack.push_u64_be(8); pack.push_str("12345678")
+
+    let seen: Set<str> = Set.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("MBXPACK1")
+    let count: u64 = 0
+    let payload: u64 = 0
+    merge_blob_pack_frames(pack.view_of(), 6, mut seen, mut out, mut count, mut payload)
+    assert count == 1 && payload == 5
+    assert seen.contains("blake3/$h1/5")
+    assert !seen.contains("blake3/$h2/8")
+
+    // Bad magic and u64-max overflow length are safely ignored without panic.
+    let bad_magic = std.bytes.of_str("NOTPACK11234567890")
+    merge_blob_pack_frames(bad_magic, 100, mut seen, mut out, mut count, mut payload)
+    assert count == 1
+
+    let ovf = std.bytes.Bytes.new()
+    ovf.push_str("MBXPACK1")
+    ovf.push_byte(1); ovf.push_bytes(b2); ovf.push_u64_be(std.u64.MAX)
+    merge_blob_pack_frames(ovf.view_of(), 100, mut seen, mut out, mut count, mut payload)
+    assert count == 1
+}

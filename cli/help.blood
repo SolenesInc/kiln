@@ -1,0 +1,345 @@
+namespace kiln.cli
+
+const HELP_ROOT: str = "kiln lets a team share Rust builds.
+Keep using cargo in projects with a kiln.toml file.
+
+Connect
+  join client [--name NAME]     Request access for this computer
+  status [--verbose]            Check workers and the build queue
+  log [--verbose | --json]      See where recent builds ran
+
+Manage
+  approve CODE                  Grant the requested role
+  revoke NAME                   Remove all access for this name
+  warm                          Keep selected builds cached
+  server                        Run the build server
+  worker join SERVER            Build for other computers on Linux
+
+Maintain
+  --version                     Show the installed version
+  update                        Update kiln and its Cargo wrapper
+
+Run kiln <command> --help for options and examples.
+"
+
+const HELP_STATUS: str = "Check workers, active builds, waiting requests and problems.
+
+Usage:
+  kiln status [--verbose]
+
+Options:
+  -v, --verbose   Show worker resources, cache trust groups, access roles,
+                  warm builds and retained build folders
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server after join)
+  KILN_HOME         Folder for this computer's key and caches (default: ~/.kiln)
+  KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
+
+Examples:
+  kiln status
+  kiln status --verbose
+"
+
+const HELP_LOG: str = "See where recent builds ran and how long they took (last 7 days).
+
+Usage:
+  kiln log [--verbose | --json]
+
+Options:
+  -v, --verbose   Show full commands, candidate estimates and measured phases
+  --json          Print the server's raw log JSON (oldest first)
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server after join)
+  KILN_HOME         Folder for this computer's key and caches (default: ~/.kiln)
+  KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
+
+Examples:
+  kiln log
+  kiln log --verbose
+  kiln log --json
+"
+
+const HELP_JOIN: str = "Request client access for this computer.
+
+Usage:
+  kiln join client [--name NAME]
+
+Options:
+  --name NAME     Name for this computer (default: host name)
+
+How access works:
+  First run creates a private key in KILN_HOME/key, saves KILN_SERVER, and
+  prints a short approval code. Share that code with an administrator so they
+  can verify it with you and run kiln approve CODE.
+
+  Pending requests expire after 24 hours. Run this command again to check
+  whether your request has been approved, or to request a new code after
+  revocation. A client and a worker on the same computer need separate
+  KILN_HOME folders.
+
+Environment:
+  KILN_SERVER       Server URL (required on first join)
+  KILN_HOME         Folder for this computer's key (default: ~/.kiln)
+
+Examples:
+  KILN_SERVER=https://kiln.example.com kiln join client --name laptop
+  kiln join client --name laptop
+"
+
+const HELP_APPROVE: str = "Grant access for a pending join request.
+
+Usage:
+  kiln approve CODE
+
+Verify CODE directly with the requester before running this command.
+Approving a request grants only the role that machine asked for (client or
+worker) and replaces any older approved key for the same name and role.
+Pending codes expire after 24 hours.
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_ADMIN_TOKEN  Server admin token (required)
+
+Examples:
+  kiln approve 84ef67ca
+"
+
+const HELP_REVOKE: str = "Remove all access for a machine name.
+
+Usage:
+  kiln revoke NAME
+
+Warning:
+  Revoking NAME removes EVERY approved role (both client and worker) and every
+  pending request under that name, along with any worker build folders and
+  cached results indexed for it. To reconnect, the computer must join again
+  and be approved with a new code.
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_ADMIN_TOKEN  Server admin token (required)
+
+Examples:
+  kiln revoke laptop
+"
+
+const HELP_WARM: str = "Keep selected Git branches compiled and cached at lowest priority.
+
+Usage:
+  kiln warm <command>
+
+Commands:
+  list [--verbose]  Show configured warm builds, cached commits and errors
+  add               Add or update a warm build target
+  remove ID         Remove a warm build and stop any queued or running job
+  poll              Check all warm builds for new commits on the next heartbeat
+
+Run kiln warm <command> --help for options and examples.
+"
+
+const HELP_WARM_LIST: str = "Show configured warm builds, their latest and cached commits, and any errors.
+
+Usage:
+  kiln warm list [--verbose]
+
+Options:
+  -v, --verbose   Show redacted repo URL, target triple, poll interval, full
+                  commit hashes and configured environment variable names
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_HOME         Folder for this computer's key (default: ~/.kiln)
+  KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
+
+Examples:
+  kiln warm list
+  kiln warm list --verbose
+"
+
+const HELP_WARM_ADD: str = "Add or update a warm build target.
+
+Usage:
+  kiln warm add --repo URL [options] -- <cargo args...>
+
+If a warm build with the same repo, ref, directory, command and target already
+exists, its environment variables and poll interval are updated in place.
+
+Options:
+  --repo URL        Git repository URL (required)
+  --ref REF         Branch or ref to follow (default: main)
+  --dir DIR         Subdirectory inside the repository (default: repo root)
+  --target TARGET   Rust target triple (default: x86_64-unknown-linux-gnu)
+  --poll SECONDS    Seconds between git ref checks (default: 30)
+  --env K=V         Extra environment variable for the build (repeatable)
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_ADMIN_TOKEN  Server admin token (required)
+
+Examples:
+  kiln warm add --repo https://example.org/team/demo.git -- build --release
+  kiln warm add --repo https://example.org/team/demo.git --dir native --target aarch64-apple-darwin -- check
+"
+
+const HELP_WARM_REMOVE: str = "Remove a warm build target and stop its queued or running job.
+
+Usage:
+  kiln warm remove ID
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_ADMIN_TOKEN  Server admin token (required)
+
+Examples:
+  kiln warm remove 4
+"
+
+const HELP_WARM_POLL: str = "Schedule an immediate check of all warm builds on the next worker heartbeat.
+
+Usage:
+  kiln warm poll
+
+Workers check each configured Git ref for new commits on their next heartbeat
+and retry any warm builds that previously failed.
+
+Environment:
+  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_ADMIN_TOKEN  Server admin token (required)
+
+Examples:
+  kiln warm poll
+"
+
+const HELP_SERVER: str = "Run the kiln build coordinator server.
+
+Usage:
+  kiln server [options]
+
+Options:
+  --config FILE     TOML file with [[warm]] entries to sync at startup
+  --folder DIR      Directory for kiln.sqlite (default: /data)
+  --port PORT       TCP port to listen on (default: PORT env var or 8080)
+  --local yes|no    Listen on 127.0.0.1 only when 'yes' (default: no)
+
+Environment:
+  KILN_ADMIN_TOKEN  Admin secret, at least 32 characters (required)
+  PORT              Default port when --port is omitted
+
+Examples:
+  KILN_ADMIN_TOKEN=\"$(openssl rand -hex 32)\" kiln server --folder ./data
+"
+
+const HELP_WORKER: str = "Run a Linux build worker for kiln.
+
+Usage:
+  kiln worker join SERVER [options]
+
+Run kiln worker join --help for options and examples.
+"
+
+const HELP_WORKER_JOIN: str = "Join a kiln server as a Linux build worker and stay running.
+
+Usage:
+  kiln worker join SERVER [options]
+
+Prepares the build image if needed, requests worker access and prints a code
+for an administrator to verify and approve, then serves builds until stopped.
+Later runs reuse the saved key in KILN_HOME without a new approval.
+
+Options:
+  --name NAME         Worker name (default: host name)
+  --listen ADDR:PORT  Tailnet or loopback address to bind (default: tailnet:4380)
+  --jobs N            Parallel compiler jobs per build (default: CPU cores)
+  --places N          Concurrent remote/warm build slots (default: cores / 4)
+  --least-cores N     Free cores required to accept remote/warm builds (default: cores / 6)
+  --results-gb N      Cache size limit for stored results in GB (default: 50)
+  --homes-gb N        Disk limit for incremental build folders in GB (default: 100)
+
+Environment:
+  KILN_HOME           Worker folder (must differ from any client KILN_HOME on this host)
+
+Examples:
+  KILN_HOME=/var/lib/kiln-worker kiln worker join https://kiln.example.com --name forge
+"
+
+const HELP_VERSION: str = "Show the installed kiln version without contacting a server.
+
+Usage:
+  kiln --version
+  kiln -V
+  kiln version
+
+Examples:
+  kiln --version
+"
+
+const HELP_UPDATE: str = "Install, update, or roll back kiln and its Cargo wrapper as one verified pair.
+
+Usage:
+  kiln update
+  kiln update --version X.Y.Z
+  kiln update --from URL
+
+Options:
+  --version X.Y.Z   Install or roll back to a specific stable release
+  --from URL        Install from an https:// or absolute file:/// archive URL
+                    with an adjacent SHA256SUMS file
+  --prefix DIR      Install directory (default: active managed prefix, or
+                    ~/.local/share/kiln)
+
+How it works:
+  kiln verifies SHA256SUMS, checks every archive member, mode, and release.json
+  manifest, and verifies that the new binary starts before switching current
+  atomically. The stable launcher in <prefix>/bin/cargo pins the active release
+  once per invocation so a concurrent update cannot mix releases.
+
+Rollback, recovery, and removal:
+  Roll back to a prior verified release with:
+    kiln update --version <older-version>
+  Recover from an interrupted initial install by running the same kiln update
+  command again, or remove the incomplete install directory before retrying.
+  Remove kiln and its Cargo wrapper without deleting your keys or caches in
+  KILN_HOME (~/.kiln) by removing <prefix>/bin from PATH and deleting <prefix>.
+
+Examples:
+  kiln update
+  kiln update --version 0.1.0
+  kiln update --from file:///tmp/kiln-macos-arm64.tar.gz
+"
+
+const HELP_DEBUG_KEY: str = "Print the canonical kiln cache key (or request JSON) for a Cargo command offline.
+
+Usage:
+  kiln debug-key [--request] [--] <cargo args...>
+
+Options:
+  --request   Print the canonical request JSON instead of the SHA-256 key
+
+Examples:
+  kiln debug-key build --release
+  kiln debug-key --request test --no-run
+"
+
+pub fn render_help(topic: HelpTopic) -> str {
+    match topic {
+        .Root => HELP_ROOT.clone()
+        .Status => HELP_STATUS.clone()
+        .Log => HELP_LOG.clone()
+        .Join => HELP_JOIN.clone()
+        .Approve => HELP_APPROVE.clone()
+        .Revoke => HELP_REVOKE.clone()
+        .Warm => HELP_WARM.clone()
+        .WarmList => HELP_WARM_LIST.clone()
+        .WarmAdd => HELP_WARM_ADD.clone()
+        .WarmRemove => HELP_WARM_REMOVE.clone()
+        .WarmPoll => HELP_WARM_POLL.clone()
+        .Server => HELP_SERVER.clone()
+        .Worker => HELP_WORKER.clone()
+        .WorkerJoin => HELP_WORKER_JOIN.clone()
+        .Version => HELP_VERSION.clone()
+        .Update => HELP_UPDATE.clone()
+        .DebugKey => HELP_DEBUG_KEY.clone()
+    }
+}

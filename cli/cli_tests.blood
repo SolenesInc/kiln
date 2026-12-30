@@ -1,0 +1,474 @@
+namespace kiln.cli
+
+fn argv(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+fn sample_beat(places: u64, closed: str, hard_closed: str) -> kiln.wire.Beat {
+    kiln.wire.Beat {
+        url: "http://127.0.0.1:4380"
+        image: "ubuntu-24.04-5c2072460e402c93"
+        rusts: ["1.100.0"]
+        targets: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        cores: 16
+        places
+        load: 3.9
+        free_cores: 12.1
+        free_memory_gb: 21
+        free_disk_gb: 216
+        closed: closed.clone()
+        hard_closed: hard_closed.clone()
+        building: []
+        ended: []
+        dropped: []
+    }
+}
+
+test "help routing handles root and nested commands before side effects" {
+    assert parse_command([])? == .Help(.Root)
+    assert parse_command(argv("--help"))? == .Help(.Root)
+    assert parse_command(argv("-h"))? == .Help(.Root)
+    assert parse_command(argv("help"))? == .Help(.Root)
+    assert parse_command(argv("help status"))? == .Help(.Status)
+    assert parse_command(argv("status --help"))? == .Help(.Status)
+    assert parse_command(argv("log -h"))? == .Help(.Log)
+    assert parse_command(argv("join --help"))? == .Help(.Join)
+    assert parse_command(argv("join client --help"))? == .Help(.Join)
+    assert parse_command(argv("approve --help"))? == .Help(.Approve)
+    assert parse_command(argv("revoke -h"))? == .Help(.Revoke)
+    assert parse_command(argv("warm --help"))? == .Help(.Warm)
+    assert parse_command(argv("warm list --help"))? == .Help(.WarmList)
+    assert parse_command(argv("warm add --help"))? == .Help(.WarmAdd)
+    assert parse_command(argv("warm remove --help"))? == .Help(.WarmRemove)
+    assert parse_command(argv("warm poll -h"))? == .Help(.WarmPoll)
+    assert parse_command(argv("server --help"))? == .Help(.Server)
+    assert parse_command(argv("worker --help"))? == .Help(.Worker)
+    assert parse_command(argv("worker join --help"))? == .Help(.WorkerJoin)
+    assert parse_command(argv("version --help"))? == .Help(.Version)
+    assert parse_command(argv("help version"))? == .Help(.Version)
+    assert parse_command(argv("update --help"))? == .Help(.Update)
+    assert parse_command(argv("update -h"))? == .Help(.Update)
+    assert parse_command(argv("help update"))? == .Help(.Update)
+    assert parse_command(argv("--version"))? == .Version
+    assert parse_command(argv("-V"))? == .Version
+    assert parse_command(argv("version"))? == .Version
+    assert parse_command(argv("debug-key --help"))? == .Help(.DebugKey)
+
+    // Root help advertises both --version and update under Maintain.
+    let root = render_help(.Root)
+    assert root.contains("Maintain")
+    assert root.contains("--version")
+    assert root.contains("Show the installed version")
+    assert root.contains("update")
+    assert root.contains("Update kiln and its Cargo wrapper")
+    assert !root.contains("Victor")
+
+    // Update help explains rollback, recovery, and removal without deleting keys.
+    let upd_h = render_help(.Update)
+    assert upd_h.contains("kiln update --version")
+    assert upd_h.contains("kiln update --from")
+    assert upd_h.contains("KILN_HOME")
+    assert upd_h.contains("Roll back")
+
+    // Approve help requires verifying the code; revoke help warns all roles and pending keys are removed.
+    let approve_h = render_help(.Approve)
+    assert approve_h.contains("Verify CODE directly with the requester")
+    let revoke_h = render_help(.Revoke)
+    assert revoke_h.contains("EVERY approved role")
+    assert revoke_h.contains("every")
+    assert revoke_h.contains("pending request")
+}
+
+test "forwarded Cargo options, debug-key, and legacy invocations are preserved" {
+    // `kiln cargo --help`, `kiln cargo --version`, and `kiln cargo build --help` pass straight through to Cargo.
+    assert parse_command(argv("cargo --help"))? == .Cargo(["--help"])
+    assert parse_command(argv("cargo --version"))? == .Cargo(["--version"])
+    assert parse_command(argv("cargo test -- --nocapture --help"))? == .Cargo(["test", "--", "--nocapture", "--help"])
+
+    // `warm add` forwards everything after `--` untouched, even `--help`.
+    let wa = parse_command(argv("warm add --repo https://example.org/team/demo.git --ref main --poll 15 -- build --release --help"))?
+    assert wa == .WarmAdd(WarmAddArgs {
+        repo: "https://example.org/team/demo.git"
+        r#ref: "main"
+        dir: ""
+        target: "x86_64-unknown-linux-gnu"
+        poll_seconds: 15
+        env: []
+        command: ["build", "--release", "--help"]
+    })
+
+    // `debug-key` preserves `--request` and forwards Cargo args after `--`.
+    assert parse_command(argv("debug-key --request -- build --help"))? == .DebugKey { request: true, cargo_args: ["build", "--help"] }
+    assert parse_command(argv("debug-key build -p words"))? == .DebugKey { request: false, cargo_args: ["build", "-p", "words"] }
+
+    assert parse_command(argv("update"))? == .Update { source: .Latest, prefix: .None }
+    assert parse_command(argv("update --version 0.1.0"))? == .Update { source: .Version("0.1.0"), prefix: .None }
+    assert parse_command(argv("update --from file:///tmp/kiln-linux-x86_64.tar.gz --prefix /tmp/k"))? == .Update {
+        source: .Archive("file:///tmp/kiln-linux-x86_64.tar.gz")
+        prefix: .Some("/tmp/k")
+    }
+    assert parse_command(argv("update --from=https://example.org/kiln-macos-arm64.tar.gz"))? == .Update {
+        source: .Archive("https://example.org/kiln-macos-arm64.tar.gz")
+        prefix: .None
+    }
+
+    // Legacy `server --local yes` and `worker join --least-cores 0` invocations used by end-to-end.sh and pace.py.
+    assert parse_command(argv("server --local yes --port 8081 --folder /tmp/data"))? == .Server {
+        folder: "/tmp/data"
+        port: .Some(8081)
+        local: true
+        config: ""
+    }
+    assert parse_command(argv("worker join http://127.0.0.1:8080 --name box --listen 127.0.0.1:4380 --jobs 4 --places 1 --least-cores 0"))? == .WorkerJoin {
+        server: "http://127.0.0.1:8080"
+        name: .Some("box")
+        listen: "127.0.0.1:4380"
+        jobs: .Some(4)
+        places: .Some(1)
+        least_cores: .Some(0.0)
+        results_gb: 50
+        homes_gb: 100
+    }
+}
+
+test "malformed commands and unknown options fail with Usage" {
+    let bad = [
+        "bogus"
+        "--version extra"
+        "-V extra"
+        "version extra"
+        "version --bogus"
+        "update extra"
+        "update --bogus"
+        "update --version"
+        "update --version v0.1.0"
+        "update --version dev"
+        "update --version 0.1.0-rc1"
+        "update --version 0.1.0 --version 0.2.0"
+        "update --from"
+        "update --from http://example.org/kiln-linux-x86_64.tar.gz"
+        "update --from ftp://example.org/kiln-linux-x86_64.tar.gz"
+        "update --from /tmp/kiln-linux-x86_64.tar.gz"
+        "update --from https://user:pass@example.org/kiln-linux-x86_64.tar.gz"
+        "update --version 0.1.0 --from file:///tmp/kiln-linux-x86_64.tar.gz"
+        "update --prefix"
+        "status --version"
+        "status --bogus"
+        "status extra"
+        "log --verbose --json"
+        "log --unknown"
+        "join"
+        "join worker"
+        "join client --name"
+        "join client --bogus x"
+        "approve"
+        "approve a b"
+        "approve --bad"
+        "revoke"
+        "revoke a b"
+        "warm"
+        "warm bogus"
+        "warm list extra"
+        "warm add --repo https://example.org/a.git"
+        "warm add -- build"
+        "warm add --repo https://example.org/a.git --poll 0 -- build"
+        "warm add --repo https://example.org/a.git --bogus 1 -- build"
+        "warm remove"
+        "warm remove abc"
+        "warm remove 0"
+        "warm poll extra"
+        "server --local maybe"
+        "server --port 0"
+        "server --port 70000"
+        "server --bogus"
+        "worker"
+        "worker bogus"
+        "worker join"
+        "worker join http://127.0.0.1:8080 --jobs 0"
+        "worker join http://127.0.0.1:8080 --places 0"
+        "worker join http://127.0.0.1:8080 --least-cores -1"
+        "worker join http://127.0.0.1:8080 --least-cores inf"
+        "worker join http://127.0.0.1:8080 --results-gb 99999999999999999"
+        "worker join http://127.0.0.1:8080 --homes-gb 99999999999999999"
+        "worker join http://127.0.0.1:8080 --bogus 1"
+        "debug-key"
+    ]
+    for line in bad {
+        assert (try parse_command(argv(line))).is_err()
+    }
+}
+
+test "text sanitizer strips terminal escapes and URL credentials" {
+    assert safe_text("hello\u{1b}[31mworld\u{1b}[0m\nnext\r\tline") == "helloworld next line"
+    assert safe_text("foo\n bar\t  baz") == "foo bar baz"
+    assert safe_text("title\u{1b}]0;evil\u{07}ok") == "titleok"
+    assert redact_url("https://alice:topsecret@example.org/team/demo.git") == "https://example.org/team/demo.git"
+    assert redact_url("https://token@example.org/team/demo.git") == "https://example.org/team/demo.git"
+    assert redact_url("https://example.org/team/demo.git") == "https://example.org/team/demo.git"
+    assert redact_url("user:p@ss@example.org:team/demo.git") == "example.org:team/demo.git"
+    assert redact_urls_in_text("fetch failed for HTTPS://u:pw@example.org/team/demo.git, retry") == "fetch failed for HTTPS://example.org/team/demo.git, retry"
+    assert repo_short_name("https://alice:topsecret@example.org/team/demo.git") == "demo"
+    assert repo_short_name("git@example.org:team/demo.git") == "demo"
+    assert format_duration_ms(10_800) == "10.8s"
+    assert format_duration_ms(59_960) == "1m 0.0s"
+    assert format_duration_ms(119_960) == "2m 0.0s"
+}
+
+test "status renders idle, busy/offline/closed/queue/problems, empty, verbose grouping, and narrow view" {
+    let idle = kiln.wire.Status {
+        workers: [
+            kiln.wire.WorkerLine { name: "forge", answers: true, beat: sample_beat(5, "", ""), results: 6, speed: 1.1 }
+            kiln.wire.WorkerLine { name: "foundry", answers: true, beat: sample_beat(4, "", ""), results: 25, speed: 0.8 }
+            kiln.wire.WorkerLine { name: "workshop", answers: true, beat: sample_beat(6, "", ""), results: 17, speed: 0.0 }
+        ]
+        builds: []
+        homes: []
+        machines: []
+        warm: []
+    }
+    let out_idle = render_status_with(idle, false, Options { width: 100, tty: false, color: false })
+    assert out_idle.contains("No builds in progress. Nothing queued.")
+    assert out_idle.contains("3 workers ready for builds.")
+    assert out_idle.contains("Workers")
+    assert out_idle.contains("Active builds")
+    assert out_idle.contains("Cached builds")
+    assert out_idle.contains("0 of 5")
+    assert out_idle.contains("Run kiln status --verbose")
+    assert !out_idle.contains("\u{1b}[")
+
+    // Busy + soft closed + hard closed + offline + waiting + pending access + warm failure.
+    let busy = kiln.wire.Status {
+        workers: [
+            kiln.wire.WorkerLine { name: "forge", answers: true, beat: sample_beat(1, "", ""), results: 6, speed: 1.1 }
+            kiln.wire.WorkerLine { name: "foundry", answers: true, beat: sample_beat(4, "is busy with other work", ""), results: 25, speed: 0.8 }
+            kiln.wire.WorkerLine { name: "anvil", answers: true, beat: sample_beat(4, "is busy with other work", "has too little disk"), results: 2, speed: 1.0 }
+            kiln.wire.WorkerLine { name: "workshop", answers: false, beat: sample_beat(6, "is busy with other work", "has too little memory"), results: 17, speed: 1.1 }
+        ]
+        builds: [
+            kiln.wire.BuildLine { id: 1, state: "building", worker: "forge", machine: "laptop", command: "cargo test", seconds: 12, priority: "user" }
+            kiln.wire.BuildLine { id: 2, state: "waiting", worker: "forge", machine: "desk", command: "cargo check", seconds: 3, priority: "landing" }
+        ]
+        homes: [
+            kiln.wire.HomeLine { machine: "laptop", worktree: "/src/demo", profile: "dev", target: "aarch64-apple-darwin", worker: "forge", idle_seconds: 180 }
+        ]
+        machines: [
+            kiln.wire.MachineLine { name: "forge", role: "client", zone: "own", code: "" }
+            kiln.wire.MachineLine { name: "forge", role: "worker", zone: "own", code: "" }
+            kiln.wire.MachineLine { name: "laptop", role: "client", zone: "own", code: "" }
+            kiln.wire.MachineLine { name: "laptop", role: "client", zone: "own", code: "secretcode99" }
+            kiln.wire.MachineLine { name: "newbox", role: "worker", zone: "own", code: "pendingcode88" }
+        ]
+        warm: [
+            kiln.wire.WarmLine {
+                id: 4
+                repo: "https://user:superpass@example.org/team/demo.git"
+                r#ref: "main"
+                dir: "native"
+                command: "build"
+                target: "aarch64-apple-darwin"
+                env: ["API_KEY=do_not_leak_value"]
+                poll_seconds: 30
+                commit: "bcd2345611111111111111111111111111111111"
+                built_commit: "abc1234511111111111111111111111111111111"
+                status: "failed"
+                error: "cargo build failed"
+                worker: "forge"
+            }
+        ]
+    }
+    let out_busy = render_status_with(busy, false, Options { width: 100, tty: false, color: false })
+    assert out_busy.contains("1 build in progress. 1 request waiting.")
+    assert out_busy.contains("No free workers for regular builds.")
+    assert out_busy.contains("Full")
+    assert out_busy.contains("Busy with other work. Own and landing builds only.")
+    // Hard closure wins over soft closure on anvil; offline wins over everything on workshop.
+    assert out_busy.contains("Low disk space. Not taking builds.")
+    assert out_busy.contains("Offline. Last known cache.")
+    assert out_busy.contains("Running")
+    assert out_busy.contains("Waiting")
+    assert out_busy.contains("[landing]")
+    assert out_busy.contains("2 access requests pending. See kiln status --verbose.")
+    assert out_busy.contains("1 warm build failed. See kiln warm list.")
+    // Protected values never appear in compact status.
+    assert !out_busy.contains("secretcode99")
+    assert !out_busy.contains("pendingcode88")
+    assert !out_busy.contains("superpass")
+    assert !out_busy.contains("do_not_leak_value")
+
+    // Verbose groups same-name roles and pending replacements, explains zone and speed, reuses warm renderer, and hides raw codes/secrets.
+    let out_v = render_status_with(busy, true, Options { width: 100, tty: false, color: false })
+    assert out_v.contains("Access (cache trust group: own)")
+    assert out_v.contains("client (approved), worker (approved)")
+    assert out_v.contains("client (approved, pending replacement)")
+    assert out_v.contains("worker (pending approval)")
+    assert out_v.contains("Verify each pending code directly with the requester")
+    assert out_v.contains("relative to recent average")
+    assert out_v.contains("Build folders")
+    assert out_v.contains("Warm builds")
+    assert out_v.contains("demo/main · native · macOS arm64")
+    assert out_v.contains("Requested bcd23456 · Cached abc12345")
+    assert !out_v.contains("secretcode99")
+    assert !out_v.contains("pendingcode88")
+    assert !out_v.contains("superpass")
+    assert !out_v.contains("do_not_leak_value")
+
+    // Narrow mode stacks worker rows under their names, and narrow verbose omits the duplicate Activity heading.
+    let out_narrow = render_status_with(busy, false, Options { width: 52, tty: false, color: false })
+    assert out_narrow.contains("Active: 1 of 1 · Cached: 6")
+    assert out_narrow.contains("Status: Full")
+
+    let out_narrow_v = render_status_with(busy, true, Options { width: 52, tty: false, color: false })
+    assert out_narrow_v.contains("\nActive\n")
+    assert out_narrow_v.contains("\nWaiting\n")
+    assert !out_narrow_v.contains("\nActivity\n")
+    assert out_v.contains("\nActivity\n")
+
+    // Version advice in status: shown only when updater is available and server is a newer stable release.
+    let newer_status = idle.clone()
+    newer_status.server_version = "0.2.0"
+    let advised = render_status_for(newer_status, false, Options { width: 100, tty: false, color: false }, "0.1.0", true)
+    assert advised.contains("Server 0.2.0 is newer. Run kiln update to update this client.")
+    let advised_v = render_status_for(newer_status, true, Options { width: 100, tty: false, color: false }, "0.1.0", true)
+    assert advised_v.contains("Server 0.2.0 is newer. Run kiln update to update this client.")
+
+    // Numeric comparison: 0.10.0 > 0.2.0.
+    let ten_status = idle.clone()
+    ten_status.server_version = "0.10.0"
+    assert render_status_for(ten_status, false, Options {}, "0.2.0", true).contains("Server 0.10.0 is newer. Run kiln update to update this client.")
+
+    // Gated off when updater is unavailable, or when either side is dev/missing/malformed/same/older.
+    assert !render_status_for(newer_status, false, Options {}, "0.1.0", false).contains("kiln update")
+    assert !render_status_for(newer_status, false, Options {}, "dev", true).contains("kiln update")
+    assert !render_status_for(newer_status, false, Options {}, "0.2.0", true).contains("kiln update")
+    assert !render_status_for(newer_status, false, Options {}, "0.10.0", true).contains("kiln update")
+    for non_adv in ["", "dev", "0.1.0", "0.0.9", "v0.2.0", "0.2.0-rc1", "bad\u{1b}[31m"] {
+        let s = idle.clone()
+        s.server_version = non_adv.clone()
+        assert !render_status_for(s, false, Options {}, "0.1.0", true).contains("kiln update")
+    }
+
+    // Empty status.
+    let empty = kiln.wire.Status { workers: [], builds: [], homes: [], machines: [], warm: [] }
+    let out_empty = render_status_with(empty, false, Options { width: 100, tty: false, color: false })
+    assert out_empty.contains("No workers registered.")
+    assert out_empty.contains("kiln worker join")
+}
+
+test "log shows newest first, explicit missing timing, local choice, and verbose details" {
+    let empty = kiln.wire.Log { runs: [] }
+    assert render_log(empty, false, Options {}).contains("No recent builds recorded.")
+
+    let older = kiln.wire.Run {
+        seconds_ago: 3420
+        machine: "laptop"
+        command: "cargo test --workspace --no-run --very-long-package-selector-for-truncation"
+        fresh: true
+        worker: "forge"
+        least_busy: "foundry"
+        machines: [
+            kiln.wire.Expected { machine: "forge", busy: 0.5, closed: "", waiting: 0.0, sending: 0.4, compiling: 10.0, fetching: 0.4 }
+            kiln.wire.Expected { machine: "workshop", busy: 0.0, closed: "does not answer", waiting: 0.0, sending: 0.0, compiling: 0.0, fetching: 0.0 }
+        ]
+        took: .Some(kiln.wire.Took { preparing_ms: 200, waiting_ms: 0, sending_ms: 300, compiling_ms: 9500, fetching_ms: 400, linking_ms: 400, sent_bytes: 2_000_000, fetched_bytes: 5_000_000 })
+    }
+    let newer = kiln.wire.Run {
+        seconds_ago: 45
+        machine: "laptop"
+        command: "cargo check"
+        fresh: false
+        worker: ""
+        least_busy: ""
+        machines: []
+        took: .None
+    }
+    let log = kiln.wire.Log { runs: [older, newer] }
+
+    let compact = render_log(log, false, Options { width: 80, tty: false, color: false })
+    assert compact.contains("Selected")
+    assert compact.contains("laptop (local)")
+    assert compact.contains("no timing")
+    assert compact.contains("10.8s")
+    // Newer run (45s ago) appears before older run (57m ago).
+    let pos_new = (try compact.find("45s ago")).ok() ?? 9999
+    let pos_old = (try compact.find("57m ago")).ok() ?? 0
+    assert pos_new < pos_old
+
+    let verbose = render_log(log, true, Options { width: 100, tty: false, color: false })
+    assert verbose.contains("cargo test --workspace --no-run --very-long-package-selector-for-truncation")
+    assert verbose.contains("new build folder")
+    assert verbose.contains("Load-based pick: foundry")
+    assert verbose.contains("unavailable (offline)")
+    assert verbose.contains("Measured: 10.8s")
+    assert verbose.contains("no timing recorded")
+
+    let narrow = render_log(log, false, Options { width: 50, tty: false, color: false })
+    assert narrow.contains("45s ago · laptop -> laptop (local) · no timing")
+}
+
+test "warm list shows worker, stale commit, ready-with-error, and hides secrets" {
+    let list = kiln.wire.WarmList {
+        refs: [
+            kiln.wire.WarmLine {
+                id: 4
+                repo: "https://bot:tok_secret_123@example.org/team/demo.git"
+                r#ref: "main"
+                dir: "native"
+                command: "build"
+                target: "aarch64-apple-darwin"
+                env: ["PRIVATE_KEY=super_secret_env_val"]
+                poll_seconds: 30
+                commit: "bcd2345699999999999999999999999999999999"
+                built_commit: "abc1234599999999999999999999999999999999"
+                status: "ready"
+                error: "ref lookup failed for https://bot:tok_secret_123@example.org/team/demo.git"
+                worker: "forge"
+            }
+        ]
+    }
+    let out = render_warm_list(list, false, Options { width: 100, tty: false, color: false })
+    assert out.contains("#4  demo/main · native · macOS arm64")
+    assert out.contains("cargo build · Cached abc12345 on forge")
+    assert out.contains("Requested bcd23456 · Cached abc12345")
+    assert out.contains("Could not check for changes")
+    assert out.contains("kiln warm poll")
+    assert !out.contains("tok_secret_123")
+    assert !out.contains("super_secret_env_val")
+
+    let out_v = render_warm_list(list, true, Options { width: 100, tty: false, color: false })
+    assert out_v.contains("Repo: https://example.org/team/demo.git")
+    assert out_v.contains("Env vars: PRIVATE_KEY (values hidden)")
+    assert !out_v.contains("tok_secret_123")
+    assert !out_v.contains("super_secret_env_val")
+}
+
+test "access and remote error messages explain lifecycle and protect secrets" {
+    let pend = render_join_client("laptop", kiln.wire.Joined { approved: false, code: "84ef67ca" })
+    assert pend.contains("kiln approve 84ef67ca")
+    assert pend.contains("verify the code")
+    assert pend.contains("24 hours")
+
+    let appr = render_join_client("laptop", kiln.wire.Joined { approved: true, code: "" })
+    assert appr.contains("already approved")
+
+    let ok_appr = render_approve(kiln.wire.Named { name: "laptop" })
+    assert ok_appr.contains("Approved access for laptop.")
+    assert ok_appr.contains("kiln status --verbose")
+
+    let ok_rev = render_revoke(kiln.wire.Named { name: "laptop" })
+    assert ok_rev.contains("Removed all access and pending requests for laptop.")
+    assert ok_rev.contains("join again")
+
+    let expired = format_remote_error("approve", "deadbeef", 404, "no machine waits with the code deadbeef", "https://u:pw@kiln.example.com", "/tmp/h")
+    assert expired.contains("expired")
+    assert !expired.contains("pw")
+
+    let wrong_role = format_remote_error("worker join", "box", 409, "this kiln folder already belongs to a client, so a worker on this machine needs another KILN_HOME", "http://127.0.0.1:8080", "/tmp/h")
+    assert wrong_role.contains("this kiln folder (/tmp/h) already belongs to a client")
+    assert !wrong_role.contains("this kiln folder (/tmp/h) this kiln folder")
+
+    let conn = format_remote_error("status", "", 0, "no connection", "https://u:secretpw@kiln.example.com", "/tmp/h")
+    assert conn.contains("https://kiln.example.com")
+    assert !conn.contains("secretpw")
+}

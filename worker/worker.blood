@@ -1,0 +1,772 @@
+namespace kiln.worker
+
+const REPORT_NS: u64 = 3_000_000_000
+/// While any build is running, heartbeat faster so priority preemption and warm-ref superseding react within 0.5 s.
+const ACTIVE_REPORT_NS: u64 = 500_000_000
+/// A client asks for progress several times a second. One that stops for this long has gone away.
+const LEFT_MS: i64 = 30_000
+/// How long an ended build's log stays for a client that still reads it.
+const KEEP_MS: i64 = 300_000
+/// A message with pieces has 8 MB of content. The list of files of a project with 50,000 files has 12 MB.
+const MAX_BODY: u64 = 32_000_000
+
+const OPEN: u32 = 1
+const PIECES: u32 = 2
+const START: u32 = 3
+const PROGRESS: u32 = 4
+const RESULT: u32 = 5
+const FETCH: u32 = 6
+const LEAVE: u32 = 7
+const MBX_CAPS: u32 = 8
+const MBX_MANIFEST: u32 = 9
+const MBX_ACTION: u32 = 10
+const MBX_ACTION_BATCH: u32 = 11
+const MBX_BLOB: u32 = 12
+const MBX_BLOB_PACK: u32 = 13
+
+pub struct Refusal { pub status: u16, pub why: str }
+
+struct Job {
+    grant: kiln.wire.Grant
+    /// `sending`, `queued`, `building`, `done`, `failed`, `moved` or `broken`, as in `kiln.wire.Progress`.
+    state: str
+    code: u8
+    why: str
+    /// The clients that wait for this build, by ticket, and when each last asked.
+    clients: Map<str, i64>
+    ended_at: i64
+    is_warm: bool = false
+    /// Atomically captured stop reason (`(moved, why)`) when `should_stop` triggers.
+    stop_why: Option<(bool, str)> = .None
+}
+
+struct Permit { grant: kiln.wire.Grant, used_at: i64 }
+
+/// What the worker's threads share: the one that answers clients, the tasks running builds, and the one that
+/// looks at the machine and reports to the server.
+struct State {
+    permits: Map<str, Permit>
+    jobs: Map<u64, Job>
+    warm_jobs: Map<u64, kiln.wire.WarmJob>
+    /// Build ids the server asked to stop: `true` = preempted (moved), `false` = superseded/removed.
+    cancelled: Map<u64, bool>
+    refs_seen: Vec<kiln.wire.RefSeen>
+    checking_refs: Set<str>
+    ended: Vec<kiln.wire.Ended>
+    dropped: Vec<kiln.wire.Address>
+    send_results: bool
+    /// Why the worker takes no remote/warm builds and yields them, or "".
+    closed: str
+    /// Why the worker takes no builds at all (including own-machine and landing builds), or "".
+    hard_closed: str
+    pruning: bool
+    /// Other answering workers with the same build image, reported by the server in `Beaten.peers`.
+    peers: Vec<str>
+    /// Approved peer worker key hashes, cached for `KEEP_MS`.
+    peer_permits: Map<str, i64>
+}
+
+pub struct Server { pub url: str, pub key: str }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn is_open(j: Job) -> bool { j.state == "sending" || j.state == "queued" || j.state == "building" }
+
+/// Whether nobody waits for a build any more.
+fn is_left(j: Job, now: i64) -> bool {
+    let left = true
+    j.clients.for_each { _, at => if at > now - LEFT_MS { left = false } }
+    left
+}
+
+/// Asks the server what a ticket permits, once for each ticket.
+fn permit(state: std.sync.Shared<std.sync.Mutex<State>>, server: Server, req: http.Request) -> (str, kiln.wire.Grant) needs { http.Client, std.sys.Clock } fails { Refusal } {
+    let ticket = req.bearer() ?? ""
+    let name = kiln.wire.sum(std.bytes.of_str(ticket))
+    let now = now_ms()
+    let known = std.sync.Shared.with_mutex(state, { mut s =>
+        let grant: Option<kiln.wire.Grant> = .None
+        if s.permits.lookup(name) is .Some(p) {
+            let recheck = req.route_id() == OPEN && match s.jobs.lookup(p.grant.build) {
+                .Some(j) => j.state == "moved"
+                .None => false
+            }
+            if !recheck {
+                grant = .Some(p.grant.clone())
+                s.permits.insert(name.clone(), Permit { grant: p.grant.clone(), used_at: now })
+                let _ = s.jobs.modify(p.grant.build, { mut j => if j.clients.contains(name) { j.clients.insert(name.clone(), now) } })
+            }
+        }
+        grant
+    })
+    if known is .Some(g) { return (name, g) }
+    let grant = try { kiln.remote.post<kiln.wire.Grant, kiln.wire.Ticket>("${server.url}/v1/worker/ticket", server.key, kiln.wire.Ticket { ticket })? } catch {
+        kiln.remote.Failed { status, why } => fail Refusal { status: if status == 0 { 503 } else { 403 }, why: "worker could not verify ticket with server: $why" }
+    }
+    if !kiln.wire.is_name(grant.address.zone) || !kiln.wire.is_name(grant.address.image) || !kiln.wire.is_sum(grant.address.key) || !kiln.wire.is_sum(grant.home) {
+        fail Refusal { status: 503, why: "server returned a malformed build grant" }
+    }
+    let kept = grant.clone()
+    std.sync.Shared.with_mutex(state, { mut s => s.permits.insert(name.clone(), Permit { grant: kept.clone(), used_at: now }) })
+    (name, grant)
+}
+
+fn may_build(g: kiln.wire.Grant) fails { Refusal } {
+    if !g.may_build { fail Refusal { status: 403, why: "ticket allows fetching a cached result only, not starting a build" } }
+}
+
+fn keeps_going_when_busy(g: kiln.wire.Grant) -> bool { g.priority == "landing" || g.own_machine }
+
+fn closed_phrase(blocked: str) -> str {
+    match blocked {
+        "has just started" => "still starting"
+        "is busy with other work" => "busy with other work"
+        "has too little memory" => "low on memory"
+        "has too little disk" => "low on disk space"
+        _ => blocked.clone()
+    }
+}
+
+/// Takes the description of a build and answers which pieces to send.
+fn open(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, client: str, g: kiln.wire.Grant, body: [u8]) -> kiln.wire.Missing needs { std.sys.Fs, std.sys.Clock } fails { Refusal, kiln.wire.Refused, std.sys.IoError } {
+    may_build(g)?
+    let ignore_cpu = keeps_going_when_busy(g)
+    let blocked_pre = std.sync.Shared.with_mutex(state, { mut st =>
+        if ignore_cpu { st.hard_closed.clone() } else { st.closed.clone() }
+    })
+    if !blocked_pre.is_empty() { fail Refusal { status: 409, why: closed_phrase(blocked_pre) } }
+    if kiln.wire.key(body) != g.address.key { fail Refusal { status: 403, why: "ticket is for a different build request" } }
+    let r = kiln.wire.parse_request(body, s.allow_http_fetch)?
+    let pieces = missing(s, g.address.zone, r)
+    let now = now_ms()
+    let dir = build_dir(s, g.build)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/request", body)?
+    let blocked = std.sync.Shared.with_mutex(state, { mut st =>
+        let blk = if ignore_cpu { st.hard_closed.clone() } else { st.closed.clone() }
+        if !blk.is_empty() {
+            blk
+        } else {
+            match st.jobs.lookup(g.build) {
+                .Some(existing) if existing.state != "moved" => {
+                    let merged = existing.grant.clone()
+                    merged.own_machine = merged.own_machine || g.own_machine
+                    if kiln.wire.priority_rank(g.priority) < kiln.wire.priority_rank(merged.priority) {
+                        merged.priority = g.priority.clone()
+                    }
+                    existing.grant = merged
+                    existing.clients.insert(client.clone(), now)
+                    st.jobs.insert(g.build, existing)
+                }
+                prev => {
+                    // Atomically transition from absent/`moved` -> `sending` and clear stale logs before `start()` can run.
+                    if prev is .Some(_) {
+                        for name in ["log", "messages", "fetch"] { let _ = try std.sys.Fs.remove("$dir/$name") }
+                    }
+                    let _ = st.cancelled.remove(g.build)
+                    let job = Job { grant: g.clone(), state: "sending", code: 0, why: "", clients: Map.new(), ended_at: 0 }
+                    job.clients.insert(client.clone(), now)
+                    st.jobs.insert(g.build, job)
+                }
+            }
+            ""
+        }
+    })
+    if !blocked.is_empty() { fail Refusal { status: 409, why: closed_phrase(blocked) } }
+    kiln.wire.Missing { pieces }
+}
+
+fn stored_request(s: Setup, build: u64) -> kiln.wire.Request needs { std.sys.Fs } fails { kiln.wire.Refused, std.sys.IoError } {
+    kiln.wire.parse_request(std.sys.Fs.read("${build_dir(s, build)}/request")?, s.allow_http_fetch)?
+}
+
+/// Puts a build whose pieces have all arrived in line. Starting it twice does nothing more.
+fn start(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64>, s: Setup, g: kiln.wire.Grant) needs { std.sys.Fs } fails { Refusal, kiln.wire.Refused, std.sys.IoError } {
+    let found = std.sync.Shared.with_mutex(state, { mut st => st.jobs.lookup(g.build) })
+    let .Some(job) = found else { fail Refusal { status: 409, why: "worker does not have an active job for this build" } }
+    if job.state != "sending" { return }
+    if !missing(s, g.address.zone, stored_request(s, g.build)?).is_empty() { fail Refusal { status: 409, why: "required input pieces have not been uploaded" } }
+    let first = std.sync.Shared.with_mutex(state, { mut st =>
+        let first = false
+        let _ = st.jobs.modify(g.build, { mut j => if j.state == "sending" { j.state = "queued"; first = true } })
+        first
+    })
+    if first { let _ = line.send(g.build) }
+}
+
+fn read_tail(path: str, from: u64, is_running: bool) -> (str, u64) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return ("", from) }
+    if from >= st.len { return ("", from) }
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return ("", from) }
+    if from >= raw.len() { return ("", from) }
+    let end = raw.len()
+    // A letter of several bytes may be written half. The rest comes with the next answer.
+    if is_running { while end > from && raw[end - 1] >= 128 { end -= 1 } }
+    (std.text.from_utf8_lossy(raw[from..end]), end)
+}
+
+fn query_u64(query: [u8], key: str) -> u64 {
+    let text = std.text.from_utf8_lossy(query)
+    for part in text.split("&") {
+        if part.starts_with("$key=") { return std.num.parse_u64(part[key.len() + 1..part.len()]) ?? 0 }
+    }
+    0
+}
+
+/// How far a build is, with cargo's stderr from `from` on and JSON stdout from `m_from` on.
+fn progress(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, g: kiln.wire.Grant, from: u64, m_from: u64) -> kiln.wire.Progress needs { std.sys.Fs } fails { Refusal } {
+    // The state is read before the logs, so an ended build's answer has all of each log's end.
+    let found = std.sync.Shared.with_mutex(state, { mut st => st.jobs.lookup(g.build) })
+    let .Some(job) = found else { fail Refusal { status: 409, why: "worker does not have an active job for this build" } }
+    let open_now = is_open(job)
+    let dir = build_dir(s, g.build)
+    let (output, next) = read_tail("$dir/log", from, open_now)
+    let (messages, messages_next) = read_tail("$dir/messages", m_from, open_now)
+    kiln.wire.Progress {
+        state: job.state.clone()
+        output
+        next
+        messages
+        messages_next
+        code: job.code
+        why: job.why.clone()
+    }
+}
+
+fn fetch_pieces(s: Setup, g: kiln.wire.Grant, body: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Refusal, kiln.wire.Refused } {
+    let wants = try { std.json.decode_bytes<kiln.wire.Missing>(body)? } catch { _ => fail Refusal { status: 400, why: "malformed piece fetch request" } }
+    let store = store_of(s, g.address.zone)
+    let out = std.bytes.Bytes.new()
+    for p in wants.pieces {
+        if !kiln.wire.is_sum(p) { fail Refusal { status: 400, why: "invalid piece checksum" } }
+        let packed = try { kiln.pieces.packed(store, p)? } catch { _ => fail Refusal { status: 404, why: "piece $p is no longer in the worker cache" } }
+        kiln.pieces.frame(mut out, p, packed)?
+        if out.len() > 2 * MAX_BODY { fail Refusal { status: 400, why: "piece fetch request exceeds size limit" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn leave(state: std.sync.Shared<std.sync.Mutex<State>>, client: str, build: u64) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let _ = st.jobs.modify(build, { mut j => let _ = j.clients.remove(client) })
+    })
+}
+
+/// Checks that the bearer token belongs to an approved peer worker, caching valid hashes for `KEEP_MS`.
+fn verify_peer(state: std.sync.Shared<std.sync.Mutex<State>>, server: Server, req: http.Request) needs { http.Client, std.sys.Clock } fails { Refusal } {
+    let key = req.bearer() ?? ""
+    if key.is_empty() { fail Refusal { status: 403, why: "peer authentication required" } }
+    let hash = kiln.wire.sum(std.bytes.of_str(key))
+    let now = now_ms()
+    let cached = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.peer_permits.lookup(hash) is .Some(at) && now <= at + KEEP_MS {
+            true
+        } else {
+            false
+        }
+    })
+    if cached { return }
+    try { kiln.remote.post_empty("${server.url}/v1/worker/peer", server.key, kiln.wire.PeerCheck { key })? } catch {
+        kiln.remote.Failed { status, why } => fail Refusal { status: if status == 0 { 503 } else { 403 }, why: "worker could not verify peer with server: $why" }
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.peer_permits.insert(hash.clone(), now) })
+}
+
+fn answer_mbx(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, server: Server, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    verify_peer(state, server, req)?
+    let zone = req.param(0) ?? ""
+    if !kiln.wire.is_name(zone) { fail Refusal { status: 400, why: "invalid cache zone" } }
+    let mbx_dir = "${zone_dir(s, zone)}/mbx"
+    let zstd_ok = accepts_zstd(req)
+    match req.route_id() {
+        MBX_CAPS => mbx_serve_capabilities()
+        MBX_MANIFEST => {
+            let algo = req.param(1) ?? ""
+            let hash = req.param(2) ?? ""
+            let size = try { std.num.parse_u64(req.param(3) ?? "")? } catch { _ => return http.Response.status(400) }
+            mbx_serve_manifest(mbx_dir, algo, hash, size, zstd_ok)
+        }
+        MBX_ACTION => {
+            let algo = req.param(1) ?? ""
+            let hash = req.param(2) ?? ""
+            let size = try { std.num.parse_u64(req.param(3) ?? "")? } catch { _ => return http.Response.status(400) }
+            mbx_serve_action_result(mbx_dir, algo, hash, size, zstd_ok)
+        }
+        MBX_ACTION_BATCH => mbx_serve_action_results_batch(mbx_dir, req.body_bytes(), zstd_ok)
+        MBX_BLOB => {
+            let algo = req.param(1) ?? ""
+            let hash = req.param(2) ?? ""
+            let size = try { std.num.parse_u64(req.param(3) ?? "")? } catch { _ => return http.Response.status(400) }
+            mbx_serve_blob(mbx_dir, algo, hash, size, zstd_ok)
+        }
+        MBX_BLOB_PACK => mbx_serve_blobs_pack(mbx_dir, req.body_bytes(), zstd_ok)
+        _ => http.Response.status(404)
+    }
+}
+
+fn answer(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64>, s: Setup, server: Server, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Refusal, kiln.wire.Refused, std.sys.IoError } {
+    if req.route_id() >= MBX_CAPS { return answer_mbx(state, s, server, req)? }
+    let (client, g) = permit(state, server, req)?
+    match req.route_id() {
+        OPEN => http.Response.json(200, open(state, s, client, g, req.body_bytes())?)
+        PIECES => {
+            may_build(g)?
+            kiln.pieces.receive_all(store_of(s, g.address.zone), req.body_bytes())?
+            http.Response.no_content()
+        }
+        START => { may_build(g)?; start(state, line, s, g)?; http.Response.no_content() }
+        PROGRESS => http.Response.json(200, progress(state, s, g, std.num.parse_u64(req.param(0) ?? "") ?? 0, query_u64(req.query(), "m"))?)
+        RESULT => {
+            let .Some(bytes) = read_result(s, g.address) else {
+                std.sync.Shared.with_mutex(state, { mut st => st.dropped.push(g.address.clone()) })
+                fail Refusal { status: 404, why: "cached result is no longer on the worker" }
+            }
+            http.Response.bytes(200, move bytes)
+        }
+        FETCH => http.Response.bytes(200, fetch_pieces(s, g, req.body_bytes())?)
+        LEAVE => { leave(state, client, g.build); http.Response.no_content() }
+        _ => http.Response.status(404)
+    }
+}
+
+layer Api(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64>, s: Setup, server: Server): http.App needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/w1/build", OPEN)?
+        b.add(.Delete, "/w1/build", LEAVE)?
+        b.add(.Post, "/w1/pieces", PIECES)?
+        b.add(.Post, "/w1/start", START)?
+        b.add(.Get, "/w1/progress/{from}", PROGRESS)?
+        b.add(.Get, "/w1/result", RESULT)?
+        b.add(.Post, "/w1/fetch", FETCH)?
+        b.add(.Get, "/m1/{zone}/v1/capabilities", MBX_CAPS)?
+        b.add(.Get, "/m1/{zone}/v1/action-manifests/{algo}/{hash}/{size}", MBX_MANIFEST)?
+        b.add(.Get, "/m1/{zone}/v1/action-results/{algo}/{hash}/{size}", MBX_ACTION)?
+        b.add(.Post, "/m1/{zone}/v1/action-results:batch", MBX_ACTION_BATCH)?
+        b.add(.Get, "/m1/{zone}/v1/blobs/{algo}/{hash}/{size}", MBX_BLOB)?
+        b.add(.Post, "/m1/{zone}/v1/blobs:pack", MBX_BLOB_PACK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(missing) { return missing }
+        try { answer(state, line, s, server, req)? } catch {
+            Refusal { status, why } => http.Response.json(status, kiln.wire.Problem { error: why })
+            kiln.wire.Refused { why } => http.Response.json(400, kiln.wire.Problem { error: why })
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("kiln: worker disk error at $path ($kind)")
+                http.Response.json(500, kiln.wire.Problem { error: "worker disk error" })
+            }
+        }
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kiln: $text") }
+
+fn run_job(s: Setup, id: u64, g: kiln.wire.Grant, kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>, fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, stop: () -> bool from { stop }) -> (End, i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let request = try { stored_request(s, id)? } catch { _ => return (.Broken("worker lost the stored build request"), 0) }
+    say("building #$id: cargo ${std.text.join(request.args, " ")} for ${request.target} in ${request.dir}")
+    build(s, Work { id, address: g.address.clone(), home: g.home.clone(), request, own_machine: g.own_machine }, kit_cache, fetch_locks, stop)
+}
+
+/// Starts a build, unless another one works in its home. The server sends one at a time there, but it may have
+/// forgotten a build that its client left and that has not stopped here yet.
+fn take_home(mut st: State, id: u64) -> bool {
+    let .Some(job) = st.jobs.lookup(id) else { return true }
+    let taken = false
+    st.jobs.for_each { _, j => if j.state == "building" && j.grant.home == job.grant.home { taken = true } }
+    if !taken { let _ = st.jobs.modify(id, { mut j => j.state = "building" }) }
+    !taken
+}
+
+fn should_stop(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> bool needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return true }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let reason: Option<(bool, str)> = if st.cancelled.lookup(id) is .Some(preempt) {
+            .Some(if preempt { (true, "preempted by a higher-priority build") } else { (false, "superseded by a newer commit") })
+        } else if st.jobs.lookup(id) is .Some(j) {
+            let blocked = if keeps_going_when_busy(j.grant) { st.hard_closed.clone() } else { st.closed.clone() }
+            if !blocked.is_empty() {
+                .Some((true, closed_phrase(blocked)))
+            } else if !j.is_warm && is_left(j, now) {
+                .Some((false, "client stopped polling"))
+            } else {
+                .None
+            }
+        } else {
+            .Some((false, "client stopped polling"))
+        }
+        if reason is .Some(r) {
+            let _ = st.jobs.modify(id, { mut j => if j.stop_why is .None { j.stop_why = .Some(r.clone()) } })
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Runs one accepted build to completion, wakes the heartbeat, and prunes disk when needed.
+fn run_one_build(
+    id: u64
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    wake: std.sync.Channel<u64>
+    s: Setup
+    server: Server
+) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !std.sync.Shared.with_mutex(state, { mut st => take_home(mut st, id) }) {
+        if std.tasks.scope_cancelled() { return }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    let (found, warm_job, has_peers) = std.sync.Shared.with_mutex(state, { mut st => (st.jobs.lookup(id), st.warm_jobs.remove(id), !st.peers.is_empty()) })
+    let .Some(job) = found else { return }
+    let job_setup = if has_peers {
+        s.clone()
+    } else {
+        let ns = s.clone()
+        ns.mbx_proxy = ""
+        ns
+    }
+    let is_warm = job.is_warm
+    let began = now_ms()
+    let (end, worked, warm_key): (End, i64, str) = if should_stop(state, id) {
+        (End.Stopped, 0, "")
+    } else if warm_job is .Some(wj) {
+        run_warm_job(job_setup, server, wj, kit_cache, fetch_locks, { => should_stop(state, id) })
+    } else {
+        let (e, ms) = run_job(job_setup, id, job.grant, kit_cache, fetch_locks, { => should_stop(state, id) })
+        (e, ms, "")
+    }
+    say("finished #$id in ${now_ms() - began} ms: $end (cargo $worked ms)")
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let cancelled = st.cancelled.remove(id)
+        let (recorded_stop, ignore_cpu): (Option<(bool, str)>, bool) = if st.jobs.lookup(id) is .Some(j) {
+            (j.stop_why.clone(), keeps_going_when_busy(j.grant))
+        } else {
+            (.None, false)
+        }
+        let blocked_reason = if ignore_cpu { st.hard_closed.clone() } else { st.closed.clone() }
+        let (moved, stop_why) = if end == .Stopped {
+            if recorded_stop is .Some(r) {
+                r
+            } else {
+                match cancelled {
+                    .Some(true) => (true, "preempted by a higher-priority build")
+                    .Some(false) => (false, "superseded by a newer commit")
+                    .None => if !blocked_reason.is_empty() { (true, closed_phrase(blocked_reason)) } else { (false, "client stopped polling") }
+                }
+            }
+        } else {
+            (false, "")
+        }
+        let end_why = ""
+        let _ = st.jobs.modify(id, { mut j =>
+            match end {
+                .Done => j.state = "done"
+                .Skipped => j.state = "done"
+                .Failed(code) => { j.state = "failed"; j.code = code; end_why = "cargo exited with status $code" }
+                .Broken(why) => { j.state = "broken"; j.why = why.clone(); end_why = why.clone() }
+                .Stopped => {
+                    j.state = if moved { "moved" } else { "broken" }
+                    j.why = stop_why.clone()
+                    end_why = stop_why.clone()
+                }
+            }
+            j.ended_at = now
+        })
+        st.ended.push(kiln.wire.Ended {
+            build: id
+            kept: end == .Done
+            moved
+            ms: worked.to_u64()
+            key: if is_warm { warm_key.clone() } else { "" }
+            why: if is_warm && end != .Done && end != .Skipped { end_why } else { "" }
+        })
+    })
+    let _ = wake.send(id)
+    // One build at a time makes room. What it leaves is there for the next one.
+    let first = std.sync.Shared.with_mutex(state, { mut st =>
+        let first = !st.pruning
+        st.pruning = true
+        first
+    })
+    if !first { return }
+    try {
+        let gone = prune(s, { home => std.sync.Shared.with_mutex(state, { mut st => discard_home(st, s, home) }) })?
+        std.sync.Shared.with_mutex(state, { mut st => for a in gone { st.dropped.push(a.clone()) } })
+    } catch { std.sys.IoError { path, kind } => say("could not prune cache at $path ($kind)") }
+    std.sync.Shared.with_mutex(state, { mut st => st.pruning = false })
+}
+
+/// Starts each build the server assigns without waiting for a fixed worker-thread pool: the server
+/// bounds remote and warm builds by `places`, while own-machine builds start at once and share `/mbx`'s
+/// CPU and memory scheduler.
+fn dispatch_builds(
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    line: std.sync.Channel<u64>
+    wake: std.sync.Channel<u64>
+    s: Setup
+    server: Server
+) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let active = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer active.drain_with { move t => std.tasks.Task.cancel(move t) }
+        loop {
+            let id = try { line.recv()? } catch { _ => return }
+            let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            defer still.drain_with { move t => std.tasks.Task.cancel(move t) }
+            while !active.is_empty() {
+                if (try active.pop_linear()).ok() is .Some(t) {
+                    if std.tasks.Task.is_finished(t) { std.tasks.Task.join_ok(move t) } else { still.push_linear(move t) }
+                }
+            }
+            while !still.is_empty() {
+                if (try still.pop_linear()).ok() is .Some(t) { active.push_linear(move t) }
+            }
+            active.push_linear(fork { run_one_build(id, state, kit_cache, fetch_locks, wake, s, server) })
+        }
+    }
+}
+
+/// Forgets builds that nobody waits for, and tickets that nobody uses.
+fn sweep(mut st: State, now: i64) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    for id in st.jobs.keys_view() {
+        if st.jobs.lookup(id) is .Some(j) {
+            if j.state == "sending" && !j.is_warm && is_left(j, now) || !is_open(j) && now > j.ended_at + KEEP_MS { gone.push(id) }
+        }
+    }
+    for id in gone {
+        if st.jobs.remove(id) is .Some(j) { if j.state == "sending" { st.ended.push(kiln.wire.Ended { build: id, kept: false }) } }
+        let _ = st.warm_jobs.remove(id)
+        let _ = st.cancelled.remove(id)
+    }
+    let old: Vec<str> = []
+    st.permits.for_each { name, p => if now > p.used_at + KEEP_MS || gone.contains(p.grant.build) { old.push(name.clone()) } }
+    for name in old { let _ = st.permits.remove(name) }
+    let old_peers: Vec<str> = []
+    st.peer_permits.for_each { name, at => if now > at + KEEP_MS { old_peers.push(name.clone()) } }
+    for name in old_peers { let _ = st.peer_permits.remove(name) }
+    gone
+}
+
+/// Takes a home away from the builds to come, unless one works in it now. Answers whether it did.
+fn discard_home(st: State, s: Setup, home: str) -> bool needs { std.sys.Fs } {
+    let used = false
+    st.jobs.for_each { _, j => if is_open(j) && j.grant.home == home { used = true } }
+    !used && (try std.sys.Fs.rename("${s.folder}/homes/$home", "${s.folder}/homes/${home}.gone")).is_ok()
+}
+
+/// Runs due `git ls-remote` checks off the heartbeat loop so slow remotes never stall beats.
+fn check_refs_loop(state: std.sync.Shared<std.sync.Mutex<State>>, refs_ch: std.sync.Channel<kiln.wire.CheckRef>, wake: std.sync.Channel<u64>, s: Setup) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let req = try { refs_ch.recv()? } catch { _ => return }
+        let seen = check_ref(s, req.repo, req.r#ref)
+        let tag = "${req.repo}\0${req.r#ref}"
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let _ = st.checking_refs.remove(tag)
+            st.refs_seen.push(seen.clone())
+        })
+        let _ = wake.send(0)
+    }
+}
+
+/// Tells the server every few seconds, and at once after each build, what this worker does.
+fn report(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64>, refs_sink: std.sync.Sink<kiln.wire.CheckRef>, wake: std.sync.Channel<u64>, s: Setup, server: Server, url: str, rusts: Vec<str>, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let answered = false
+    let failed = ""
+    let cores = kiln.machine.Native.cores().to_u64()
+    let watch = Watch.start(cgroup, s.folder, cores, s.least_cores)
+    let said = ""
+    let timings = Timings.start()
+    // So that the first report already knows how busy the machine is.
+    let _ = watch.look()
+    std.sys.Clock.sleep(std.time.seconds(1))
+    // What a failed report leaves for the next one.
+    let timed: Vec<kiln.wire.Timed> = []
+    loop {
+        let now = now_ms()
+        let (room, rs) = watch.look()
+        let closed = rs.closed()
+        let hard_closed = rs.hard_closed.clone()
+        if closed != said {
+            let note = if closed.is_empty() {
+                "ready for builds (${std.f64.floor(room.free_cores).to_u64()} of $cores cores, ${std.f64.floor(room.free_memory_gb).to_u64()} GB RAM, ${std.f64.floor(room.free_disk_gb).to_u64()} GB disk free)"
+            } else if hard_closed.is_empty() {
+                "accepting own and landing builds only: machine $closed (${std.f64.floor(room.free_cores).to_u64()} of $cores cores, ${std.f64.floor(room.free_memory_gb).to_u64()} GB RAM free)"
+            } else {
+                "paused for all builds: machine $closed (${std.f64.floor(room.free_cores).to_u64()} of $cores cores, ${std.f64.floor(room.free_memory_gb).to_u64()} GB RAM, ${std.f64.floor(room.free_disk_gb).to_u64()} GB disk free)"
+            }
+            say(note)
+        }
+        said = closed.clone()
+        let (gone, building, ended, dropped, refs_seen, all) = std.sync.Shared.with_mutex(state, { mut st =>
+            st.closed = said.clone()
+            st.hard_closed = hard_closed.clone()
+            let gone = sweep(mut st, now)
+            let building: Vec<u64> = []
+            st.jobs.for_each { id, j => if is_open(j) { building.push(id) } }
+            (gone, building, st.ended.clone(), st.dropped.clone(), st.refs_seen.clone(), st.send_results)
+        })
+        for id in gone { let _ = try std.sys.Fs.remove_tree(build_dir(s, id)) }
+        for c in timings.next(s) { timed.push(c.clone()) }
+        let beat = kiln.wire.Beat {
+            url: url.clone()
+            image: s.image_id.clone()
+            rusts: rusts.clone()
+            targets: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+            cores
+            places: s.places
+            load: kiln.machine.Native.load()
+            free_cores: room.free_cores
+            free_memory_gb: std.f64.floor(room.free_memory_gb).to_u64()
+            free_disk_gb: std.f64.floor(room.free_disk_gb).to_u64()
+            closed
+            hard_closed
+            building: building.clone()
+            ended: ended.clone()
+            dropped: dropped.clone()
+            timed: timed.clone()
+            refs: refs_seen.clone()
+            results: if all { (try all_results(s)).ok() } else { .None }
+        }
+        try {
+            let told = kiln.remote.post<kiln.wire.Beaten, kiln.wire.Beat>("${server.url}/v1/worker/beat", server.key, beat)?
+            let to_queue: Vec<u64> = []
+            let to_check: Vec<kiln.wire.CheckRef> = []
+            std.sync.Shared.with_mutex(state, { mut st =>
+                st.send_results = told.send_results
+                st.peers = told.peers.clone()
+                if !told.send_results {
+                    st.ended = st.ended.slice(ended.len(), st.ended.len())
+                    st.dropped = st.dropped.slice(dropped.len(), st.dropped.len())
+                    st.refs_seen = st.refs_seen.slice(refs_seen.len(), st.refs_seen.len())
+                }
+                for c in told.cancel {
+                    if st.jobs.lookup(c.build) is .Some(j) && is_open(j) {
+                        st.cancelled.insert(c.build, c.preempt)
+                    }
+                }
+                for wj in told.warm_jobs {
+                    if !kiln.wire.is_name(wj.zone) || !kiln.wire.is_sum(wj.home) || !kiln.wire.is_git_sha(wj.commit) || !kiln.wire.is_target(wj.target) || (!wj.dir.is_empty() && !kiln.wire.is_inside(wj.dir)) {
+                        continue
+                    }
+                    let can_queue = match st.jobs.lookup(wj.build) {
+                        .None => true
+                        .Some(existing) => existing.state == "moved"
+                    }
+                    if can_queue {
+                        let _ = st.cancelled.remove(wj.build)
+                        st.jobs.insert(wj.build, Job {
+                            grant: kiln.wire.Grant {
+                                build: wj.build
+                                address: kiln.wire.Address { zone: wj.zone.clone(), image: s.image_id.clone(), key: "" }
+                                home: wj.home.clone()
+                                may_build: true
+                                priority: "warm"
+                            }
+                            state: "queued"
+                            code: 0
+                            why: ""
+                            clients: Map.new()
+                            ended_at: 0
+                            is_warm: true
+                        })
+                        st.warm_jobs.insert(wj.build, wj.clone())
+                        to_queue.push(wj.build)
+                    }
+                }
+                for cr in told.check_refs {
+                    let tag = "${cr.repo}\0${cr.r#ref}"
+                    if st.checking_refs.insert(tag) { to_check.push(cr.clone()) }
+                }
+            })
+            for bid in to_queue { let _ = line.send(bid) }
+            for cr in to_check { let _ = refs_sink.send(cr.clone()) }
+            if !told.send_results { timed.clear() }
+            if !answered { say("connected to server ${server.url}") }
+            answered = true
+            failed = ""
+        } catch {
+            kiln.remote.Failed { why, .. } => {
+                if failed != why { say("heartbeat to server failed: $why (retrying)") }
+                answered = false
+                failed = why
+            }
+        }
+        if std.tasks.scope_cancelled() { return }
+        let wait_ns = if !building.is_empty() { ACTIVE_REPORT_NS } else { REPORT_NS }
+        let _ = wake.recv_timeout(wait_ns)
+    }
+}
+
+/// Runs a worker until it is stopped.
+pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts: Vec<str>, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused, http.RouteConflict } {
+    prepare(s, rusts)?
+    // Builds of an earlier run ended with it. Their ids are not known any more.
+    std.sys.Fs.remove_tree("${s.folder}/builds")?
+    clean_fetch_temps(s.folder)
+    let state = std.sync.Shared.new_mutex(State {
+        permits: Map.new()
+        jobs: Map.new()
+        warm_jobs: Map.new()
+        cancelled: Map.new()
+        refs_seen: []
+        checking_refs: Set.new()
+        ended: []
+        dropped: []
+        send_results: true
+        closed: "has just started"
+        hard_closed: "has just started"
+        pruning: false
+        peers: []
+        peer_permits: Map.new()
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let proxy_fd = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move proxy_fd)
+    let proxy_port = std.sys.Net.local_port(proxy_fd)?
+    let build_setup = s.clone()
+    build_setup.mbx_proxy = "http://127.0.0.1:$proxy_port"
+    build_setup.idle_priority = if probe_chrt_idle() { SandboxPriority.Idle } else { SandboxPriority.Nice }
+    let kit_cache = std.sync.Shared.new_mutex(KitCache.new())
+    defer std.sync.Shared.release_mutex(move kit_cache)
+    let fetch_locks = std.sync.Shared.new_mutex(FetchLocks.new())
+    defer std.sync.Shared.release_mutex(move fetch_locks)
+    let line: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move line)
+    let sink = line.sink()
+    defer std.sync.Sink.release(move sink)
+    let report_sink = line.sink()
+    defer std.sync.Sink.release(move report_sink)
+    let refs_ch: std.sync.Channel<kiln.wire.CheckRef> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move refs_ch)
+    let refs_sink = refs_ch.sink()
+    defer std.sync.Sink.release(move refs_sink)
+    // A build that ends wakes the report, so that the server hears of it at once.
+    let wake: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move wake)
+    scope {
+        let mbx_proxy = fork {
+            provide { MbxProxy(state, server) } {
+                try {
+                    http.serve_on(proxy_fd, http.ServeOptions { addr: http.LOOPBACK, config: http.Config { max_body: MAX_BODY } }, { _ => if std.tasks.scope_cancelled() { .Stop } else { .Continue } })?
+                } catch { _ => {} }
+            }
+        }
+        defer std.tasks.Task.cancel(move mbx_proxy)
+        let builds = fork { dispatch_builds(state, kit_cache, fetch_locks, line, wake, build_setup, server) }
+        defer std.tasks.Task.cancel(move builds)
+        let ref_checker = fork { check_refs_loop(state, refs_ch, wake, s) }
+        defer std.tasks.Task.cancel(move ref_checker)
+        let reports = fork { report(state, report_sink, refs_sink, wake, s, server, url, rusts, cgroup) }
+        defer std.tasks.Task.cancel(move reports)
+        provide { Api(state, sink, s, server) } {
+            say("worker listening on $url (image ${s.image_id})")
+            http.serve_with(port, http.ServeOptions { addr: address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
+        }
+    }
+}

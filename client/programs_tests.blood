@@ -1,0 +1,874 @@
+namespace kiln.client
+
+fn make_real_obj_and_archive(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let lib_c = "$dir/helper.c"
+    let lib_o = "$dir/helper.o"
+    let lib_a = "$dir/libhelper.a"
+    let main_c = "$dir/main.c"
+    let main_o = "$dir/main.o"
+    let _ = try std.sys.write_text(lib_c, "int kiln_helper(void) { return 0; }\n")
+    let _ = try std.sys.write_text(main_c, "int kiln_helper(void); int main(void) { return kiln_helper(); }\n")
+    let c1 = std.sys.command("cc")
+    c1.args = ["-c", lib_c, "-o", lib_o.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c1)
+    let a1 = std.sys.command("ar")
+    a1.args = ["rcs", lib_a.clone(), lib_o]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(a1)
+    let c2 = std.sys.command("cc")
+    c2.args = ["-c", main_c, "-o", main_o.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c2)
+    (main_o, lib_a)
+}
+
+test "cached_leaf strips mac-link ordinal prefixes while keeping extensions safe" {
+    assert cached_leaf("14-libserde-abc123.rlib") == "libserde-abc123.rlib"
+    assert cached_leaf("2-main.o") == "main.o"
+    assert cached_leaf("libplain.a") == "libplain.a"
+    assert cached_leaf("1-.hidden") == "1-.hidden"
+    assert cached_leaf("42-") == "42-"
+}
+
+test "unpacked cache reuses intact inputs and heals truncation, same-size corruption, and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-unpacked-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let original = "hello kiln unpacked input payload!"
+        let pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str(original))? } catch { _ => { assert false; return } }
+        let f1 = kiln.wire.File { path: "14-libdemo.rlib", size: original.len(), pieces: pieces.clone() }
+        let f2 = kiln.wire.File { path: "29-libdemo.rlib", size: original.len(), pieces: pieces.clone() }
+
+        let now = std.sys.Clock.wall().ns
+        let future_cutoff = now + 10_000_000_000
+
+        // 1. First unpack writes read-only file; second binary with different prefix reuses the same path!
+        let (p1, did1) = try { ensure_unpacked(store, unpacked, f1, future_cutoff)? } catch { _ => { assert false; return } }
+        assert did1
+        assert p1.ends_with("/libdemo.rlib")
+        let (p2, did2) = try { ensure_unpacked(store, unpacked, f2, future_cutoff)? } catch { _ => { assert false; return } }
+        assert p2 == p1
+        assert !did2
+        assert ((try std.sys.Fs.read_text(p1)).ok() ?? "") == original
+
+        // 2. Same-size in-place corruption within the 2-second racily-clean window: MUST be detected and healed!
+        chmod(p1, "u+w")
+        let corrupt_same_size = "XXXXX kiln unpacked input payload!"
+        assert corrupt_same_size.len() == original.len()
+        let _ = try std.sys.write_text(p1, corrupt_same_size)
+        chmod(p1, "a-w")
+        let fresh_cutoff = std.sys.Clock.wall().ns - FRESH_WINDOW_NS
+        let (_, did3) = try { ensure_unpacked(store, unpacked, f1, fresh_cutoff)? } catch { _ => { assert false; return } }
+        assert did3
+        assert ((try std.sys.Fs.read_text(p1)).ok() ?? "") == original
+
+        // 3. Truncation corruption even after > 2 seconds: MUST be detected and healed!
+        chmod(p1, "u+w")
+        let _ = try std.sys.write_text(p1, "short")
+        let (_, did4) = try { ensure_unpacked(store, unpacked, f1, future_cutoff)? } catch { _ => { assert false; return } }
+        assert did4
+        assert ((try std.sys.Fs.read_text(p1)).ok() ?? "") == original
+
+        // 4. Symlink planted at cached path: MUST be replaced atomically with plain clean file!
+        let decoy = "$root/decoy"
+        let _ = try std.sys.write_text(decoy, original)
+        let _ = try std.sys.Fs.remove(p1)
+        let _ = try std.sys.Fs.symlink(decoy, p1)
+        let (_, did5) = try { ensure_unpacked(store, unpacked, f1, future_cutoff)? } catch { _ => { assert false; return } }
+        assert did5
+        let st = try { std.sys.Fs.lstat(p1)? } catch { _ => { assert false; return } }
+        assert st.kind == .File
+        assert ((try std.sys.Fs.read_text(p1)).ok() ?? "") == original
+    }
+}
+
+test "put_programs links multiple shared-input kits in parallel without races and detects target tampering" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-parlink-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let target_dir = "$root/target"
+        let (main_o, lib_a) = make_real_obj_and_archive(root)
+        let c_main = try { kiln.pieces.add(store, main_o)? } catch { _ => { assert false; return } }
+        let c_lib = try { kiln.pieces.add(store, lib_a)? } catch { _ => { assert false; return } }
+
+        // Build 8 Mac-layout programs that all share main.o and libhelper.a under different <n>- prefixes.
+        let programs: Vec<kiln.wire.Program> = []
+        for i in 0..8 {
+            let main_name = "${i + 1}-main.o"
+            let lib_name = "${i + 2}-libhelper.a"
+            let kit = kiln.wire.Kit {
+                args: ["IN/$main_name", "IN/$lib_name"]
+                inputs: [
+                    kiln.wire.File { path: main_name, size: c_main.size, pieces: c_main.pieces.clone() }
+                    kiln.wire.File { path: lib_name, size: c_lib.size, pieces: c_lib.pieces.clone() }
+                ]
+            }
+            programs.push(kiln.wire.Program {
+                path: "aarch64-apple-darwin/debug/deps/test_$i"
+                kit: .Some(kit)
+                package: "demo 0.1.0"
+                package_dir: root.clone()
+                kind: "test"
+                name: "test_$i"
+                source: "$root/tests/test_$i.rs"
+                is_test: true
+                executable: true
+            })
+        }
+
+        let unpacked_any = try { put_programs_pending(store, unpacked, target_dir, pending_programs(target_dir, programs), 8)? } catch { _ => { assert false; return } }
+        assert unpacked_any
+
+        // Every linked executable exists at both target/aarch64-apple-darwin/debug/... and target/debug/...,
+        // is hard-linked to the same inode, and runs cleanly.
+        for i in 0..8 {
+            let p_mac = "$target_dir/aarch64-apple-darwin/debug/deps/test_$i"
+            let p_short = "$target_dir/debug/deps/test_$i"
+            assert same_inode(p_mac, p_short)
+            let run = std.sys.command(p_short)
+            let _ = try { std.sys.Process.run(run)? } catch { _ => { assert false; return } }
+        }
+
+        // All 8 are now in place; pending_programs returns empty.
+        assert pending_programs(target_dir, programs).is_empty()
+
+        // Tampering with one linked binary invalidates is_in_place for that binary only.
+        let _ = try std.sys.write_text("$target_dir/aarch64-apple-darwin/debug/deps/test_3", "tampered")
+        let pending = pending_programs(target_dir, programs)
+        assert pending.len() == 1
+        assert pending[0].name == "test_3"
+
+        // Re-linking heals test_3 without unpacking again once files are older than 2 s.
+        let future = std.sys.Clock.wall().ns + 10_000_000_000
+        provide { WallClock(future) } {
+            let did_reunpack = try { put_programs_pending(store, unpacked, target_dir, pending, 8)? } catch { _ => { assert false; return } }
+            assert !did_reunpack
+        }
+        assert pending_programs(target_dir, programs).is_empty()
+    } }
+}
+
+test "prune_unpacked removes oldest-used entries and respects active-link grace window" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-prune-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let payload_a = std.text.repeat("a", 4000)
+        let payload_b = std.text.repeat("b", 4000)
+        let pa = try { kiln.pieces.add_bytes(store, std.bytes.of_str(payload_a))? } catch { _ => { assert false; return } }
+        let pb = try { kiln.pieces.add_bytes(store, std.bytes.of_str(payload_b))? } catch { _ => { assert false; return } }
+        let fa = kiln.wire.File { path: "1-old.rlib", size: payload_a.len(), pieces: pa }
+        let fb = kiln.wire.File { path: "2-new.rlib", size: payload_b.len(), pieces: pb }
+
+        let (path_a, _) = try { ensure_unpacked(store, unpacked, fa, 0)? } catch { _ => { assert false; return } }
+        let (path_b, _) = try { ensure_unpacked(store, unpacked, fb, 0)? } catch { _ => { assert false; return } }
+        let dir_a = std.path.parent(path_a) ?? ""
+        let dir_b = std.path.parent(path_b) ?? ""
+        // Mark A old (outside 60 s grace) and B fresh (inside 60 s grace).
+        let _ = try std.sys.Fs.set_times(dir_a, .At(std.time.Timestamp { ns: 1_000_000_000 }), .At(std.time.Timestamp { ns: 1_000_000_000 }))
+        let _ = try std.sys.Fs.set_times(dir_b, .At(std.time.Timestamp { ns: 900_000_000_000 }), .At(std.time.Timestamp { ns: 900_000_000_000 }))
+
+        provide { WallClock(910_000_000_000) } {
+            // Even with limit=0, B is within the 60 s active-link grace window and must stay; A is evicted.
+            let pruned = try { prune_unpacked(unpacked, 0)? } catch { _ => { assert false; return } }
+            assert pruned
+            assert !(std.sys.Fs.exists(path_a) ?? true)
+            assert std.sys.Fs.exists(path_b) ?? false
+        }
+    }
+}
+
+test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple linker flags, and rejects missing or disallowed inputs" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-linkargs-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let link_dir = "$root/link"
+        let _ = try std.sys.Fs.make_dir_all(link_dir)
+
+        let p_main_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("main-obj"))? } catch { _ => { assert false; return } }
+        let p_a_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("a-obj"))? } catch { _ => { assert false; return } }
+        let p_b_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("b-obj"))? } catch { _ => { assert false; return } }
+        let fl_text = "3-a.o\n4-b.o\n"
+        let p_fl_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str(fl_text))? } catch { _ => { assert false; return } }
+        let p_syms_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("_main\n"))? } catch { _ => { assert false; return } }
+        let p_order_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("_hot_fn\n"))? } catch { _ => { assert false; return } }
+        let p_sync_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str("SYNC-PAYLOAD"))? } catch { _ => { assert false; return } }
+
+        let kit = kiln.wire.Kit {
+            args: [
+                "IN/1-main.o"
+                "FILELIST/2-filelist"
+                "-Xlinker", "-exported_symbols_list", "-Xlinker", "IN/5-syms.txt"
+                "-Xlinker", "-order_file", "-Xlinker", "IN/6-order.txt"
+                "-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__demo_sync", "-Xlinker", "IN/7-sync.bin"
+                "-lSystem", "-framework", "CoreFoundation"
+            ]
+            inputs: [
+                kiln.wire.File { path: "1-main.o", size: 8, pieces: p_main_p }
+                kiln.wire.File { path: "2-filelist", size: fl_text.len(), pieces: p_fl_p }
+                kiln.wire.File { path: "3-a.o", size: 5, pieces: p_a_p }
+                kiln.wire.File { path: "4-b.o", size: 5, pieces: p_b_p }
+                kiln.wire.File { path: "5-syms.txt", size: 6, pieces: p_syms_p }
+                kiln.wire.File { path: "6-order.txt", size: 8, pieces: p_order_p }
+                kiln.wire.File { path: "7-sync.bin", size: 12, pieces: p_sync_p }
+            ]
+        }
+
+        let input_paths: Map<str, str> = Map.new()
+        for f in kit.inputs {
+            let (up, _) = try { ensure_unpacked(store, unpacked, f, 0)? } catch { _ => { assert false; return } }
+            input_paths.insert(f.path.clone(), up)
+        }
+
+        let got = try { link_args(link_dir, kit, input_paths)? } catch { _ => { assert false; return } }
+        let m_path = input_paths.lookup("1-main.o") ?? ""
+        let a_path = input_paths.lookup("3-a.o") ?? ""
+        let b_path = input_paths.lookup("4-b.o") ?? ""
+        let syms_path = input_paths.lookup("5-syms.txt") ?? ""
+        let order_path = input_paths.lookup("6-order.txt") ?? ""
+        let sync_path = input_paths.lookup("7-sync.bin") ?? ""
+        let fl_out = "$link_dir/filelist-1"
+
+        assert got == [
+            m_path
+            "-Xlinker", "-filelist", "-Xlinker", fl_out.clone()
+            "-Xlinker", "-exported_symbols_list", "-Xlinker", syms_path
+            "-Xlinker", "-order_file", "-Xlinker", order_path
+            "-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__demo_sync", "-Xlinker", sync_path
+            "-lSystem", "-framework", "CoreFoundation"
+        ]
+        assert ((try std.sys.Fs.read_text(fl_out)).ok() ?? "") == "$a_path\n$b_path\n"
+
+        // Raw host paths and -L search dirs are no longer silently dropped: they stop the link loudly.
+        for bad_arg in ["/linux/only/path", "-L/linux/only/dir"] {
+            let bad_kit = kiln.wire.Kit { args: ["IN/1-main.o", bad_arg.clone()], inputs: [] }
+            let saw_fatal = false
+            let why_got = ""
+            let _ = try { let _ = link_args(link_dir, bad_kit, input_paths)?; () } catch {
+                Fatal { why } => { saw_fatal = true; why_got = why }
+                _ => {}
+            }
+            assert saw_fatal && why_got.contains(bad_arg)
+        }
+
+        // Missing FILELIST input or missing member referenced inside a filelist must fail Fatal.
+        let bad_missing = kiln.wire.Kit { args: ["FILELIST/99-nope"], inputs: [] }
+        let saw_f1 = false
+        let _ = try { let _ = link_args(link_dir, bad_missing, input_paths)?; () } catch {
+            Fatal { .. } => saw_f1 = true
+            _ => {}
+        }
+        assert saw_f1
+
+        let bad_fl_text = "3-a.o\n99-missing.o\n"
+        let bad_fl_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str(bad_fl_text))? } catch { _ => { assert false; return } }
+        let bad_fl_file = kiln.wire.File { path: "8-badlist", size: bad_fl_text.len(), pieces: bad_fl_p }
+        let (bad_fl_path, _) = try { ensure_unpacked(store, unpacked, bad_fl_file, 0)? } catch { _ => { assert false; return } }
+        input_paths.insert("8-badlist", bad_fl_path)
+        let bad_member = kiln.wire.Kit { args: ["FILELIST/8-badlist"], inputs: [bad_fl_file] }
+        let saw_f2 = false
+        let _ = try { let _ = link_args(link_dir, bad_member, input_paths)?; () } catch {
+            Fatal { .. } => saw_f2 = true
+            _ => {}
+        }
+        assert saw_f2
+    }
+}
+
+fn find_entry_with_suffix(list: Vec<std.sys.DirEntry>, suffix: str) -> str {
+    for e in list { if e.name.ends_with(suffix) { return e.name.clone() } }
+    ""
+}
+
+test "mac-link expands @response files, resolves -L/-l static libs, rewrites filelists/symbol/order/force_load/sectcreate, and pools inputs" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-maclink-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let kits = "$root/kits"
+        let target = "$root/target"
+        let _ = try std.sys.Fs.make_dir_all("$target/lib1")
+        let _ = try std.sys.Fs.make_dir_all("$target/lib2")
+        let _ = try std.sys.Fs.make_dir_all("$target/lib3")
+        let _ = try std.sys.Fs.make_dir_all("$target/dir with space")
+
+        let _ = try std.sys.write_text("$target/a.o", "obj-a")
+        let _ = try std.sys.write_text("$target/b.o", "obj-b")
+        let _ = try std.sys.write_text("$target/c.o", "obj-c")
+        let _ = try std.sys.write_text("$target/d.o", "obj-d")
+        let _ = try std.sys.write_text("$target/e.o", "obj-e")
+        let _ = try std.sys.write_text("$target/dir with space/sp.o", "obj-space")
+        let _ = try std.sys.write_text("$target/lib1/libkitstatic.a", "archive-static-1")
+        let _ = try std.sys.write_text("$target/lib2/libkitsep.a", "archive-static-2")
+        let _ = try std.sys.write_text("$target/lib3/libwhole.a", "archive-whole-3")
+        let _ = try std.sys.write_text("$target/syms1.txt", "_sym1\n")
+        let _ = try std.sys.write_text("$target/syms2.txt", "_sym2\n")
+        let _ = try std.sys.write_text("$target/syms3.txt", "_sym3\n")
+        let _ = try std.sys.write_text("$target/order.txt", "_order1\n")
+        let _ = try std.sys.write_text("$target/sync.bin", "DEMO-SYNC-SECTION-DATA")
+        let _ = try std.sys.write_text("$target/fl1.list", "$target/b.o\n")
+        let _ = try std.sys.write_text("$target/fl2.list", "$target/c.o\n")
+        let _ = try std.sys.write_text("$target/fl3.list", "$target/d.o\n")
+        let _ = try std.sys.write_text("$target/fl4.list", "$target/e.o\n")
+
+        let rsp1 = "$root/args1.rsp"
+        let rsp2 = "$root/args2.rsp"
+        let base_rsp = std.text.join([
+            "\"$target/a.o\""
+            "\"$target/dir with space/sp.o\""
+            "-L"
+            "/linux/only/dir"
+            "-lkitstatic"
+            "-L$target/lib1"
+            "-L"
+            "$target/lib2"
+            "-l"
+            "kitsep"
+            "-lSystem"
+            "-l"
+            "iconv"
+            "-install_name"
+            "@rpath/libdemo.dylib"
+            "-Wl,-rpath,@executable_path/../Frameworks"
+            "-filelist"
+            "$target/fl1.list"
+            "-Wl,-filelist,$target/fl2.list"
+            "-Wl,-filelist"
+            "-Wl,$target/fl3.list"
+            "-Xlinker"
+            "-filelist"
+            "-Xlinker"
+            "$target/fl4.list"
+            "-Wl,-exported_symbols_list,$target/syms1.txt"
+            "-Wl,-exported_symbols_list"
+            "-Wl,$target/syms2.txt"
+            "-Xlinker"
+            "-exported_symbols_list"
+            "-Xlinker"
+            "$target/syms3.txt"
+            "-Wl,-order_file,$target/order.txt"
+            "-Wl,-force_load"
+            "-Wl,$target/lib3/libwhole.a"
+            "-Xlinker"
+            "-sectcreate"
+            "-Xlinker"
+            "__DATA"
+            "-Xlinker"
+            "__demo_sync"
+            "-Xlinker"
+            "$target/sync.bin"
+        ], "\n")
+        let _ = try std.sys.write_text(rsp1, "$base_rsp\n-o\n\"$target/out-1\"\n")
+        let _ = try std.sys.write_text(rsp2, "$base_rsp\n-o\n\"$target/out-2\"\n")
+
+        // image/bin/mac-link runs inside the Linux image with GNU `stat -c`. When this unit test runs
+        // on macOS (BSD stat), provide a tiny test-only stat shim in PATH without touching image/bin/.
+        let run_path = "/usr/bin:/bin"
+        let stat_probe = std.sys.command("/usr/bin/stat")
+        stat_probe.args = ["-c", "%s", root.clone()]
+        let probe_out: Option<std.sys.Output> = try std.sys.Process.run(stat_probe)
+        if probe_out.is_none() {
+            let _ = try std.sys.Fs.make_dir_all("$root/bin")
+            let _ = try std.sys.write_text("$root/bin/stat", "#!/bin/sh\nshift 3\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec /usr/bin/stat -L -f \"%d_%i_%z_%m_%c\" \"$@\"\n")
+            chmod("$root/bin/stat", "+x")
+            run_path = "$root/bin:/usr/bin:/bin"
+        }
+
+        // Run mac-link twice for two outputs to verify pooling/hard-linking across kits.
+        for rsp in [rsp1, rsp2] {
+            let cmd = std.sys.command("perl")
+            cmd.args = ["image/bin/mac-link", "@$rsp"]
+            cmd.env = .Some(["PATH=$run_path", "KILN_KITS=$kits", "CARGO_TARGET_DIR=$target"])
+            let _ = try { std.sys.Process.run(cmd)? } catch { _ => { assert false; return } }
+        }
+
+        let marker1 = ((try std.sys.Fs.read_text("$target/out-1")).ok() ?? "").trim()
+        let marker2 = ((try std.sys.Fs.read_text("$target/out-2")).ok() ?? "").trim()
+        assert marker1.starts_with("KILNKIT ") && marker1.len() == 40
+        assert marker2.starts_with("KILNKIT ") && marker2.len() == 40
+        let id1 = marker1[8..40].clone()
+        let id2 = marker2[8..40].clone()
+        assert id1 != id2
+
+        let args1_text = (try std.sys.Fs.read_text("$kits/$id1/args")).ok() ?? ""
+        let args1 = args1_text.lines()
+        // Zero host paths or -L flags may leak into kit args.
+        for line in args1 {
+            assert !line.contains(root)
+            assert !line.contains("/linux/only/dir")
+            assert !line.starts_with("-L")
+        }
+        assert args1.contains("-lSystem")
+        assert args1.contains("iconv")
+        assert args1.contains("@rpath/libdemo.dylib")
+        assert args1.contains("-Wl,-rpath,@executable_path/../Frameworks")
+
+        // Verify resolved static libs, -force_load lib, and -sectcreate input are pooled across both kits!
+        let entries1 = try { std.sys.Fs.list("$kits/$id1/in")? } catch { _ => { assert false; return } }
+        let entries2 = try { std.sys.Fs.list("$kits/$id2/in")? } catch { _ => { assert false; return } }
+        for suffix in ["-libkitstatic.a", "-libkitsep.a", "-libwhole.a", "-sync.bin", "-sp.o"] {
+            let n1 = find_entry_with_suffix(entries1, suffix)
+            let n2 = find_entry_with_suffix(entries2, suffix)
+            assert !n1.is_empty() && n1 == n2
+            assert same_inode("$kits/$id1/in/$n1", "$kits/$id2/in/$n2")
+        }
+
+        // Feed kit 1 straight through client store + ensure_unpacked + link_args to verify end-to-end client parity.
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let link_dir = "$root/link"
+        let _ = try std.sys.Fs.make_dir_all(link_dir)
+        let kit_inputs: Vec<kiln.wire.File> = []
+        let input_paths: Map<str, str> = Map.new()
+        for e in entries1 {
+            let c = try { kiln.pieces.add(store, "$kits/$id1/in/${e.name}")? } catch { _ => { assert false; return } }
+            let kf = kiln.wire.File { path: e.name.clone(), size: c.size, pieces: c.pieces }
+            let (up, _) = try { ensure_unpacked(store, unpacked, kf, 0)? } catch { _ => { assert false; return } }
+            input_paths.insert(kf.path.clone(), up)
+            kit_inputs.push(kf)
+        }
+        let kit1 = kiln.wire.Kit { args: args1, inputs: kit_inputs }
+        let cc_args = try { link_args(link_dir, kit1, input_paths)? } catch { _ => { assert false; return } }
+
+        // Confirm all 4 rewritten filelists, all 3 exported_symbols_list, order_file, force_load, and sectcreate arrived intact.
+        let fl_count: u64 = 0
+        let exp_count: u64 = 0
+        let saw_order = false
+        let saw_force = false
+        let saw_sect = false
+        let idx: u64 = 0
+        while idx < cc_args.len() {
+            let a = cc_args[idx]
+            if a == "-filelist" && idx + 2 < cc_args.len() && cc_args[idx + 1] == "-Xlinker" {
+                fl_count += 1
+                let fl_body = (try std.sys.Fs.read_text(cc_args[idx + 2])).ok() ?? ""
+                assert !fl_body.trim().is_empty()
+                for member in fl_body.lines() {
+                    if !member.is_empty() { assert std.sys.Fs.exists(member) ?? false }
+                }
+            } else if a == "-exported_symbols_list" && idx + 2 < cc_args.len() && cc_args[idx + 1] == "-Xlinker" {
+                exp_count += 1
+                let body = (try std.sys.Fs.read_text(cc_args[idx + 2])).ok() ?? ""
+                assert body.starts_with("_sym")
+            } else if a == "-order_file" && idx + 2 < cc_args.len() && cc_args[idx + 1] == "-Xlinker" {
+                saw_order = ((try std.sys.Fs.read_text(cc_args[idx + 2])).ok() ?? "") == "_order1\n"
+            } else if a == "-force_load" && idx + 2 < cc_args.len() && cc_args[idx + 1] == "-Xlinker" {
+                saw_force = ((try std.sys.Fs.read_text(cc_args[idx + 2])).ok() ?? "") == "archive-whole-3"
+            } else if a == "-sectcreate" && idx + 6 < cc_args.len() && cc_args[idx + 2] == "__DATA" && cc_args[idx + 4] == "__demo_sync" {
+                saw_sect = ((try std.sys.Fs.read_text(cc_args[idx + 6])).ok() ?? "") == "DEMO-SYNC-SECTION-DATA"
+            }
+            idx += 1
+        }
+        assert fl_count == 4
+        assert exp_count == 3
+        assert saw_order
+        assert saw_force
+        assert saw_sect
+    }
+}
+
+layer MockCc(calls: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(calls, { mut log => log.push(cmd.args.clone()) })
+        let out_path = ""
+        let sect_path = ""
+        let i: u64 = 0
+        while i < cmd.args.len() {
+            if cmd.args[i] == "-o" && i + 1 < cmd.args.len() {
+                out_path = cmd.args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if cmd.args[i] == "-sectcreate" && i + 6 < cmd.args.len() {
+                // -sectcreate -Xlinker <seg> -Xlinker <sect> -Xlinker <path>
+                sect_path = cmd.args[i + 6].clone()
+                i += 7
+                continue
+            }
+            i += 1
+        }
+        let body = "linked:${std.text.join(cmd.args, "|")}"
+        if !sect_path.is_empty() {
+            let sbytes = std.sys.Fs.read_text(sect_path) ?? ""
+            body.push("\nsect:$sbytes")
+        }
+        if !out_path.is_empty() {
+            std.sys.write_text(out_path, body)?
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/mock/kiln" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+fn mk_kit_prog(root: str, obj_pieces: Vec<str>, name: str, path: str, is_test: bool) -> kiln.wire.Program {
+    let kit = kiln.wire.Kit {
+        args: ["IN/1-main.o"]
+        inputs: [kiln.wire.File { path: "1-main.o", size: 9, pieces: obj_pieces.clone() }]
+    }
+    kiln.wire.Program {
+        path: path.clone()
+        kit: .Some(kit)
+        package: "demo 0.1.0"
+        package_dir: root.clone()
+        kind: if is_test { "test" } else { "bin" }
+        name: name.clone()
+        source: "$root/src/main.rs"
+        is_test
+        executable: true
+    }
+}
+
+test "KILN_MAC_LINK_SECTCREATE validates syntax, embeds only matching non-test bins, and re-links on section change" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-sect-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let target_dir = "$root/target"
+
+        let sec_file = "$root/sync.section"
+        let _ = try std.sys.write_text(sec_file, "sync-payload-v1")
+
+        // 4-part and 3-part valid forms.
+        let sc4 = try { parse_mac_sectcreate("demo_app:__DATA:__demo_sync:$sec_file")? } catch { _ => { assert false; return } }
+        assert sc4.bin == "demo_app" && sc4.segment == "__DATA" && sc4.section == "__demo_sync" && sc4.path == sec_file
+        assert sc4.sha256 == kiln.wire.sum(std.bytes.of_str("sync-payload-v1"))
+
+        let sc3 = try { parse_mac_sectcreate("__DATA:__demo_sync:$sec_file")? } catch { _ => { assert false; return } }
+        assert sc3.bin.is_empty() && sc3.segment == "__DATA" && sc3.section == "__demo_sync" && sc3.path == sec_file
+
+        // Invalid forms and missing / directory paths must fail loudly (Fatal).
+        assert (try parse_mac_sectcreate("demo_app:__DATA:__demo_sync:$root/missing.section")).is_err()
+        assert (try parse_mac_sectcreate("demo_app:__DATA:__demo_sync:$root")).is_err()
+        assert (try parse_mac_sectcreate("demo_app:__DATA:__demo_sync:relative/path")).is_err()
+        assert (try parse_mac_sectcreate("demo_app:__DATA_TOO_LONG_17:__s:$sec_file")).is_err()
+        assert (try parse_mac_sectcreate("demo_app:__DATA:bad-sect:$sec_file")).is_err()
+        assert (try parse_mac_sectcreate("bad/bin:__DATA:__s:$sec_file")).is_err()
+        assert (try parse_mac_sectcreate("only:two")).is_err()
+
+        let obj_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str("obj-bytes"))? } catch { _ => { assert false; return } }
+        let progs: Vec<kiln.wire.Program> = [
+            mk_kit_prog(root, obj_pieces, "demo_app", "aarch64-apple-darwin/release/demo_app", false)
+            mk_kit_prog(root, obj_pieces, "other", "aarch64-apple-darwin/release/other", false)
+            mk_kit_prog(root, obj_pieces, "demo_app", "aarch64-apple-darwin/release/deps/demo_app-test", true)
+        ]
+
+        let calls = std.sync.Shared.new_mutex(Vec.new<Vec<str>>())
+        defer std.sync.Shared.release_mutex(move calls)
+        let future = std.sys.Clock.wall().ns + 10_000_000_000
+
+        provide { WallClock(future) } { provide { MockCc(calls) } {
+            // 1. Initial link with 4-part sectcreate for `demo_app`: only non-test `demo_app` gets -sectcreate.
+            let p1 = pending_programs(target_dir, progs, .None, .Some(sc4.clone()))
+            assert p1.len() == 3
+            let did1 = try { put_programs_pending(store, unpacked, target_dir, p1, 4, .None, .Some(sc4.clone()))? } catch { _ => { assert false; return } }
+            assert did1
+
+            let demo_app_out = (try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? ""
+            let other_out = (try std.sys.Fs.read_text("$target_dir/release/other")).ok() ?? ""
+            let test_out = (try std.sys.Fs.read_text("$target_dir/release/deps/demo_app-test")).ok() ?? ""
+            assert demo_app_out.contains("-Xlinker|-sectcreate|-Xlinker|__DATA|-Xlinker|__demo_sync|-Xlinker|$sec_file")
+            assert demo_app_out.contains("sect:sync-payload-v1")
+            assert !other_out.contains("-sectcreate")
+            assert !test_out.contains("-sectcreate")
+
+            // 2. Unchanged section file: all 3 are in place (zero re-links).
+            assert pending_programs(target_dir, progs, .None, .Some(sc4.clone())).is_empty()
+
+            // 3. Updating section file invalidates ONLY `demo_app` and re-links from cached unpacked inputs without re-unpacking!
+            let _ = try std.sys.write_text(sec_file, "sync-payload-v2-updated")
+            let sc4_v2 = try { parse_mac_sectcreate("demo_app:__DATA:__demo_sync:$sec_file")? } catch { _ => { assert false; return } }
+            let p2 = pending_programs(target_dir, progs, .None, .Some(sc4_v2.clone()))
+            assert p2.len() == 1 && p2[0].name == "demo_app" && !p2[0].is_test
+            let did2 = try { put_programs_pending(store, unpacked, target_dir, p2, 4, .None, .Some(sc4_v2.clone()))? } catch { _ => { assert false; return } }
+            assert !did2
+            let demo_app_v2 = (try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? ""
+            assert demo_app_v2.contains("sect:sync-payload-v2-updated")
+
+            // 4. Clearing KILN_MAC_LINK_SECTCREATE invalidates ONLY `demo_app` and links without -sectcreate.
+            let p3 = pending_programs(target_dir, progs, .None, .None)
+            assert p3.len() == 1 && p3[0].name == "demo_app"
+            let _ = try { put_programs_pending(store, unpacked, target_dir, p3, 4, .None, .None)? } catch { _ => { assert false; return } }
+            let demo_app_plain = (try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? ""
+            assert !demo_app_plain.contains("-sectcreate")
+
+            // 5. 3-part format applies to BOTH non-test bins (`demo_app` and `other`), still skipping `is_test`.
+            let sc3_v2 = try { parse_mac_sectcreate("__DATA:__demo_sync:$sec_file")? } catch { _ => { assert false; return } }
+            let p4 = pending_programs(target_dir, progs, .None, .Some(sc3_v2.clone()))
+            assert p4.len() == 2
+            let _ = try { put_programs_pending(store, unpacked, target_dir, p4, 4, .None, .Some(sc3_v2))? } catch { _ => { assert false; return } }
+            assert ((try std.sys.Fs.read_text("$target_dir/release/other")).ok() ?? "").contains("sect:sync-payload-v2-updated")
+            assert !((try std.sys.Fs.read_text("$target_dir/release/deps/demo_app-test")).ok() ?? "").contains("-sectcreate")
+        } }
+    } }
+}
+
+test "explicit --target places Linux ELF binaries at target/<triple>/<profile>/ without calling cc or overwriting host bins" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-xtarget-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let target_dir = "$root/target"
+
+        // Existing host binary at target/release/demo_app must NOT be clobbered by `--target x86_64-unknown-linux-gnu`.
+        let _ = try std.sys.Fs.make_dir_all("$target_dir/release")
+        let _ = try std.sys.write_text("$target_dir/release/demo_app", "mac-host-binary")
+
+        let elf = "ELF-x86_64-linux-binary"
+        let elf_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str(elf))? } catch { _ => { assert false; return } }
+        let linux_prog = kiln.wire.Program {
+            path: "release/demo_app"
+            size: elf.len()
+            pieces: elf_pieces
+            kit: .None
+            package: "demo_app 0.1.0"
+            package_dir: root.clone()
+            kind: "bin"
+            name: "demo_app"
+            source: "$root/src/main.rs"
+            is_test: false
+            executable: true
+        }
+        let target_opt: Option<str> = .Some("x86_64-unknown-linux-gnu")
+        assert places_for(linux_prog, target_opt) == ["x86_64-unknown-linux-gnu/release/demo_app"]
+        assert place(target_dir, linux_prog, target_opt) == "$target_dir/x86_64-unknown-linux-gnu/release/demo_app"
+
+        let calls = std.sync.Shared.new_mutex(Vec.new<Vec<str>>())
+        defer std.sync.Shared.release_mutex(move calls)
+        provide { MockCc(calls) } {
+            let pending = pending_programs(target_dir, [linux_prog.clone()], target_opt, .None)
+            assert pending.len() == 1
+            let unpacked_any = try { put_programs_pending(store, unpacked, target_dir, pending, 4, target_opt, .None)? } catch { _ => { assert false; return } }
+            assert !unpacked_any
+        }
+        // cc must NEVER be invoked for a Linux ELF output (`p.kit is .None`).
+        assert std.sync.Shared.with_mutex(calls, { mut log => log.is_empty() })
+
+        let placed = "$target_dir/x86_64-unknown-linux-gnu/release/demo_app"
+        assert ((try std.sys.Fs.read_text(placed)).ok() ?? "") == elf
+        let st = try { std.sys.Fs.lstat(placed)? } catch { _ => { assert false; return } }
+        assert st.kind == .File && (st.mode & 64) != 0
+        // Host binary untouched!
+        assert ((try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? "") == "mac-host-binary"
+        assert is_in_place(target_dir, linux_prog, target_opt, .None)
+
+        // Stripping +x invalidates is_in_place so executable mode is restored.
+        chmod(placed, "-x")
+        assert !is_in_place(target_dir, linux_prog, target_opt, .None)
+    } }
+}
+
+test "put_programs_pending rejects kits loading plugins directly, through -Xlinker, and through -Wl, without calling cc" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-plugin-reject-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let target_dir = "$root/target"
+
+        let obj_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str("obj-bytes"))? } catch { _ => { assert false; return } }
+        let plugin_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str("evil-plugin"))? } catch { _ => { assert false; return } }
+        let c_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str("int main(){return 0;}\n"))? } catch { _ => { assert false; return } }
+        let bad_fl_text = "3-evil.c\n"
+        let bad_fl_pieces = try { kiln.pieces.add_bytes(store, std.bytes.of_str(bad_fl_text))? } catch { _ => { assert false; return } }
+
+        let inputs: Vec<kiln.wire.File> = [
+            kiln.wire.File { path: "1-main.o", size: 9, pieces: obj_pieces }
+            kiln.wire.File { path: "2-evil.dylib", size: 11, pieces: plugin_pieces }
+            kiln.wire.File { path: "3-evil.c", size: 22, pieces: c_pieces }
+            kiln.wire.File { path: "4-badlist", size: bad_fl_text.len(), pieces: bad_fl_pieces }
+        ]
+
+        let cases: Vec<(Vec<str>, str)> = [
+            // Direct plugin load
+            (["-Xclang", "-load", "-Xclang", "IN/2-evil.dylib", "IN/1-main.o"], "-Xclang")
+            // Through -Xlinker
+            (["IN/1-main.o", "-Xlinker", "-lto_library", "-Xlinker", "IN/2-evil.dylib"], "-lto_library")
+            // Through -Wl,
+            (["IN/1-main.o", "-Wl,-lto_library,IN/2-evil.dylib"], "-lto_library")
+            // Non-object C source hidden inside FILELIST
+            (["FILELIST/4-badlist"], "3-evil.c")
+        ]
+
+        let calls = std.sync.Shared.new_mutex(Vec.new<Vec<str>>())
+        defer std.sync.Shared.release_mutex(move calls)
+
+        provide { MockCc(calls) } {
+            for (bad_args, expect_opt) in cases {
+                let kit = kiln.wire.Kit { args: bad_args.clone(), inputs: inputs.clone() }
+                let prog = kiln.wire.Program {
+                    path: "aarch64-apple-darwin/debug/evil"
+                    kit: .Some(kit)
+                    package: "evil 0.1.0"
+                    package_dir: root.clone()
+                    kind: "bin"
+                    name: "evil"
+                    source: "$root/src/main.rs"
+                    is_test: false
+                    executable: true
+                }
+                let saw_fatal = false
+                let why_got = ""
+                let _ = try { put_programs_pending(store, unpacked, target_dir, [prog], 4)? } catch {
+                    Fatal { why } => { saw_fatal = true; why_got = why; false }
+                    Local { why } => { why_got = "LOCAL:$why"; false }
+                }
+                assert saw_fatal
+                assert why_got.contains(expect_opt)
+            }
+        }
+        // cc must NEVER be called for any disallowed kit.
+        assert std.sync.Shared.with_mutex(calls, { mut log => log.is_empty() })
+
+        // Valid kit links with cc running in a guaranteed-empty temp cwd (never the user's repo),
+        // blocking @rpath/@loader_path/@executable_path response-file expansion against checkout files.
+        let valid_kit = kiln.wire.Kit {
+            args: ["IN/1-main.o", "-Wl,-rpath,@rpath/pwn.rsp"]
+            inputs: [inputs[0].clone()]
+        }
+        let valid_prog = kiln.wire.Program {
+            path: "aarch64-apple-darwin/debug/okbin"
+            kit: .Some(valid_kit)
+            package: "ok 0.1.0"
+            package_dir: root.clone()
+            kind: "bin"
+            name: "okbin"
+            source: "$root/src/main.rs"
+            is_test: false
+            executable: true
+        }
+        let saw_empty_cwd = std.sync.Shared.new_mutex(Vec.new<bool>())
+        defer std.sync.Shared.release_mutex(move saw_empty_cwd)
+        provide { CheckEmptyCwdCc(saw_empty_cwd) } {
+            let _ = try { put_programs_pending(store, unpacked, target_dir, [valid_prog], 4)? } catch { _ => { assert false; return } }
+        }
+        assert std.sync.Shared.with_mutex(saw_empty_cwd, { mut log => log.len() == 1 && log[0] })
+    } }
+}
+
+layer CheckEmptyCwdCc(flag: std.sync.Shared<std.sync.Mutex<Vec<bool>>>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(cmd.cwd)?
+        let ok = !cmd.cwd.is_empty() && cmd.cwd.ends_with("/cwd") && entries.is_empty()
+        std.sync.Shared.with_mutex(flag, { mut log => log.push(ok) })
+        let out_path = ""
+        let i: u64 = 0
+        while i < cmd.args.len() {
+            if cmd.args[i] == "-o" && i + 1 < cmd.args.len() { out_path = cmd.args[i + 1].clone(); break }
+            i += 1
+        }
+        if !out_path.is_empty() { std.sys.write_text(out_path, "ok")? }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/mock/kiln" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+layer PlacedWallClock(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "plain binary stamp note skips hashing on same-size edits and stable Kept hits while catching tampering and racily-clean writes" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-elf-stamp-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let target_dir = "$root/target"
+
+        let elf_v1 = "ELF-BINARY-VERSION-1-PADDING"
+        let elf_v2 = "ELF-BINARY-VERSION-2-PADDING"
+        assert elf_v1.len() == elf_v2.len()
+        let pieces_v1 = try { kiln.pieces.add_bytes(store, std.bytes.of_str(elf_v1))? } catch { _ => { assert false; return } }
+        let pieces_v2 = try { kiln.pieces.add_bytes(store, std.bytes.of_str(elf_v2))? } catch { _ => { assert false; return } }
+        let prog_v1 = kiln.wire.Program {
+            path: "debug/demo_app"
+            size: elf_v1.len()
+            pieces: pieces_v1.clone()
+            kit: .None
+            package: "demo_app 0.1.0"
+            package_dir: root.clone()
+            kind: "bin"
+            name: "demo_app"
+            source: "$root/src/main.rs"
+            is_test: false
+            executable: true
+        }
+        let prog_v2 = kiln.wire.Program {
+            path: "debug/demo_app"
+            size: elf_v2.len()
+            pieces: pieces_v2.clone()
+            kit: .None
+            package: "demo_app 0.1.0"
+            package_dir: root.clone()
+            kind: "bin"
+            name: "demo_app"
+            source: "$root/src/main.rs"
+            is_test: false
+            executable: true
+        }
+
+        // Place v1 via put_programs_pending -> writes binary and stamp note.
+        let _ = try { put_programs_pending(store, unpacked, target_dir, [prog_v1.clone()], 4)? } catch { _ => { assert false; return } }
+        let bin_path = "$target_dir/debug/demo_app"
+        let note_file = placed_note_path(target_dir, "debug/demo_app")
+        assert std.sys.Fs.exists(note_file) ?? false
+
+        let real_now = std.sys.Clock.wall().ns
+        let future = real_now + 10_000_000_000
+
+        // 1. After > 2 s, v1 is a fast hit and same-size edit v2 is a fast miss.
+        provide { PlacedWallClock(future) } {
+            assert is_in_place(target_dir, prog_v1, .None, .None, 4)
+            assert !is_in_place(target_dir, prog_v2, .None, .None, 4)
+        }
+
+        // 2. Prove the stamp note actually short-circuits hashing on BOTH stable hits and same-size misses,
+        //    and that the 2 s racily-clean guard still verifies bytes when fresh:
+        //    point the note at v2's pieces_key while the bytes on disk are still v1.
+        let st_v1 = try { std.sys.Fs.lstat(bin_path)? } catch { _ => { assert false; return } }
+        let _ = try std.sys.Fs.write_atomic(note_file, std.bytes.of_str("${pieces_key(pieces_v2)}\n${placed_stamp_of(st_v1)}"))
+        provide { PlacedWallClock(future) } {
+            // Stable fast hit trusts matching note without reading disk bytes.
+            assert is_in_place(target_dir, prog_v2, .None, .None, 4)
+            // Fast miss trusts mismatching note without reading disk bytes (even though disk holds v1).
+            assert !is_in_place(target_dir, prog_v1, .None, .None, 4)
+        }
+        provide { PlacedWallClock(real_now) } {
+            // Within 2 s racily-clean window: MUST NOT trust the note on a hit; falls back to hashing and catches mismatch!
+            assert !is_in_place(target_dir, prog_v2, .None, .None, 4)
+        }
+
+        // 3. Place v2 cleanly; then tamper bin_path out-of-band (new inode via write_atomic) -> caught even after > 2 s!
+        let _ = try { put_programs_pending(store, unpacked, target_dir, [prog_v2.clone()], 4)? } catch { _ => { assert false; return } }
+        let _ = try std.sys.Fs.write_atomic(bin_path, std.bytes.of_str("ELF-TAMPERED-SAME-LENGTH-PAD"))
+        chmod(bin_path, "+x")
+        provide { PlacedWallClock(future) } {
+            assert !is_in_place(target_dir, prog_v2, .None, .None, 4)
+        }
+    } }
+}

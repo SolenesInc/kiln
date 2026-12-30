@@ -1,0 +1,320 @@
+namespace kiln.worker
+
+/// 30 seconds: healthy tailnet and GitHub `git ls-remote` calls finish in < 2 s; 30 s bounds
+/// unreachable or hung remotes so `check_refs_loop` cannot wedge.
+const LS_REMOTE_TIMEOUT_NS: u64 = 30_000_000_000
+
+fn git_command(args: Vec<str>, cwd: str) -> std.sys.Command {
+    let c = std.sys.command("/usr/bin/env")
+    let full: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "git"]
+    for a in args { full.push(a.clone()) }
+    c.args = full
+    if !cwd.is_empty() { c.cwd = cwd.clone() }
+    c
+}
+
+/// Checks the newest commit of `r#ref` in `repo` via `git ls-remote` with a bounded timeout.
+pub fn check_ref(s: Setup, repo: str, r#ref: str) -> kiln.wire.RefSeen needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !kiln.wire.is_safe_git_arg(repo) || !kiln.wire.is_safe_git_arg(r#ref) {
+        return kiln.wire.RefSeen { repo: repo.clone(), r#ref: r#ref.clone(), error: "invalid git repo or ref" }
+    }
+    let target = if r#ref.starts_with("refs/") || r#ref == "HEAD" { r#ref.clone() } else { "refs/heads/${r#ref}" }
+    let out = git_ls_remote(s, repo, target)
+    let commit = parse_ls_remote(out)
+    if commit.is_empty() && target != r#ref {
+        commit = parse_ls_remote(git_ls_remote(s, repo, r#ref))
+    }
+    if commit.is_empty() {
+        return kiln.wire.RefSeen { repo: repo.clone(), r#ref: r#ref.clone(), error: "git ls-remote found no commit for ${r#ref}" }
+    }
+    kiln.wire.RefSeen { repo: repo.clone(), r#ref: r#ref.clone(), commit }
+}
+
+fn git_ls_remote(s: Setup, repo: str, target: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let dir = "${s.folder}/builds"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let out_file = "$dir/ls-remote.out"
+    let err_file = "$dir/ls-remote.err"
+    defer {
+        let _ = try std.sys.Fs.remove(out_file)
+        let _ = try std.sys.Fs.remove(err_file)
+    }
+    let deadline = std.sys.Clock.now() + LS_REMOTE_TIMEOUT_NS
+    let c = git_command(["ls-remote", "--", repo.clone(), target.clone()], "")
+    let rc = try { run_cmd_until(c, out_file, err_file, { => std.sys.Clock.now() >= deadline })? } catch { _ => return "" }
+    let .Some(0) = rc else { return "" }
+    (try std.sys.Fs.read_text(out_file)).ok() ?? ""
+}
+
+fn parse_ls_remote(stdout: str) -> str {
+    for line in stdout.lines() {
+        let words = std.text.split_whitespace(line)
+        if !words.is_empty() && kiln.wire.is_git_sha(words[0]) {
+            return words[0].clone()
+        }
+    }
+    ""
+}
+
+/// Runs a `git` command in `cwd` (inheriting worker env so SSH/credential helpers work),
+/// aborting the whole process group if `stop()` becomes true.
+fn run_git_until(args: Vec<str>, cwd: str, log: str, stop: () -> bool from { stop }) -> Option<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    run_cmd_until(git_command(args, cwd), log, log, stop)?
+}
+
+fn version_cmp(a: str, b: str) -> std.Ordering {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let n = std.num.max(pa.len(), pb.len())
+    for i in 0..n {
+        let sa = pa.get_cloned(i) ?? "0"
+        let sb = pb.get_cloned(i) ?? "0"
+        let na: Option<u64> = try std.num.parse_u64(sa)
+        let nb: Option<u64> = try std.num.parse_u64(sb)
+        let ord = match (na, nb) {
+            (.Some(x), .Some(y)) => x.cmp(y)
+            _ => std.text.cmp(sa, sb)
+        }
+        if ord != .Equal { return ord }
+    }
+    .Equal
+}
+
+fn read_toolchain_in(dir: str, boundary: str) -> str needs { std.sys.Fs } {
+    let toml_path = "$dir/rust-toolchain.toml"
+    if (try std.sys.Fs.resolve(toml_path)).ok() is .Some(real) {
+        if kiln.wire.within(boundary, real).is_some() {
+            if (try std.sys.Fs.read_text(real)).ok() is .Some(text) {
+                if (try toml.parse(text)).ok() is .Some(v) {
+                    let ch = if v.get("toolchain") is .Some(tc) { tc.get_str("channel") ?? "" } else { v.get_str("channel") ?? "" }
+                    if !ch.is_empty() { return ch }
+                }
+            }
+        }
+    }
+    let plain_path = "$dir/rust-toolchain"
+    if (try std.sys.Fs.resolve(plain_path)).ok() is .Some(real) {
+        if kiln.wire.within(boundary, real).is_some() {
+            if (try std.sys.Fs.read_text(real)).ok() is .Some(text) {
+                for line in text.lines() {
+                    let trimmed = line.trim()
+                    if !trimmed.is_empty() && !trimmed.starts_with("#") { return trimmed }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Picks the installed Rust toolchain matching `rust-toolchain(.toml)` walking from `start_dir`
+/// up to `root` (staying inside `boundary`). Supports exact versions (`1.100.0`), minor channels
+/// (`1.100` -> newest `1.100.*`), and `stable`/unspecified (-> newest installed toolchain).
+fn pick_rust(start_dir: str, root: str, boundary: str, available: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if available.is_empty() { return .Err("worker has no Rust toolchains") }
+    let sorted = available.clone()
+    sorted.sort_by { a, b => version_cmp(a, b) }
+    let wanted = ""
+    let at = start_dir.clone()
+    loop {
+        if kiln.wire.within(root, at).is_none() || kiln.wire.within(boundary, at).is_none() { break }
+        wanted = read_toolchain_in(at, boundary)
+        if !wanted.is_empty() || at == root || at == boundary { break }
+        at = try { std.path.parent(at)? } catch { _ => break }
+    }
+    if wanted.is_empty() || wanted == "stable" { return .Ok(sorted[sorted.len() - 1].clone()) }
+    if sorted.contains(wanted) { return .Ok(wanted) }
+    let prefix = "$wanted."
+    let matched = ""
+    for v in sorted {
+        if v.starts_with(prefix) { matched = v.clone() }
+    }
+    if !matched.is_empty() { return .Ok(matched) }
+    .Err("worker does not have Rust $wanted")
+}
+
+@derive(std.Json)
+struct MetaRoot { workspace_root: str = "", target_directory: str = "" }
+
+fn split_env_pairs(pairs: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        if (try p.find("=")).ok() is .Some(at) {
+            out.push((p[0..at].clone(), p[at + 1..p.len()].clone()))
+        }
+    }
+    out
+}
+
+/// Checks out `job.commit`, builds the exact same canonical `/src` Request as a pushing client,
+/// and compiles it into `zones/<zone>/results/<image>/<key>`. Returns `(end, cargo_ms, key)`.
+pub fn run_warm_job(
+    s: Setup
+    server: Server
+    job: kiln.wire.WarmJob
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    stop: () -> bool from { stop }
+) -> (End, i64, str) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !kiln.wire.is_safe_git_arg(job.repo) || !kiln.wire.is_safe_git_arg(job.r#ref) || !kiln.wire.is_git_sha(job.commit) {
+        return (.Broken("invalid warm job git reference"), 0, "")
+    }
+    if !job.dir.is_empty() && !kiln.wire.is_inside(job.dir) {
+        return (.Broken("warm dir leaves the checkout"), 0, "")
+    }
+    let bdir = build_dir(s, job.build)
+    let checkout = "$bdir/checkout"
+    let git_log = "$bdir/git.log"
+    let _ = try std.sys.Fs.remove_tree(bdir)
+    if (try std.sys.Fs.make_dir_all(checkout)).is_err() {
+        return (.Broken("could not create warm checkout folder"), 0, "")
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(checkout) }
+
+    if stop() { return (.Stopped, 0, "") }
+    let init_rc = try { run_git_until(["init", "-q"], checkout, git_log, stop)? } catch { _ => return (.Broken("git init failed"), 0, "") }
+    let .Some(0) = init_rc else { return (if init_rc.is_none() { .Stopped } else { .Broken("git init failed") }, 0, "") }
+
+    let ref_spec = if job.r#ref.starts_with("refs/") || job.r#ref == "HEAD" { job.r#ref.clone() } else { "refs/heads/${job.r#ref}" }
+    let fetch_rc = try { run_git_until(["fetch", "-q", "--no-tags", "--depth=1", "--", job.repo.clone(), ref_spec.clone()], checkout, git_log, stop)? } catch { _ => return (.Broken("git fetch failed"), 0, "") }
+    let .Some(frc) = fetch_rc else { return (.Stopped, 0, "") }
+    if frc != 0 && ref_spec != job.r#ref {
+        ref_spec = job.r#ref.clone()
+        let retry_rc = try { run_git_until(["fetch", "-q", "--no-tags", "--depth=1", "--", job.repo.clone(), ref_spec.clone()], checkout, git_log, stop)? } catch { _ => return (.Broken("git fetch failed"), 0, "") }
+        let .Some(rrc) = retry_rc else { return (.Stopped, 0, "") }
+        frc = rrc
+    }
+    if frc != 0 {
+        let why = last_line((try std.sys.Fs.read_text(git_log)).ok() ?? "")
+        return (.Broken("git fetch failed: $why"), 0, "")
+    }
+    let co_rc = try { run_git_until(["checkout", "-q", "--detach", job.commit.clone()], checkout, git_log, stop)? } catch { _ => return (.Broken("git checkout failed"), 0, "") }
+    let .Some(crc) = co_rc else { return (.Stopped, 0, "") }
+    if crc != 0 {
+        // Fallback when another commit landed on `ref` after `ls-remote` and pushed `job.commit` past depth=1.
+        let deep_args: Vec<str> = if std.sys.Fs.exists("$checkout/.git/shallow") ?? false {
+            ["fetch", "-q", "--no-tags", "--unshallow", "--", job.repo.clone(), ref_spec]
+        } else {
+            ["fetch", "-q", "--no-tags", "--", job.repo.clone(), ref_spec]
+        }
+        let deep_rc = try { run_git_until(deep_args, checkout, git_log, stop)? } catch { _ => return (.Broken("git fetch failed"), 0, "") }
+        let .Some(0) = deep_rc else { return (if deep_rc.is_none() { .Stopped } else { .Broken("git fetch failed") }, 0, "") }
+        let co2_rc = try { run_git_until(["checkout", "-q", "--detach", job.commit.clone()], checkout, git_log, stop)? } catch { _ => return (.Broken("git checkout failed"), 0, "") }
+        let .Some(0) = co2_rc else { return (if co2_rc.is_none() { .Stopped } else { .Broken("git checkout ${job.commit} failed") }, 0, "") }
+    }
+    if stop() { return (.Stopped, 0, "") }
+
+    let checkout_real = try { std.sys.Fs.resolve(checkout)? } catch { _ => return (.Broken("warm checkout vanished"), 0, "") }
+    let raw_checkout_dir = if job.dir.is_empty() { checkout_real.clone() } else { "$checkout_real/${job.dir}" }
+    let checkout_dir = try { std.sys.Fs.resolve(raw_checkout_dir)? } catch { _ => return (.Broken("warm dir does not exist"), 0, "") }
+    if kiln.wire.within(checkout_real, checkout_dir).is_none() {
+        return (.Broken("warm dir leaves the checkout"), 0, "")
+    }
+
+    let words: Vec<str> = []
+    for w in std.text.split_whitespace(job.command) { if !w.is_empty() { words.push(w.clone()) } }
+    let cmd = try { kiln.cargo.parse(words)? } catch { kiln.cargo.Unhandled { why } => return (.Broken("unsupported warm command: $why"), 0, "") }
+    let effective_dir = checkout_dir.clone()
+    let resolved_manifest: Option<str> = .None
+    if cmd.manifest_path is .Some(mp) {
+        let joined = if mp.starts_with("/") { mp.clone() } else { std.path.normalize(std.path.join(checkout_dir, mp)) }
+        let real_mp = try { std.sys.Fs.resolve(joined)? } catch { _ => return (.Broken("warm --manifest-path does not exist"), 0, "") }
+        if kiln.wire.within(checkout_real, real_mp).is_none() {
+            return (.Broken("warm --manifest-path leaves the checkout"), 0, "")
+        }
+        resolved_manifest = .Some(real_mp.clone())
+        effective_dir = std.path.parent(real_mp) ?? checkout_dir.clone()
+    }
+    let project = try { kiln.project.find_within(effective_dir, checkout_real, s.allow_http_fetch)? } catch { kiln.project.Bad { why } => return (.Broken(if why.is_empty() { "warm repo has no kiln.toml" } else { why }), 0, "") }
+    if !s.image_id.starts_with("${project.image}-") {
+        return (.Broken("worker image ${s.image_id} does not match ${project.image}"), 0, "")
+    }
+    let extra_manifest_arg: Option<str> = .None
+    if resolved_manifest is .Some(real_mp) {
+        let .Some(s_mp) = kiln.wire.sandbox_path(project.root, real_mp) else {
+            return (.Broken("warm --manifest-path leaves the project"), 0, "")
+        }
+        if (try std.path.file_name(real_mp)).ok() != .Some("Cargo.toml") {
+            extra_manifest_arg = .Some(s_mp)
+        }
+    }
+    let .Some(sandbox_dir) = kiln.wire.sandbox_path(project.root, effective_dir) else {
+        return (.Broken("warm dir leaves the project"), 0, "")
+    }
+    let active_fetches = kiln.project.select_fetches(project.fetches, job.target)
+
+    let rust = match pick_rust(effective_dir, project.root, checkout_real, s.rusts) {
+        .Ok(r) => r
+        .Err(why) => return (.Broken(why), 0, "")
+    }
+
+    // Discover workspace root and target directory inside the read-only, network-free sandbox.
+    let meta_out = "$bdir/meta.json"
+    let meta_err = "$bdir/meta.err"
+    let meta_places = Places { image: s.image.clone(), rust: rust.clone(), source: project.root.clone(), root: kiln.wire.SANDBOX_ROOT.clone(), cargo: "${zone_dir(s, job.zone)}/cargo" }
+    let meta_rc = try { run_until(metadata_command(meta_places, sandbox_dir, extra_manifest_arg, s.idle_priority), meta_out, meta_err, stop)? } catch { _ => return (.Broken("cargo metadata failed"), 0, "") }
+    let .Some(mrc) = meta_rc else { return (.Stopped, 0, "") }
+    if mrc != 0 {
+        let why = last_line((try std.sys.Fs.read_text(meta_err)).ok() ?? "")
+        return (.Broken("cargo metadata failed: $why"), 0, "")
+    }
+    let meta_text = (try std.sys.Fs.read_text(meta_out)).ok() ?? ""
+    let .Some(meta) = (try std.json.decode<MetaRoot>(meta_text)).ok() else {
+        return (.Broken("cargo metadata output was unreadable"), 0, "")
+    }
+    let .Some(ws_rel) = kiln.wire.within(kiln.wire.SANDBOX_ROOT, meta.workspace_root) else {
+        return (.Broken("warm workspace lies outside /src"), 0, "")
+    }
+    let local_ws = if ws_rel.is_empty() { project.root.clone() } else { "${project.root}/$ws_rel" }
+    let meta_target_rel = kiln.wire.within(kiln.wire.SANDBOX_ROOT, meta.target_directory) ?? ""
+
+    let raw_paths = try { kiln.project.raw_paths(project)? } catch { kiln.project.Bad { why } => return (.Broken(why), 0, "") }
+    if kiln.wire.within(project.root, "$local_ws/Cargo.lock") is .Some(lock) {
+        if !raw_paths.contains(lock) && (std.sys.Fs.exists("${project.root}/$lock") ?? false) {
+            raw_paths.push(lock)
+            raw_paths.sort()
+        }
+    }
+    let store = store_of(s, job.zone)
+    let files: Vec<kiln.wire.File> = []
+    for rel in raw_paths {
+        if rel == "target" || rel.starts_with("target/") { continue }
+        if !meta_target_rel.is_empty() && (rel == meta_target_rel || rel.starts_with("$meta_target_rel/")) { continue }
+        if kiln.project.is_covered_by_fetch(rel, active_fetches) { continue }
+        let full = "${project.root}/$rel"
+        let at = try { std.sys.Fs.lstat(full)? } catch { _ => continue }
+        if at.kind == .Symlink {
+            let target_link = try { std.sys.Fs.read_link(full)? } catch { _ => return (.Broken("could not read symlink $rel"), 0, "") }
+            files.push(kiln.wire.File { path: rel.clone(), link: target_link })
+        } else if at.kind == .Dir {
+            return (.Broken("$rel is a git submodule"), 0, "")
+        } else if at.kind == .File {
+            let content = try { kiln.pieces.add(store, full)? } catch { _ => return (.Broken("could not store $rel"), 0, "") }
+            files.push(kiln.wire.File { path: rel.clone(), exec: at.mode & 64 != 0, size: content.size, pieces: content.pieces })
+        }
+    }
+
+    let wargs = kiln.cargo.worker_args(cmd)
+    if extra_manifest_arg is .Some(s_mp) { wargs.push("--manifest-path"); wargs.push(s_mp) }
+    let env = try { kiln.project.select_env(project.env, split_env_pairs(job.env))? } catch { kiln.project.Bad { why } => return (.Broken(why), 0, "") }
+    let request = try { kiln.project.make_request(project.root, effective_dir, local_ws, job.target, rust, wargs, env, files, active_fetches)? } catch { kiln.project.Bad { why } => return (.Broken(why), 0, "") }
+    let body = std.bytes.of_str(std.json.encode(request))
+    let validated = try { kiln.wire.parse_request(body, s.allow_http_fetch)? } catch { kiln.wire.Refused { why } => return (.Broken(why), 0, "") }
+    let key = kiln.wire.key(body)
+    let address = kiln.wire.Address { zone: job.zone.clone(), image: s.image_id.clone(), key: key.clone() }
+    if read_result(s, address).is_some() {
+        say("warm #${job.build} already cached locally ($key)")
+        return (.Done, 0, key)
+    }
+    let keyed = (try kiln.remote.post<kiln.wire.WarmKeyed, kiln.wire.WarmKey>(
+        "${server.url}/v1/worker/warm-key"
+        server.key
+        kiln.wire.WarmKey { build: job.build, key: key.clone() }
+    )).ok()
+    if keyed is .Some(ans) && ans.already_kept {
+        say("warm #${job.build} already cached on another worker ($key)")
+        return (.Skipped, 0, key)
+    }
+    say("warming #${job.build} (${job.commit[0..std.num.min(8, job.commit.len())]}): cargo ${std.text.join(validated.args, " ")} for ${validated.target} in ${validated.dir}")
+    let (end, ms) = build(s, Work { id: job.build, address, home: job.home.clone(), request: validated }, kit_cache, fetch_locks, stop)
+    (end, ms, key)
+}

@@ -1,0 +1,33 @@
+namespace kiln.machine
+
+/// The functions in `machine.c`.
+pub shareable extern service Native {
+    fn become(args: [u8]) -> i32 = "kiln_become"
+    fn become_env(args: [u8], env: [u8]) -> i32 = "kiln_become_env"
+    fn load() -> f64 = "kiln_load"
+    fn cores() -> u32 = "kiln_cores"
+}
+
+fn pack_nul_strings(items: Vec<str>) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for item in items {
+        bytes.push_str(item)
+        bytes.push_byte(0)
+    }
+    bytes
+}
+
+/// Turns this process into another program. Answers only when that failed.
+pub fn become(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+    let _ = Native.become(pack_nul_strings(args))
+    std.sys.Stdio.eprintln("kiln: could not start ${args[0]}")
+    127
+}
+
+/// Turns this process into another program with `env` (`KEY=VALUE` entries) overlaid onto the
+/// inherited environment without mutating this process's environment or exposing values in argv.
+pub fn become_with_env(args: Vec<str>, env: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+    let _ = Native.become_env(pack_nul_strings(args), pack_nul_strings(env))
+    std.sys.Stdio.eprintln("kiln: could not start ${args[0]}")
+    127
+}

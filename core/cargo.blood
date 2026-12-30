@@ -1,0 +1,276 @@
+namespace kiln.cargo
+
+@derive(Eq, Show)
+pub enum Kind { Build, Check, Clippy, Run, Test }
+
+@derive(Copy, Eq, Show)
+pub enum MessageFormat { Human, Short, Json, JsonRenderDiagnostics }
+
+/// The command is one that kiln leaves to the local cargo.
+@derive(Eq, Show)
+pub struct Unhandled { pub why: str }
+
+/// A cargo command, split into the parts that the worker's cargo and the client need.
+@derive(Eq, Show)
+pub struct Command {
+    pub kind: Kind
+    /// For the worker's cargo.
+    pub build: Vec<str> = []
+    /// For the program or the tests that the client starts.
+    pub program: Vec<str> = []
+    /// The choices that a separate run of the doc tests repeats: packages, features and profile.
+    pub choices: Vec<str> = []
+    /// `--locked` and its relatives, which the client's own cargo checks.
+    pub lock: Vec<str> = []
+    pub profile: str = "dev"
+    pub color: str = "auto"
+    pub message_format: MessageFormat = .Human
+    pub target: Option<str> = .None
+    pub target_dir: Option<str> = .None
+    pub manifest_path: Option<str> = .None
+    pub quiet: bool = false
+    pub no_run: bool = false
+    pub no_fail_fast: bool = false
+    pub packages: Vec<str> = []
+    pub excluded: Vec<str> = []
+    pub workspace: bool = false
+    /// The command names its targets, as in `--lib` or `--test runs`.
+    pub picks: bool = false
+}
+
+@derive(Copy, Eq)
+enum Use {
+    /// For the worker, and for doc tests.
+    Choice
+    Package
+    Exclude
+    Workspace
+    /// For the worker, and names targets.
+    Pick
+    /// For the worker alone.
+    Pass
+    Lock
+    Drop
+    Quiet
+    NoRun
+    NoFailFast
+    Release
+    Profile
+    Color
+    MessageFormat
+    Target
+    TargetDir
+    ManifestPath
+}
+
+struct Option2 { long: str, short: str, takes_value: bool, means: Use }
+
+fn known() -> Vec<Option2> {
+    [
+        Option2 { long: "--package", short: "-p", takes_value: true, means: .Package }
+        Option2 { long: "--workspace", short: "", takes_value: false, means: .Workspace }
+        Option2 { long: "--all", short: "", takes_value: false, means: .Workspace }
+        Option2 { long: "--exclude", short: "", takes_value: true, means: .Exclude }
+        Option2 { long: "--features", short: "-F", takes_value: true, means: .Choice }
+        Option2 { long: "--all-features", short: "", takes_value: false, means: .Choice }
+        Option2 { long: "--no-default-features", short: "", takes_value: false, means: .Choice }
+        Option2 { long: "--release", short: "-r", takes_value: false, means: .Release }
+        Option2 { long: "--profile", short: "", takes_value: true, means: .Profile }
+        Option2 { long: "--lib", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--bins", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--bin", short: "", takes_value: true, means: .Pick }
+        Option2 { long: "--examples", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--example", short: "", takes_value: true, means: .Pick }
+        Option2 { long: "--tests", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--test", short: "", takes_value: true, means: .Pick }
+        Option2 { long: "--benches", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--bench", short: "", takes_value: true, means: .Pick }
+        Option2 { long: "--all-targets", short: "", takes_value: false, means: .Pick }
+        Option2 { long: "--keep-going", short: "", takes_value: false, means: .Pass }
+        Option2 { long: "--ignore-rust-version", short: "", takes_value: false, means: .Pass }
+        Option2 { long: "--no-deps", short: "", takes_value: false, means: .Pass }
+        Option2 { long: "--verbose", short: "-v", takes_value: false, means: .Pass }
+        Option2 { long: "--jobs", short: "-j", takes_value: true, means: .Drop }
+        Option2 { long: "--locked", short: "", takes_value: false, means: .Lock }
+        Option2 { long: "--offline", short: "", takes_value: false, means: .Lock }
+        Option2 { long: "--frozen", short: "", takes_value: false, means: .Lock }
+        Option2 { long: "--quiet", short: "-q", takes_value: false, means: .Quiet }
+        Option2 { long: "--no-run", short: "", takes_value: false, means: .NoRun }
+        Option2 { long: "--no-fail-fast", short: "", takes_value: false, means: .NoFailFast }
+        Option2 { long: "--color", short: "", takes_value: true, means: .Color }
+        Option2 { long: "--message-format", short: "", takes_value: true, means: .MessageFormat }
+        Option2 { long: "--target", short: "", takes_value: true, means: .Target }
+        Option2 { long: "--target-dir", short: "", takes_value: true, means: .TargetDir }
+        Option2 { long: "--manifest-path", short: "", takes_value: true, means: .ManifestPath }
+    ]
+}
+
+/// The option that `arg` starts, and the value written in the same argument.
+fn read_option(options: Vec<Option2>, arg: str) -> Option<(u64, Option<str>)> {
+    for i in 0..options.len() {
+        let long = options[i].long
+        let short = options[i].short
+        if arg == long || (!short.is_empty() && arg == short) { return .Some((i, .None)) }
+        if !options[i].takes_value { continue }
+        if arg.starts_with("$long=") { return .Some((i, .Some(arg[long.len() + 1..arg.len()].clone()))) }
+        if !short.is_empty() && !arg.starts_with("--") && arg.starts_with(short) {
+            let from: u64 = if arg.starts_with("$short=") { 3 } else { 2 }
+            return .Some((i, .Some(arg[from..arg.len()].clone())))
+        }
+    }
+    .None
+}
+
+fn kind_of(word: str) -> Option<Kind> {
+    match word {
+        "build" | "b" => .Some(.Build)
+        "check" | "c" => .Some(.Check)
+        "clippy" => .Some(.Clippy)
+        "run" | "r" => .Some(.Run)
+        "test" | "t" => .Some(.Test)
+        _ => .None
+    }
+}
+
+/// Reads `--quiet`/`-q` and `--color` from raw cargo arguments before `--`, even if another
+/// option or value is unsupported, so early local fallbacks honor quiet and color.
+pub fn display_options(args: Vec<str>) -> (bool, str) {
+    if args.is_empty() { return (false, "auto") }
+    let .Some(kind) = kind_of(args[0]) else { return (false, "auto") }
+    let options = known()
+    let quiet = false
+    let color = "auto"
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" { break }
+        if !arg.starts_with("-") {
+            if kind == .Run { break }
+            continue
+        }
+        if arg == "-vv" { continue }
+        let .Some((at, written)) = read_option(options, arg) else { continue }
+        let value = written
+        if options[at].takes_value && value is .None {
+            if i >= args.len() { break }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        match options[at].means {
+            .Quiet => quiet = true
+            .Color => color = value ?? "auto"
+            _ => {}
+        }
+    }
+    (quiet, color)
+}
+
+/// Reads the arguments of `cargo`. An option that is not in the table goes to the local cargo, so kiln never
+/// guesses what an option means.
+pub fn parse(args: Vec<str>) -> Command fails { Unhandled } {
+    if args.is_empty() { fail Unhandled { why: "" } }
+    let .Some(kind) = kind_of(args[0]) else { fail Unhandled { why: "" } }
+    let c = Command { kind }
+    let options = known()
+    let i: u64 = 1
+    let filter = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            while i < args.len() { c.program.push(args[i].clone()); i += 1 }
+            break
+        }
+        if !arg.starts_with("-") {
+            if c.kind == .Run {
+                c.program.push(arg)
+                while i < args.len() { c.program.push(args[i].clone()); i += 1 }
+                break
+            }
+            if c.kind != .Test || filter { fail Unhandled { why: "Unsupported Cargo argument $arg" } }
+            filter = true
+            c.program.push(arg)
+            continue
+        }
+        if arg == "-vv" { c.build.push(arg); continue }
+        if c.kind == .Test && arg == "--doc" { fail Unhandled { why: "Local Cargo runs doc tests" } }
+        let .Some((at, written)) = read_option(options, arg) else { fail Unhandled { why: "Unsupported Cargo option $arg" } }
+        let value = written
+        let given: Vec<str> = [arg.clone()]
+        if options[at].takes_value && value is .None {
+            if i >= args.len() { fail Unhandled { why: "Option $arg requires a value" } }
+            value = .Some(args[i].clone())
+            given.push(args[i].clone())
+            i += 1
+        }
+        match options[at].means {
+            .Package => c.packages.push((value ?? "").clone())
+            .Exclude => c.excluded.push((value ?? "").clone())
+            .Workspace => c.workspace = true
+            _ => {}
+        }
+        match options[at].means {
+            .Choice | .Package | .Exclude | .Workspace => for g in given { c.build.push(g.clone()); c.choices.push(g.clone()) }
+            .Pick => {
+                c.picks = true
+                for g in given { c.build.push(g.clone()) }
+            }
+            .Pass => for g in given { c.build.push(g.clone()) }
+            .Lock => c.lock.push(arg)
+            .Drop => {}
+            .Quiet => { c.quiet = true; c.build.push(arg) }
+            .NoRun => c.no_run = true
+            .NoFailFast => c.no_fail_fast = true
+            .Release => { c.profile = "release"; c.build.push("--release"); c.choices.push("--release") }
+            .Profile => {
+                c.profile = value ?? ""
+                if !kiln.wire.is_name(c.profile) { fail Unhandled { why: "Unsupported profile name in $arg" } }
+                for g in given { c.build.push(g.clone()); c.choices.push(g.clone()) }
+            }
+            .Color => c.color = value ?? ""
+            .MessageFormat => {
+                let fmt = value ?? ""
+                c.message_format = match fmt {
+                    "human" => .Human
+                    "short" => .Short
+                    "json" => .Json
+                    "json-render-diagnostics" => .JsonRenderDiagnostics
+                    _ => fail Unhandled { why: "Unsupported --message-format=$fmt (kiln supports human, short, json, and json-render-diagnostics)" }
+                }
+            }
+            .Target => {
+                let triple = value ?? ""
+                if !kiln.wire.is_target(triple) { fail Unhandled { why: "kiln does not support target $triple" } }
+                if c.target.is_some() { fail Unhandled { why: "kiln supports one --target per command" } }
+                c.target = .Some(triple)
+            }
+            .TargetDir => {
+                let td = value ?? ""
+                if td.is_empty() { fail Unhandled { why: "--target-dir requires a path" } }
+                c.target_dir = .Some(td)
+            }
+            .ManifestPath => {
+                let mp = value ?? ""
+                if mp.is_empty() { fail Unhandled { why: "--manifest-path requires a path" } }
+                c.manifest_path = .Some(mp)
+            }
+        }
+    }
+    if c.no_run && c.kind != .Test { fail Unhandled { why: "--no-run is only supported with cargo test" } }
+    if c.kind == .Build && !c.program.is_empty() { fail Unhandled { why: "cargo build arguments after -- are not supported by kiln" } }
+    c
+}
+
+/// The arguments for the worker's cargo.
+pub fn worker_args(c: Command) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(match c.kind { .Build | .Run => "build", .Check => "check", .Clippy => "clippy", .Test => "test" })
+    if c.kind == .Test { out.push("--no-run") }
+    for a in c.build { out.push(a.clone()) }
+    if c.kind == .Clippy && !c.program.is_empty() {
+        out.push("--")
+        for a in c.program { out.push(a.clone()) }
+    }
+    out
+}

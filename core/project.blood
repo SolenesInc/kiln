@@ -1,0 +1,343 @@
+namespace kiln.project
+
+/// A declarative `[[fetch]]` entry from `kiln.toml` before target filtering.
+@derive(Eq, Show)
+pub struct FetchSpec {
+    pub url: str
+    pub sha256: str
+    pub dest: str
+    pub target: str = ""
+    pub strip_components: u64 = 0
+}
+
+/// What `kiln.toml` says. Shared by the client and by the worker's warm-ref builder so both
+/// produce identical canonical `/src` requests and keys for the same commit.
+@derive(Eq, Show)
+pub struct Project {
+    /// Resolved sandbox root mounted at `/src` (equals the folder of `kiln.toml` when `root = "."`,
+    /// or an ancestor folder when e.g. `rust/kiln.toml` sets `root = ".."`).
+    pub root: str
+    /// Path to `kiln.toml` relative to `root` (e.g. `"kiln.toml"` or `"rust/kiln.toml"`).
+    pub manifest: str = "kiln.toml"
+    pub image: str
+    pub inputs: Vec<str>
+    pub extra_inputs: Vec<str> = []
+    pub env: Vec<str> = []
+    pub fetches: Vec<FetchSpec> = []
+}
+
+@derive(Eq, Show)
+pub struct Bad { pub why: str }
+
+fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+/// The folder containing this project's `kiln.toml` (distinct per workspace even when `root = ".."`).
+pub fn manifest_dir(p: Project) -> str {
+    let parent = std.path.parent(p.manifest) ?? ""
+    if parent.is_empty() || parent == "." { p.root.clone() } else { "${p.root}/$parent" }
+}
+
+pub fn is_secret(path: str) -> bool {
+    kiln.wire.is_secret_name(std.path.file_name(path) ?? path)
+}
+
+pub fn has_git_segment(path: str) -> bool {
+    kiln.wire.has_git_segment(path)
+}
+
+/// The nearest folder with a `kiln.toml`, from `dir` upward, stopping at `boundary` (or `/` if empty).
+pub fn find_within(dir: str, boundary: str, allow_http_fetch: bool = false) -> Project needs { std.sys.Fs } fails { Bad } {
+    let at = dir.clone()
+    loop {
+        if !boundary.is_empty() && kiln.wire.within(boundary, at).is_none() { fail bad("") }
+        let manifest = "$at/kiln.toml"
+        if (try std.sys.Fs.lstat(manifest)).ok() is .Some(st) {
+            if !boundary.is_empty() {
+                let real = try { std.sys.Fs.resolve(manifest)? } catch { _ => fail bad("Could not read kiln.toml") }
+                if kiln.wire.within(boundary, real).is_none() { fail bad("kiln.toml points outside the checkout") }
+            }
+            if st.kind == .File || st.kind == .Symlink { return read(at, boundary, allow_http_fetch)? }
+        }
+        if !boundary.is_empty() && at == boundary { fail bad("") }
+        at = try { std.path.parent(at)? } catch { _ => fail bad("") }
+        if at == "/" { fail bad("") }
+    }
+}
+
+/// The nearest folder with a `kiln.toml`, from `dir` upward.
+pub fn find(dir: str, allow_http_fetch: bool = false) -> Project needs { std.sys.Fs } fails { Bad } {
+    find_within(dir, "", allow_http_fetch)?
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+fn targets_overlap(a: str, b: str) -> bool {
+    a.is_empty() || b.is_empty() || a == b
+}
+
+pub fn read(manifest_folder: str, boundary: str = "", allow_http_fetch: bool = false) -> Project needs { std.sys.Fs } fails { Bad } {
+    let manifest_real = try { std.sys.Fs.resolve(manifest_folder)? } catch { _ => fail bad("Could not read the folder containing kiln.toml") }
+    if !boundary.is_empty() && kiln.wire.within(boundary, manifest_real).is_none() {
+        fail bad("kiln.toml points outside the checkout")
+    }
+    let text = try { std.sys.Fs.read_text("$manifest_real/kiln.toml")? } catch { _ => fail bad("Could not read kiln.toml") }
+    let v = try { toml.parse(text)? } catch { _ => fail bad("kiln.toml is not valid TOML") }
+
+    let raw_root = "."
+    if v.get("root") is .Some(rv) {
+        let .Str { v: s } = rv else { fail bad("root in kiln.toml must be a relative path string") }
+        if s.is_empty() || s.contains("\0") || s.starts_with("/") {
+            fail bad("root in kiln.toml must be a relative path")
+        }
+        raw_root = s
+    }
+    let joined_root = if raw_root == "." { manifest_real.clone() } else { std.path.join(manifest_real, raw_root) }
+    let resolved_root = try { std.sys.Fs.resolve(joined_root)? } catch { _ => fail bad("root in kiln.toml does not exist") }
+    let root_st = try { std.sys.Fs.lstat(resolved_root)? } catch { _ => fail bad("Could not read root directory in kiln.toml") }
+    if root_st.kind != .Dir { fail bad("root in kiln.toml is not a directory") }
+    if resolved_root == "/" { fail bad("root in kiln.toml cannot be /") }
+    if !boundary.is_empty() && kiln.wire.within(boundary, resolved_root).is_none() {
+        fail bad("root in kiln.toml leaves the checkout")
+    }
+    let .Some(rel_manifest_dir) = kiln.wire.within(resolved_root, manifest_real) else {
+        fail bad("root in kiln.toml must point to the kiln.toml folder or an ancestor")
+    }
+    let manifest = if rel_manifest_dir.is_empty() { "kiln.toml" } else { "$rel_manifest_dir/kiln.toml" }
+
+    let .Some(image) = v.get_str("image") else { fail bad("kiln.toml is missing an image setting (for example, image = \"ubuntu-24.04\")") }
+    if !kiln.wire.is_name(image) { fail bad("kiln.toml has an invalid image name '$image'") }
+    let inputs: Vec<str> = []
+    if v.get("inputs") is .Some(raw_inputs) {
+        if raw_inputs is .Array { items } {
+            for i in items {
+                if i is .Str { v: path } { inputs.push(path.clone()) } else { fail bad("inputs in kiln.toml must be strings") }
+            }
+        } else {
+            fail bad("inputs in kiln.toml must be a list of paths")
+        }
+    }
+    if inputs.is_empty() { inputs.push(".") }
+
+    let extra_inputs: Vec<str> = []
+    if v.get("extra_inputs") is .Some(raw_extra) {
+        if raw_extra is .Array { items } {
+            for i in items {
+                let .Str { v: raw_path } = i else { fail bad("extra_inputs in kiln.toml must be strings") }
+                let cleaned = trim_trailing_slashes(raw_path)
+                if !kiln.wire.is_inside(cleaned) { fail bad("extra_inputs path $raw_path leaves the project") }
+                if has_git_segment(cleaned) { fail bad("extra_inputs may not include .git ($raw_path)") }
+                extra_inputs.push(cleaned)
+            }
+        } else {
+            fail bad("extra_inputs in kiln.toml must be a list of paths")
+        }
+    }
+
+    let env: Vec<str> = []
+    if v.get("env") is .Some(raw_env) {
+        if raw_env is .Array { items } {
+            for i in items {
+                let .Str { v: name } = i else { fail bad("env in kiln.toml must be a list of variable names") }
+                if !kiln.wire.is_valid_env_name(name) { fail bad("kiln.toml has an invalid env variable name '$name'") }
+                if kiln.wire.is_forbidden_env(name) { fail bad("kiln.toml may not forward sandbox variable $name") }
+                env.push(name.clone())
+            }
+        } else {
+            fail bad("env in kiln.toml must be a list of variable names")
+        }
+    }
+
+    let fetches: Vec<FetchSpec> = []
+    if v.get("fetch") is .Some(raw_fetch) {
+        let .Array { items } = raw_fetch else { fail bad("[[fetch]] in kiln.toml must be an array of tables") }
+        for item in items {
+            let .Some(url) = item.get_str("url") else { fail bad("a [[fetch]] entry in kiln.toml names no url") }
+            if !kiln.wire.is_valid_fetch_url(url, allow_http_fetch) { fail bad("[[fetch]] url $url is not allowed") }
+            let .Some(sha256) = item.get_str("sha256") else { fail bad("a [[fetch]] entry in kiln.toml names no sha256") }
+            if !kiln.wire.is_sum(sha256) { fail bad("[[fetch]] sha256 must be 64 lowercase hex characters") }
+            let .Some(raw_dest) = item.get_str("dest") else { fail bad("a [[fetch]] entry in kiln.toml names no dest") }
+            let dest = trim_trailing_slashes(raw_dest)
+            if !kiln.wire.is_valid_fetch_dest(dest) { fail bad("[[fetch]] dest $raw_dest is not allowed") }
+            let target = ""
+            if item.get("target") is .Some(tv) {
+                let .Str { v: t } = tv else { fail bad("[[fetch]] target must be a string") }
+                if !t.is_empty() && !kiln.wire.is_target(t) { fail bad("[[fetch]] target $t is not supported") }
+                target = t
+            }
+            let strip_components: u64 = 0
+            if item.get("strip_components") is .Some(sv) {
+                let .Int { v: n } = sv else { fail bad("[[fetch]] strip_components must be a non-negative integer") }
+                if n < 0 { fail bad("[[fetch]] strip_components must be non-negative") }
+                strip_components = n.to_u64()
+            }
+            let spec = FetchSpec { url, sha256, dest, target, strip_components }
+            for prev in fetches {
+                if targets_overlap(prev.target, spec.target) && kiln.wire.paths_overlap(prev.dest, spec.dest) {
+                    fail bad("overlapping [[fetch]] destinations: ${prev.dest} and ${spec.dest}")
+                }
+            }
+            fetches.push(spec)
+        }
+    }
+
+    Project { root: resolved_root, manifest, image, inputs, extra_inputs, env, fetches }
+}
+
+/// Active `[[fetch]]` entries for `target`, sorted deterministically by `(dest, sha256)`.
+pub fn select_fetches(specs: Vec<FetchSpec>, target: str) -> Vec<kiln.wire.Fetch> {
+    let out: Vec<kiln.wire.Fetch> = []
+    for s in specs {
+        if !s.target.is_empty() && s.target != target { continue }
+        out.push(kiln.wire.Fetch {
+            url: s.url.clone()
+            sha256: s.sha256.clone()
+            dest: s.dest.clone()
+            strip_components: s.strip_components
+        })
+    }
+    out.sort_by { a, b =>
+        let by_dest = std.text.cmp(a.dest, b.dest)
+        if by_dest != .Equal { by_dest } else { std.text.cmp(a.sha256, b.sha256) }
+    }
+    out
+}
+
+/// Whether `path` equals or lies under an active `[[fetch]].dest` and should be excluded from `Request.files`.
+pub fn is_covered_by_fetch(path: str, fetches: Vec<kiln.wire.Fetch>) -> bool {
+    for f in fetches {
+        if path == f.dest || path.starts_with("${f.dest}/") { return true }
+    }
+    false
+}
+
+fn is_under(prefix: str, path: str) -> bool {
+    !prefix.is_empty() && (path == prefix || path.starts_with("$prefix/"))
+}
+
+/// Ensures no intermediate parent directory component of `rel` under `root` is a symlink,
+/// preventing `lstat("$root/$rel")` from following a symlink outside the project.
+fn has_symlink_parent(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while (try rel.find_from("/", at)).ok() is .Some(slash) {
+        let prefix = rel[0..slash].clone()
+        let st = try { std.sys.Fs.lstat("$root/$prefix")? } catch { _ => return true }
+        if st.kind != .Dir { return true }
+        at = slash + 1
+    }
+    false
+}
+
+/// Walks a declared `extra_inputs` path (file, symlink, or directory) without following
+/// any intermediate or leaf directory symlinks, excluding `.git`, `.env`/`.env.*` secrets, and `target/`.
+fn walk_extra(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Bad } {
+    if !kiln.wire.is_inside(rel) || has_git_segment(rel) || is_secret(rel) || is_under("target", rel) { return }
+    if has_symlink_parent(root, rel) { return }
+    let full = "$root/$rel"
+    let at = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return
+        std.sys.IoError { path: p, .. } => fail bad("Could not read $p")
+    }
+    if at.kind == .File || at.kind == .Symlink {
+        out.push(rel.clone())
+        return
+    }
+    if at.kind != .Dir { return }
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { path: p, .. } => fail bad("Could not read $p")
+    }
+    for e in entries {
+        if has_git_segment(e.name) { continue }
+        walk_extra(root, "$rel/${e.name}", mut out)?
+    }
+}
+
+fn git_stdout(args: Vec<str>, dir: str) -> str needs { std.sys.Process } fails { Bad } {
+    let c = std.sys.command("git")
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    try { std.sys.Process.run(c)?.stdout } catch { _ => fail bad("Could not list project files with git ls-files (ensure this project is in a git repository)") }
+}
+
+/// Sorted, deduplicated relative paths of existing files from `git ls-files` plus declared
+/// `extra_inputs` (which may be gitignored) and the project's `kiln.toml`, excluding unstaged
+/// deletions and `.env`/`.env.*` secrets.
+pub fn raw_paths(p: Project) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Bad } {
+    let args: Vec<str> = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"]
+    for i in p.inputs { args.push(i.clone()) }
+    let paths = git_stdout(args, p.root)?.split("\0")
+    let del_args: Vec<str> = ["ls-files", "-z", "--deleted", "--"]
+    for i in p.inputs { del_args.push(i.clone()) }
+    let deleted: Set<str> = Set.new()
+    for d in git_stdout(del_args, p.root)?.split("\0") {
+        if !d.is_empty() { let _ = deleted.insert(d.clone()) }
+    }
+    for extra in p.extra_inputs {
+        walk_extra(p.root, extra, mut paths)?
+    }
+    paths.push(p.manifest.clone())
+    paths.sort()
+    let out: Vec<str> = []
+    let last = ""
+    for path in paths {
+        if path.is_empty() || path == last || deleted.contains(path) || is_secret(path) { continue }
+        last = path.clone()
+        out.push(path.clone())
+    }
+    out
+}
+
+/// Filters environment pairs for a build: cargo compilation variables plus variables explicitly
+/// declared in `kiln.toml`'s `env`. Rejects `CARGO_BUILD_TARGET` and any sandbox-owned variable.
+pub fn select_env(declared: Vec<str>, vars: Vec<(str, str)>) -> Vec<str> fails { Bad } {
+    let allow: Set<str> = Set.new()
+    for name in declared {
+        if !kiln.wire.is_valid_env_name(name) || kiln.wire.is_forbidden_env(name) {
+            fail bad("kiln.toml may not forward sandbox variable $name")
+        }
+        let _ = allow.insert(name.clone())
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for (name, value) in vars {
+        if name == "CARGO_BUILD_TARGET" { fail bad("CARGO_BUILD_TARGET is set (use --target instead)") }
+        let auto = name == "RUSTFLAGS" || name == "CARGO_ENCODED_RUSTFLAGS" || name == "CARGO_BUILD_RUSTFLAGS"
+            || name.starts_with("CARGO_PROFILE_") || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+        if (auto || allow.contains(name)) && !kiln.wire.is_forbidden_env(name) && seen.insert(name.clone()) {
+            out.push("$name=$value")
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Constructs a canonical `/src` + `/target` Request from client/checkout paths.
+pub fn make_request(
+    root: str
+    dir: str
+    workspace: str
+    target: str
+    rust: str
+    args: Vec<str>
+    env: Vec<str>
+    files: Vec<kiln.wire.File>
+    fetches: Vec<kiln.wire.Fetch> = []
+) -> kiln.wire.Request fails { Bad } {
+    let .Some(s_dir) = kiln.wire.sandbox_path(root, dir) else { fail bad("Current directory lies outside the kiln.toml project root") }
+    let .Some(s_ws) = kiln.wire.sandbox_path(root, workspace) else { fail bad("Cargo workspace reaches outside the kiln.toml project root") }
+    kiln.wire.Request {
+        root: kiln.wire.SANDBOX_ROOT.clone()
+        dir: s_dir
+        workspace: s_ws
+        target_dir: kiln.wire.SANDBOX_TARGET.clone()
+        target: target.clone()
+        rust: rust.clone()
+        args: args.clone()
+        env: env.clone()
+        files: files.clone()
+        fetches: fetches.clone()
+    }
+}

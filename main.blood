@@ -1,0 +1,388 @@
+namespace kiln
+
+/// Where a worker listens, unless --listen says otherwise. The tailnet's policy opens it for clients.
+const WORKER_PORT: u16 = 4380
+
+struct CliError { why: str }
+
+fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn home() -> str needs { std.sys.Env } {
+    let named = variable("KILN_HOME")
+    if named.is_empty() { "${variable("HOME")}/.kiln" } else { named }
+}
+
+fn server_url() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let named = variable("KILN_SERVER").trim()
+    if !named.is_empty() { return named }
+    let saved = (try std.sys.Fs.read_text("${home()}/server")).ok() ?? ""
+    let trimmed = saved.trim()
+    if !trimmed.is_empty() { return trimmed }
+    fail CliError { why: "no server configured. Set KILN_SERVER=https://<server> or run kiln join client first." }
+}
+
+fn require_admin_token() -> str needs { std.sys.Env } fails { CliError } {
+    let token = variable("KILN_ADMIN_TOKEN").trim()
+    if token.is_empty() {
+        fail CliError { why: "KILN_ADMIN_TOKEN is not set. This command requires the server's admin token." }
+    }
+    token
+}
+
+/// Any approved machine may look, and so may whoever has the token.
+fn status_key() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let admin = variable("KILN_ADMIN_TOKEN").trim()
+    if !admin.is_empty() { return admin }
+    let saved = ((try std.sys.Fs.read_text("${home()}/key")).ok() ?? "").trim()
+    if !saved.is_empty() { return saved }
+    fail CliError { why: "this computer has no access key yet. Run kiln join client (or set KILN_ADMIN_TOKEN) first." }
+}
+
+fn resolve_name(explicit: Option<str>) -> str needs { std.sys.Fs } fails { kiln.cli.Usage } {
+    let raw = match explicit {
+        .Some(n) => n.trim()
+        .None => ((try std.sys.Fs.read_text("/etc/hostname")).ok() ?? "").trim()
+    }
+    if raw.is_empty() {
+        fail kiln.cli.Usage { why: "could not determine a name for this computer", hint: "Pass --name NAME (for example: --name laptop)" }
+    }
+    if !kiln.wire.is_name(raw) {
+        fail kiln.cli.Usage {
+            why: "invalid name '${kiln.cli.safe_text(raw)}': use letters, digits, dots, dashes, or underscores (do not start with a dot)"
+            hint: "Pass a valid name with --name NAME"
+        }
+    }
+    raw
+}
+
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+fn join_client(name_opt: Option<str>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { kiln.cli.Usage, CliError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let name = resolve_name(name_opt)?
+    let url = server_url()?
+    let folder = home()
+    let answer = try { ask_to_join(url, "client", name)? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("join", name, status, why, url, folder) }
+        _ => ?
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_join_client(name, answer))?
+}
+
+/// Makes this machine's key on the first call. Later calls answer whether it is approved by now.
+fn ask_to_join(server: str, role: str, name: str) -> kiln.wire.Joined needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random } fails { kiln.remote.Failed, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let folder = home()
+    std.sys.Fs.make_dir_all(folder)?
+    if !std.sys.Fs.exists("$folder/key")? { write_private("$folder/key", std.text.to_hex(std.sys.Random.bytes(32)?))? }
+    std.sys.write_text("$folder/server", server)?
+    kiln.remote.post<kiln.wire.Joined, kiln.wire.Join>("$server/v1/join", std.sys.Fs.read_text("$folder/key")?.trim(), kiln.wire.Join { name: name.clone(), role: role.clone() })?
+}
+
+/// Asks until somebody approves this worker.
+fn wait_for_approval(server: str, name: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { CliError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    let shown = ""
+    let folder = home()
+    loop {
+        // An approved worker that starts while the server is down has to come up as well.
+        let answer = try { ask_to_join(server, "worker", name)? } catch {
+            kiln.remote.Failed { status, why } => {
+                if status != 0 && status < 500 {
+                    fail CliError { why: kiln.cli.format_remote_error("worker join", name, status, why, server, folder) }
+                }
+                let msg = kiln.cli.format_remote_error("worker join", name, status, why, server, folder)
+                if shown != msg { std.sys.Stdio.eprintln("kiln: waiting for the server: $msg") }
+                shown = msg
+                std.sys.Clock.sleep(std.time.seconds(2))
+                continue
+            }
+            _ => ?
+        }
+        if answer.approved { return }
+        if answer.code != shown { std.sys.Stdio.eprintln(kiln.cli.render_worker_pending(answer.code)) }
+        shown = answer.code.clone()
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+}
+
+/// The folder of the build image. The recipe beside this program makes it, unless it is there already.
+fn ready_image(images: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let bin = std.path.parent(std.sys.Fs.resolve("/proc/self/exe")?) ?? "/"
+    let recipe = "${std.path.parent(bin) ?? "/"}/image/build.sh"
+    if std.sys.Fs.exists(recipe)? {
+        let c = std.sys.command(recipe)
+        c.args = [images.clone()]
+        c.stderr = .Inherit
+        std.sys.Stdio.eprintln("kiln: checking the build image (building it if missing takes several minutes)")
+        let printed = try { std.sys.Process.run(c)?.stdout } catch { _ => fail CliError { why: "build image setup failed ($recipe)" } }
+        return printed.trim()
+    }
+    let found: Vec<str> = []
+    if std.sys.Fs.exists(images)? { for e in std.sys.Fs.list(images)? { if std.sys.Fs.exists("$images/${e.name}/opt")? && !e.name.ends_with(".part") { found.push("$images/${e.name}") } } }
+    if found.len() != 1 { fail CliError { why: "no image recipe at $recipe, and $images holds ${found.len()} build images instead of one" } }
+    found[0].clone()
+}
+
+fn tailnet_address() -> str needs { std.sys.Process } fails { CliError } {
+    let c = std.sys.command("tailscale")
+    c.args = ["ip", "-4"]
+    try { std.sys.Process.run(c)?.stdout.trim() } catch { _ => fail CliError { why: "could not read a tailnet IPv4 address from tailscale; pass --listen ADDRESS:PORT" } }
+}
+
+fn status_cmd(verbose: bool) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let key = status_key()?
+    let folder = home()
+    let s = try { kiln.remote.get<kiln.wire.Status>("$url/v1/status", key)? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("status", "", status, why, url, folder) }
+    }
+    let opts = kiln.cli.detect_options()
+    std.sys.Stdio.write_out(kiln.cli.render_status_with(s, verbose, opts))?
+}
+
+/// Prints every choice of the last week: human summary, verbose breakdown, or unchanged raw JSON.
+priv fn show_log(mode: kiln.cli.LogMode) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let key = status_key()?
+    let folder = home()
+    let log = try { kiln.remote.get<kiln.wire.Log>("$url/v1/log", key)? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("log", "", status, why, url, folder) }
+    }
+    if mode == .Json {
+        std.sys.Stdio.write_out("${std.json.encode(log)}\n")?
+        return
+    }
+    let opts = kiln.cli.detect_options()
+    std.sys.Stdio.write_out(kiln.cli.render_log(log, mode == .Verbose, opts))?
+}
+
+/// A worker serves plain HTTP, so it listens only where the tailnet or this machine itself can reach it.
+fn worker_address(text: str) -> (u32, u16) fails { kiln.cli.Usage } {
+    let parts = text.split(":")
+    let bytes: Vec<u64> = []
+    if parts.len() == 2 { for p in parts[0].split(".") { bytes.push(std.num.parse_u64(p) ?? 256) } }
+    let port = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if bytes.len() != 4 || bytes[0] > 255 || bytes[1] > 255 || bytes[2] > 255 || bytes[3] > 255 || port == 0 || port > 65535 {
+        fail kiln.cli.Usage { why: "--listen expects IPv4 ADDRESS:PORT, got '$text'", hint: "Example: --listen 100.64.0.10:4380 or --listen 127.0.0.1:4380" }
+    }
+    let tailnet = bytes[0] == 100 && bytes[1] >= 64 && bytes[1] < 128
+    if !tailnet && bytes[0] != 127 {
+        fail kiln.cli.Usage { why: "a worker listens on a tailnet (100.64.0.0/10) or loopback (127.0.0.0/8) address only", hint: "Got --listen $text" }
+    }
+    (((bytes[0] << 24) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]).to_u32(), port.to_u16())
+}
+
+/// Runs a worker. It needs a cgroup of its own, to tell its builds from the work of others. As a service it has one,
+/// and otherwise it starts itself again in one.
+fn serve_worker(
+    server_arg: str
+    name_opt: Option<str>
+    listen_opt: str
+    jobs_opt: Option<u64>
+    places_opt: Option<u64>
+    least_cores_opt: Option<f64>
+    results_gb: u64
+    homes_gb: u64
+) -> u8 needs { http.Client, kiln.machine.Native, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { kiln.cli.Usage, CliError, kiln.wire.Refused, std.sys.IoError, std.Malformed, std.os.Errno, http.RouteConflict } {
+    // Validate explicit options before spawning a systemd scope or touching disk.
+    let name = resolve_name(name_opt)?
+    if !listen_opt.is_empty() { let _ = worker_address(listen_opt)? }
+
+    let .Some(cgroup) = kiln.worker.own_cgroup() else {
+        if !variable("KILN_SCOPE").is_empty() { fail CliError { why: "a worker needs a cgroup v2 of its own" } }
+        // Keep normal CPU weight on the scope so own-machine builds run at normal priority;
+        // remote and warm builds drop to SCHED_IDLE / nice 19 per build.
+        let again: Vec<str> = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "env", "KILN_SCOPE=1", std.sys.Fs.resolve("/proc/self/exe")?]
+        for a in std.os.args() { again.push(a.clone()) }
+        return kiln.machine.become(again)
+    }
+    let listen = if listen_opt.is_empty() { "${tailnet_address()?}:$WORKER_PORT" } else { listen_opt.clone() }
+    let (address, port) = worker_address(listen)?
+    let folder = home()
+    let image = ready_image("$folder/images")?
+    let rusts: Vec<str> = []
+    for e in std.sys.Fs.list("$image/opt")? { if e.name.starts_with("rust-") { rusts.push(e.name[5..e.name.len()].clone()) } }
+    rusts.sort()
+    if rusts.is_empty() { fail CliError { why: "the build image at $image has no Rust toolchain" } }
+    let cores = kiln.machine.Native.cores().to_u64()
+    let jobs = jobs_opt ?? cores
+    if jobs == 0 { fail kiln.cli.Usage { why: "--jobs must be at least 1" } }
+    let default_places = std.num.max(cores / 4, 1)
+    let setup = kiln.worker.Setup {
+        folder
+        image: image.clone()
+        image_id: std.path.file_name(image) ?? ""
+        rusts: rusts.clone()
+        jobs
+        places: places_opt ?? default_places
+        least_cores: least_cores_opt ?? kiln.worker.least_cores_of(cores)
+        results_limit: results_gb * 1_000_000_000
+        homes_limit: homes_gb * 1_000_000_000
+        allow_http_fetch: variable("KILN_ALLOW_HTTP_FETCH") == "1"
+    }
+    wait_for_approval(server_arg, name)?
+    let server = kiln.worker.Server { url: server_arg.clone(), key: std.sys.Fs.read_text("${home()}/key")?.trim() }
+    kiln.worker.serve(setup, server, address, port, "http://$listen", rusts, cgroup)?
+    0
+}
+
+fn serve_server(folder: str, port_opt: Option<u64>, local: bool, config: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { kiln.cli.Usage, CliError, std.sys.IoError, bsqlite.Error, http.RouteConflict, kiln.server.Refusal } {
+    let admin = variable("KILN_ADMIN_TOKEN")
+    if admin.len() < 32 {
+        fail CliError { why: "KILN_ADMIN_TOKEN must be set to at least 32 characters to run the server." }
+    }
+    let port: u64 = match port_opt {
+        .Some(p) => p
+        .None => {
+            let env_port = variable("PORT").trim()
+            if env_port.is_empty() {
+                8080
+            } else {
+                let p = try { std.num.parse_u64(env_port)? } catch { _ => fail kiln.cli.Usage { why: "PORT must be a number between 1 and 65535, got '$env_port'" } }
+                if p == 0 || p > 65535 { fail kiln.cli.Usage { why: "PORT must be between 1 and 65535, got '$env_port'" } }
+                p
+            }
+        }
+    }
+    kiln.server.serve(kiln.server.Settings {
+        address: if local { http.LOOPBACK } else { http.ANY_ADDR }
+        port: port.to_u16()
+        database: "$folder/kiln.sqlite"
+        scratch: "/tmp"
+        admin: kiln.wire.sum(std.bytes.of_str(admin))
+        config: config.clone()
+    })?
+}
+
+fn warm_list_cmd(verbose: bool) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let key = status_key()?
+    let folder = home()
+    let list = try { kiln.remote.get<kiln.wire.WarmList>("$url/v1/warm", key)? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("warm list", "", status, why, url, folder) }
+    }
+    let opts = kiln.cli.detect_options()
+    std.sys.Stdio.write_out(kiln.cli.render_warm_list(list, verbose, opts))?
+}
+
+priv fn warm_add_cmd(a: kiln.cli.WarmAddArgs) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let token = require_admin_token()?
+    let folder = home()
+    let added = try {
+        kiln.remote.post<kiln.wire.WarmAdded, kiln.wire.WarmSpec>("$url/v1/warm", token, kiln.wire.WarmSpec {
+            repo: a.repo.clone()
+            r#ref: a.r#ref.clone()
+            dir: a.dir.clone()
+            command: std.text.join(a.command, " ")
+            target: a.target.clone()
+            env: a.env.clone()
+            poll_seconds: a.poll_seconds
+        })?
+    } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("warm add", a.repo, status, why, url, folder) }
+    }
+    let effective_target = a.target.clone()
+    let ci: u64 = 0
+    while ci < a.command.len() {
+        if a.command[ci] == "--target" && ci + 1 < a.command.len() {
+            effective_target = a.command[ci + 1].clone()
+            ci += 2
+            continue
+        }
+        if a.command[ci].starts_with("--target=") {
+            effective_target = a.command[ci][9..a.command[ci].len()].clone()
+        }
+        ci += 1
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_warm_added(added.id, a.repo, a.r#ref, effective_target))?
+}
+
+fn warm_remove_cmd(id: u64) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let token = require_admin_token()?
+    let folder = home()
+    try { kiln.remote.delete("$url/v1/warm/$id", token)? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("warm remove", "$id", status, why, url, folder) }
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_warm_removed(id))?
+}
+
+fn warm_poll_cmd() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let token = require_admin_token()?
+    let folder = home()
+    try { let _ = kiln.remote.post_bytes("$url/v1/warm/poll", token, [])? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("warm poll", "", status, why, url, folder) }
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_warm_polled())?
+}
+
+fn approve_cmd(code: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let token = require_admin_token()?
+    let folder = home()
+    let named = try { kiln.remote.post<kiln.wire.Named, kiln.wire.Code>("$url/v1/approve", token, kiln.wire.Code { code: code.clone() })? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("approve", code, status, why, url, folder) }
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_approve(named))?
+}
+
+fn revoke_cmd(name: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let url = server_url()?
+    let token = require_admin_token()?
+    let folder = home()
+    let named = try { kiln.remote.post<kiln.wire.Named, kiln.wire.Named>("$url/v1/revoke", token, kiln.wire.Named { name: name.clone() })? } catch {
+        kiln.remote.Failed { status, why } => fail CliError { why: kiln.cli.format_remote_error("revoke", name, status, why, url, folder) }
+    }
+    std.sys.Stdio.write_out(kiln.cli.render_revoke(named))?
+}
+
+fn update_cmd(source: kiln.update.Source, prefix: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let outcome = try {
+        kiln.update.install(source, prefix, variable("HOME"), home())?
+    } catch {
+        kiln.update.UpdateError { why } => fail CliError { why }
+    }
+    std.sys.Stdio.write_out(kiln.update.format_outcome(outcome))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { kiln.remote.Roots, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(kiln.remote.config()), kiln.machine.Native } {
+        let args = std.os.args()
+        try {
+            match kiln.cli.parse_command(args)? {
+                .Help(topic) => std.sys.Stdio.write_out(kiln.cli.render_help(topic))?
+                .Version => std.sys.Stdio.write_out(kiln.version.format_cli_version())?
+                .Update { source, prefix } => update_cmd(source, prefix)?
+                .Cargo(cargo_args) => return kiln.client.cargo(cargo_args, variable("KILN_CARGO"), home(), std.sys.Fs.resolve(".")?)
+                .DebugKey { request, cargo_args } => return kiln.client.debug_key(cargo_args, variable("KILN_CARGO"), std.sys.Fs.resolve(".")?, request)?
+                .Status { verbose } => status_cmd(verbose)?
+                .Log { mode } => show_log(mode)?
+                .JoinClient { name } => join_client(name)?
+                .Approve { code } => approve_cmd(code)?
+                .Revoke { name } => revoke_cmd(name)?
+                .WarmList { verbose } => warm_list_cmd(verbose)?
+                .WarmAdd(wa) => warm_add_cmd(wa)?
+                .WarmRemove { id } => warm_remove_cmd(id)?
+                .WarmPoll => warm_poll_cmd()?
+                .Server { folder, port, local, config } => serve_server(folder, port, local, config)?
+                .WorkerJoin { server, name, listen, jobs, places, least_cores, results_gb, homes_gb } => return serve_worker(server, name, listen, jobs, places, least_cores, results_gb, homes_gb)?
+            }
+            0
+        } catch {
+            kiln.cli.Usage { why, hint } => {
+                std.sys.Stdio.eprintln("kiln: $why")
+                if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
+                2
+            }
+            CliError { why } => { std.sys.Stdio.eprintln("kiln: $why"); 1 }
+            kiln.server.Refusal { why, .. } => { std.sys.Stdio.eprintln("kiln: $why"); 2 }
+            kiln.wire.Refused { why } => { std.sys.Stdio.eprintln("kiln: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("kiln: $path: $kind"); 1 }
+            _ => { std.sys.Stdio.eprintln("kiln: command failed"); 1 }
+        }
+    } }
+}

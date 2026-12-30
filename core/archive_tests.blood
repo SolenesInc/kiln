@@ -1,0 +1,323 @@
+namespace kiln.archive
+
+struct CallerStop { why: str }
+
+fn put_str_fixed(mut buf: Vec<u8>, off: u64, s: str, max_len: u64) {
+    let n = std.num.min(s.len(), max_len)
+    for i in 0..n { buf[off + i] = s.byte(i) }
+}
+
+fn octal_bytes(val: u64, width: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(width, '0')
+    let v = val
+    let i = width
+    while i > 0 {
+        i -= 1
+        out[i] = (48 + (v % 8)).to_u8()
+        v = v / 8
+    }
+    out
+}
+
+fn rechecksum(mut hdr: Vec<u8>) {
+    for i in 148..156 { hdr[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    let cs = octal_bytes(sum, 6)
+    for i in 0..6 { hdr[148 + i] = cs[i] }
+    hdr[154] = 0
+    hdr[155] = ' '
+}
+
+fn make_header(name: str, mode: str, typeflag: u8, linkname: str, size: u64) -> Vec<u8> {
+    let hdr = Vec.filled<u8>(512, 0)
+    put_str_fixed(mut hdr, 0, name, 100)
+    put_str_fixed(mut hdr, 100, mode, 7)
+    put_str_fixed(mut hdr, 108, "0000000", 7)
+    put_str_fixed(mut hdr, 116, "0000000", 7)
+    let sz = octal_bytes(size, 11)
+    for i in 0..11 { hdr[124 + i] = sz[i] }
+    put_str_fixed(mut hdr, 136, "00000000000", 11)
+    hdr[156] = typeflag
+    put_str_fixed(mut hdr, 157, linkname, 100)
+    put_str_fixed(mut hdr, 257, "ustar", 5)
+    hdr[263] = '0'
+    hdr[264] = '0'
+    rechecksum(mut hdr)
+    hdr
+}
+
+fn make_entry_with_mode(name: str, mode: str, typeflag: u8, linkname: str, data: [u8]) -> Vec<u8> {
+    let hdr = make_header(name, mode, typeflag, linkname, data.len())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hdr)
+    if !data.is_empty() {
+        out.push_bytes(data)
+        let rem = data.len() % 512
+        if rem != 0 {
+            for _ in 0..(512 - rem) { out.push_byte(0) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn make_entry(name: str, typeflag: u8, linkname: str, data: [u8]) -> Vec<u8> {
+    make_entry_with_mode(name, "0000644", typeflag, linkname, data)
+}
+
+fn finish(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries { out.push_bytes(e) }
+    for _ in 0..1024 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn make_pax(key: str, val: str) -> Vec<u8> {
+    let body = " $key=$val\n"
+    let total = body.len() + 1
+    loop {
+        let s = "$total$body"
+        if s.len() == total { return std.bytes.of_str(s) }
+        total = s.len()
+    }
+}
+
+fn refused_reason(path: str) -> str needs { std.sys.Fs } {
+    try {
+        walk_tar(path, { _ => {} })?
+        ""
+    } catch {
+        kiln.wire.Refused { why } => why
+        std.sys.IoError { .. } => "io-error"
+    }
+}
+
+test "walk_tar resolves ustar, GNU, PAX, modes, and sizes once per member without imposing policy" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-archive-walk-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // POSIX ustar prefix + executable mode 0755.
+        let prefixed = make_entry_with_mode("kiln", "0000755", '0', "", std.bytes.of_str("elf"))
+        put_str_fixed(mut prefixed, 345, "bin", 3)
+        rechecksum(mut prefixed)
+
+        // GNU oldgnu header ("ustar ") with atime bytes at 345..356 must NOT join prefix.
+        let oldgnu = make_entry_with_mode("lib/a.so", "0000644", '2', "../target", [])
+        oldgnu[262] = ' '
+        oldgnu[263] = ' '
+        oldgnu[264] = 0
+        put_str_fixed(mut oldgnu, 345, "14700000000", 11)
+        rechecksum(mut oldgnu)
+
+        // GNU base-256 size (4 bytes) and GNU base-256 mode (0755 = 0x01ed).
+        let b256 = make_entry_with_mode("b256.bin", "0000600", '0', "", std.bytes.of_str("abcd"))
+        for i in 100..108 { b256[i] = 0 }
+        b256[100] = 0x80
+        b256[106] = 0x01
+        b256[107] = 0xed
+        for i in 124..136 { b256[i] = 0 }
+        b256[124] = 0x80
+        b256[135] = 4
+        rechecksum(mut b256)
+
+        // Archive combining ustar prefix, GNU L/K, PAX x size + GNU L, oldgnu, base-256, and PAX g fallback.
+        let tar = finish([
+            prefixed
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("gnu/long/path.txt\0"))
+            make_entry("././@LongLink", 'K', "", std.bytes.of_str("gnu/link/target\0"))
+            make_entry_with_mode("ignored", "0000777", '2', "ignored-link", [])
+            // PAX local size does not override GNU 'L' metadata size.
+            make_entry("PaxHeaders/s", 'x', "", make_pax("size", "1024"))
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("sized/big.bin\0"))
+            make_entry_with_mode("short", "0000644", '0', "", Vec.filled<u8>(1024, 'z'))
+            oldgnu
+            b256
+            make_entry("PaxHeaders/g", 'g', "", make_pax("path", "global/fallback.txt"))
+            make_entry("PaxHeaders/x", 'x', "", make_pax("path", "pax/wins.txt"))
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("gnu/loses.txt\0"))
+            make_entry_with_mode("ustar/loses.txt", "0000644", '0', "", std.bytes.of_str("hello"))
+            // Next entry inherits PAX global path because local PAX and GNU L reset.
+            make_entry_with_mode("ustar/second.txt", "0000640", '0', "", std.bytes.of_str("world!"))
+        ])
+        let tar_path = "$root/mixed.tar"
+        let _ = try std.sys.Fs.write(tar_path, tar)
+
+        let entries: Vec<TarEntry> = []
+        let ok = try {
+            walk_tar(tar_path, { e => entries.push(e.clone()) })?
+            true
+        } catch {
+            kiln.wire.Refused { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        assert ok
+        assert entries.len() == 7
+
+        assert entries[0] == TarEntry { path: "bin/kiln", link: "", typeflag: '0', mode: 493, size: 3 }
+        assert entries[1] == TarEntry { path: "gnu/long/path.txt", link: "gnu/link/target", typeflag: '2', mode: 511, size: 0 }
+        assert entries[2] == TarEntry { path: "sized/big.bin", link: "", typeflag: '0', mode: 420, size: 1024 }
+        assert entries[3] == TarEntry { path: "lib/a.so", link: "../target", typeflag: '2', mode: 420, size: 0 }
+        assert entries[4] == TarEntry { path: "b256.bin", link: "", typeflag: '0', mode: 493, size: 4 }
+        assert entries[5] == TarEntry { path: "pax/wins.txt", link: "", typeflag: '0', mode: 420, size: 5 }
+        assert entries[6] == TarEntry { path: "global/fallback.txt", link: "", typeflag: '0', mode: 416, size: 6 }
+    }
+}
+
+test "walk_tar stops on caller callback error and propagates custom error types" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-archive-cb-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tar_path = "${tmp.path()}/two.tar"
+        let _ = try std.sys.Fs.write(tar_path, finish([
+            make_entry("bin/kiln", '0', "", std.bytes.of_str("a"))
+            make_entry("unexpected.txt", '0', "", std.bytes.of_str("b"))
+            make_entry("never-reached.txt", '0', "", std.bytes.of_str("c"))
+        ]))
+
+        let visited: Vec<str> = []
+        let err_msg = try {
+            walk_tar(tar_path, { e =>
+                visited.push(e.path.clone())
+                if e.path != "bin/kiln" { fail CallerStop { why: "disallowed ${e.path}" } }
+            })?
+            ""
+        } catch {
+            CallerStop { why } => why
+            kiln.wire.Refused { why } => "refused: $why"
+            std.sys.IoError { .. } => "io-error"
+        }
+        assert err_msg == "disallowed unexpected.txt"
+        assert visited == ["bin/kiln", "unexpected.txt"]
+    }
+}
+
+test "walk_tar rejects framing, checksum, size, mode, metadata, and zero-payload corruption before calling visit" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-archive-bad-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Corrupted checksum.
+        let bad_cs = finish([make_entry("ok.txt", '0', "", std.bytes.of_str("hi"))])
+        bad_cs[0] = 'X'
+        let _ = try std.sys.Fs.write("$root/bad_cs.tar", bad_cs)
+        assert refused_reason("$root/bad_cs.tar") == "tar header checksum mismatch"
+
+        // 2. Truncated header.
+        let _ = try std.sys.Fs.write("$root/trunc_hdr.tar", Vec.filled<u8>(100, 'a'))
+        assert refused_reason("$root/trunc_hdr.tar") == "truncated tar header"
+
+        // 3. Truncated payload.
+        let tp = std.bytes.Bytes.new()
+        tp.push_bytes(make_header("big.bin", "0000644", '0', "", 1024))
+        tp.push_bytes(Vec.filled<u8>(512, 'x'))
+        let _ = try std.sys.Fs.write("$root/trunc_pay.tar", std.bytes.Bytes.into_vec(move tp))
+        assert refused_reason("$root/trunc_pay.tar") == "tar entry extends past end of archive"
+
+        // 4. Metadata extending past EOF.
+        let _ = try std.sys.Fs.write("$root/trunc_meta.tar", make_header("././@LongLink", "0000644", 'L', "", 1024))
+        assert refused_reason("$root/trunc_meta.tar") == "tar metadata extends past end of archive"
+
+        // 5. Metadata exceeding MAX_TAR_META_BYTES.
+        let big_meta_hdr = make_header("././@LongLink", "0000644", 'L', "", MAX_TAR_META_BYTES + 1)
+        let bm = std.bytes.Bytes.new()
+        bm.push_bytes(big_meta_hdr)
+        bm.push_bytes(Vec.filled<u8>(MAX_TAR_META_BYTES + 512, 'a'))
+        let _ = try std.sys.Fs.write("$root/big_meta.tar", std.bytes.Bytes.into_vec(move bm))
+        assert refused_reason("$root/big_meta.tar") == "tar metadata entry is too large"
+
+        // 6. Zero-payload types with non-zero size (dir, legacy dir, symlink, hardlink).
+        let _ = try std.sys.Fs.write("$root/nz_dir.tar", finish([make_entry("d/", '5', "", std.bytes.of_str("x"))]))
+        assert refused_reason("$root/nz_dir.tar").contains("non-zero size on a zero-payload type")
+        let _ = try std.sys.Fs.write("$root/nz_legacy.tar", finish([make_entry("d/", 0, "", std.bytes.of_str("x"))]))
+        assert refused_reason("$root/nz_legacy.tar").contains("non-zero size on a zero-payload type")
+        let _ = try std.sys.Fs.write("$root/nz_sym.tar", finish([make_entry("l", '2', "t", std.bytes.of_str("x"))]))
+        assert refused_reason("$root/nz_sym.tar").contains("non-zero size on a zero-payload type")
+        let _ = try std.sys.Fs.write("$root/nz_hard.tar", finish([make_entry("h", '1', "t", std.bytes.of_str("x"))]))
+        assert refused_reason("$root/nz_hard.tar").contains("non-zero size on a zero-payload type")
+
+        // 7. Invalid octal in size and mode; negative base-256 size.
+        let bad_sz = make_header("a", "0000644", '0', "", 0)
+        put_str_fixed(mut bad_sz, 124, "00000000099", 11)
+        rechecksum(mut bad_sz)
+        let _ = try std.sys.Fs.write("$root/bad_sz.tar", finish([bad_sz]))
+        assert refused_reason("$root/bad_sz.tar") == "invalid octal field in tar header"
+
+        let bad_mode = make_header("a", "0000999", '0', "", 0)
+        let _ = try std.sys.Fs.write("$root/bad_mode.tar", finish([bad_mode]))
+        assert refused_reason("$root/bad_mode.tar") == "invalid octal field in tar header"
+
+        let neg_sz = make_header("a", "0000644", '0', "", 0)
+        neg_sz[124] = 0xff
+        rechecksum(mut neg_sz)
+        let _ = try std.sys.Fs.write("$root/neg_sz.tar", finish([neg_sz]))
+        assert refused_reason("$root/neg_sz.tar") == "negative tar entry size"
+
+        // 8. Malformed PAX record and malformed PAX size.
+        let _ = try std.sys.Fs.write("$root/bad_pax.tar", finish([
+            make_entry("PaxHeaders/b", 'x', "", std.bytes.of_str("garbage"))
+            make_entry("ok.txt", '0', "", [])
+        ]))
+        assert refused_reason("$root/bad_pax.tar") == "malformed PAX header record"
+
+        let _ = try std.sys.Fs.write("$root/bad_pax_sz.tar", finish([
+            make_entry("PaxHeaders/b", 'x', "", make_pax("size", "nope"))
+            make_entry("ok.txt", '0', "", [])
+        ]))
+        assert refused_reason("$root/bad_pax_sz.tar") == "malformed PAX size"
+
+        let _ = try std.sys.Fs.write("$root/bad_pax_noeq.tar", finish([
+            make_entry("PaxHeaders/b", 'x', "", std.bytes.of_str("8 hello\n"))
+            make_entry("ok.txt", '0', "", [])
+        ]))
+        assert refused_reason("$root/bad_pax_noeq.tar") == "malformed PAX header record"
+
+        // 9. Duplicate pending PAX 'x' / GNU 'L' / GNU 'K' headers (parser differential vs GNU tar).
+        let _ = try std.sys.Fs.write("$root/dup_pax_x.tar", finish([
+            make_entry("PaxHeaders/1", 'x', "", make_pax("size", "1024"))
+            make_entry("PaxHeaders/2", 'x', "", make_pax("mtime", "100"))
+            make_entry("bin/kiln", '0', "", [])
+            make_entry("SMUGGLED_EVIL", '0', "", std.bytes.of_str("evil"))
+        ]))
+        assert refused_reason("$root/dup_pax_x.tar") == "duplicate PAX extended tar header"
+
+        let _ = try std.sys.Fs.write("$root/dup_gnu_l.tar", finish([
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("first\0"))
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("second\0"))
+            make_entry("x", '0', "", [])
+        ]))
+        assert refused_reason("$root/dup_gnu_l.tar") == "duplicate GNU LongName tar metadata header"
+
+        let _ = try std.sys.Fs.write("$root/dup_gnu_k.tar", finish([
+            make_entry("././@LongLink", 'K', "", std.bytes.of_str("first\0"))
+            make_entry("././@LongLink", 'K', "", std.bytes.of_str("second\0"))
+            make_entry("x", '2', "y", [])
+        ]))
+        assert refused_reason("$root/dup_gnu_k.tar") == "duplicate GNU LongLink tar metadata header"
+
+        // 10. Ambiguous PAX global path/linkpath combined with GNU LongName/LongLink.
+        let _ = try std.sys.Fs.write("$root/pax_g_gnu_l.tar", finish([
+            make_entry("PaxHeaders/g", 'g', "", make_pax("path", "global_wins.txt"))
+            make_entry("././@LongLink", 'L', "", std.bytes.of_str("gnu_long.txt\0"))
+            make_entry("ustar.txt", '0', "", std.bytes.of_str("hi"))
+        ]))
+        assert refused_reason("$root/pax_g_gnu_l.tar") == "ambiguous PAX global path combined with GNU LongName"
+
+        let _ = try std.sys.Fs.write("$root/pax_g_gnu_k.tar", finish([
+            make_entry("PaxHeaders/g", 'g', "", make_pax("linkpath", "/etc/passwd"))
+            make_entry("././@LongLink", 'K', "", std.bytes.of_str("safe.a\0"))
+            make_entry("dir/lnk", '2', "fallback", [])
+        ]))
+        assert refused_reason("$root/pax_g_gnu_k.tar") == "ambiguous PAX global linkpath combined with GNU LongLink"
+
+        // Confirm visit is never invoked on framing corruption.
+        let calls: u64 = 0
+        let _ = try { walk_tar("$root/nz_dir.tar", { _ => calls += 1 })?; true } catch {
+            kiln.wire.Refused { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        assert calls == 0
+    }
+}

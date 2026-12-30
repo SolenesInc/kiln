@@ -1,0 +1,277 @@
+namespace kiln.worker
+
+fn put_str_fixed(mut buf: Vec<u8>, off: u64, s: str, max_len: u64) {
+    let n = std.num.min(s.len(), max_len)
+    for i in 0..n { buf[off + i] = s.byte(i) }
+}
+
+fn octal_bytes(val: u64, width: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(width, '0')
+    let v = val
+    let i = width
+    while i > 0 {
+        i -= 1
+        out[i] = (48 + (v % 8)).to_u8()
+        v = v / 8
+    }
+    out
+}
+
+fn inspect_ok(path: str, strip: u64) -> bool needs { std.sys.Fs } {
+    try { inspect_tar_file(path, strip)?; true } catch { _ => false }
+}
+
+fn tree_ok(unpack: str) -> bool needs { std.sys.Fs } {
+    try { verify_unpacked_tree(unpack, [])?; true } catch { _ => false }
+}
+
+/// Builds a valid 512-byte POSIX ustar tar header + padded payload bytes.
+fn make_tar_entry(name: str, typeflag: u8, linkname: str, data: [u8]) -> Vec<u8> {
+    let hdr = Vec.filled<u8>(512, 0)
+    put_str_fixed(mut hdr, 0, name, 100)
+    put_str_fixed(mut hdr, 100, "0000644", 7)
+    put_str_fixed(mut hdr, 108, "0000000", 7)
+    put_str_fixed(mut hdr, 116, "0000000", 7)
+    let sz = octal_bytes(data.len(), 11)
+    for i in 0..11 { hdr[124 + i] = sz[i] }
+    put_str_fixed(mut hdr, 136, "00000000000", 11)
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = typeflag
+    put_str_fixed(mut hdr, 157, linkname, 100)
+    put_str_fixed(mut hdr, 257, "ustar", 5)
+    hdr[263] = '0'
+    hdr[264] = '0'
+    let sum: u64 = 0
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    let cs = octal_bytes(sum, 6)
+    for i in 0..6 { hdr[148 + i] = cs[i] }
+    hdr[154] = 0
+    hdr[155] = ' '
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hdr)
+    if !data.is_empty() {
+        out.push_bytes(data)
+        let rem = data.len() % 512
+        if rem != 0 {
+            for _ in 0..(512 - rem) { out.push_byte(0) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn finish_tar(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries { out.push_bytes(e) }
+    for _ in 0..1024 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn make_pax_record(key: str, val: str) -> Vec<u8> {
+    let body = " $key=$val\n"
+    let total = body.len() + 1
+    loop {
+        let s = "$total$body"
+        if s.len() == total { return std.bytes.of_str(s) }
+        total = s.len()
+    }
+}
+
+test "inspect_tar_file accepts safe archives and rejects traversal, absolute paths, devices, FIFOs, PAX overrides, and escaping links" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tar-inspect-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Safe archive with nested platform prebuilt layout and strip_components = 2.
+        let safe = finish_tar([
+            make_tar_entry("native-lib/", '5', "", [])
+            make_tar_entry("native-lib/darwin_arm64/", '5', "", [])
+            make_tar_entry("native-lib/darwin_arm64/lib/", '5', "", [])
+            make_tar_entry("native-lib/darwin_arm64/lib/libnative-demo.a", '0', "", std.bytes.of_str("archive-bytes"))
+            make_tar_entry("native-lib/darwin_arm64/lib/libalias.a", '2', "libnative-demo.a", [])
+            make_tar_entry("native-lib/darwin_arm64/include/sub/hdr.h", '2', "../../lib/libnative-demo.a", [])
+        ])
+        let _ = try std.sys.Fs.write("$root/safe.tar", safe)
+        assert inspect_ok("$root/safe.tar", 2)
+
+        // 2. Absolute path -> rejected.
+        let _ = try std.sys.Fs.write("$root/abs.tar", finish_tar([make_tar_entry("/etc/passwd", '0', "", std.bytes.of_str("x"))]))
+        assert !inspect_ok("$root/abs.tar", 0)
+
+        // 3. `..` traversal (even in prefix that would be stripped!) -> rejected.
+        let _ = try std.sys.Fs.write("$root/dotdot.tar", finish_tar([make_tar_entry("a/../b/c.txt", '0', "", std.bytes.of_str("x"))]))
+        assert !inspect_ok("$root/dotdot.tar", 2)
+
+        // 4. Device node and FIFO (even if path has <= strip_components) -> rejected!
+        let _ = try std.sys.Fs.write("$root/fifo.tar", finish_tar([make_tar_entry("pipe", '6', "", [])]))
+        assert !inspect_ok("$root/fifo.tar", 2)
+        let _ = try std.sys.Fs.write("$root/dev.tar", finish_tar([make_tar_entry("a/b/null", '3', "", [])]))
+        assert !inspect_ok("$root/dev.tar", 0)
+
+        // 5. Symlink escaping unpack dir after strip_components = 2 (`a/b/lib/lnk` -> stripped to `lib/lnk`, parent_depth=1, `../../etc/passwd` escapes!).
+        let _ = try std.sys.Fs.write("$root/sym_esc.tar", finish_tar([make_tar_entry("a/b/lib/lnk", '2', "../../etc/passwd", [])]))
+        assert !inspect_ok("$root/sym_esc.tar", 2)
+        // Same symlink with strip_components = 0 has parent_depth = 3, so `../../etc/passwd` stays inside `a/etc/passwd`!
+        assert inspect_ok("$root/sym_esc.tar", 0)
+
+        // 6. Symlink with absolute target -> rejected.
+        let _ = try std.sys.Fs.write("$root/sym_abs.tar", finish_tar([make_tar_entry("a/lnk", '2', "/etc/passwd", [])]))
+        assert !inspect_ok("$root/sym_abs.tar", 0)
+
+        // 7. Hardlink escaping or pointing into stripped prefix -> rejected.
+        let _ = try std.sys.Fs.write("$root/hard_bad.tar", finish_tar([make_tar_entry("a/b/file", '1', "a/orig", [])]))
+        assert !inspect_ok("$root/hard_bad.tar", 2)
+
+        // 8. PAX header overriding benign ustar name with absolute path -> rejected!
+        let pax_bad = finish_tar([
+            make_tar_entry("PaxHeaders/ok", 'x', "", make_pax_record("path", "/etc/shadow"))
+            make_tar_entry("benign.txt", '0', "", std.bytes.of_str("evil"))
+        ])
+        let _ = try std.sys.Fs.write("$root/pax_bad.tar", pax_bad)
+        assert !inspect_ok("$root/pax_bad.tar", 0)
+
+        // 9. GNU LongName overriding benign header with `..` -> rejected!
+        let gnu_bad = finish_tar([
+            make_tar_entry("././@LongLink", 'L', "", std.bytes.of_str("a/../../escape\0"))
+            make_tar_entry("benign.txt", '0', "", std.bytes.of_str("evil"))
+        ])
+        let _ = try std.sys.Fs.write("$root/gnu_bad.tar", gnu_bad)
+        assert !inspect_ok("$root/gnu_bad.tar", 0)
+
+        // 10. Corrupted header checksum -> rejected!
+        let corrupt = finish_tar([make_tar_entry("ok.txt", '0', "", std.bytes.of_str("hi"))])
+        corrupt[0] = 'X'
+        let _ = try std.sys.Fs.write("$root/corrupt.tar", corrupt)
+        assert !inspect_ok("$root/corrupt.tar", 0)
+
+        // 11. Non-zero size on zero-payload directory/symlink/legacy-dir (parser differential with GNU tar) -> rejected!
+        let sneaky_dir = make_tar_entry("decoy/", '5', "", std.bytes.of_str("fake-512b-hiding-header"))
+        let _ = try std.sys.Fs.write("$root/sneaky_dir.tar", finish_tar([sneaky_dir]))
+        assert !inspect_ok("$root/sneaky_dir.tar", 0)
+        let sneaky_legacy = make_tar_entry("fakedir/", 0, "", std.bytes.of_str("fake-payload"))
+        let _ = try std.sys.Fs.write("$root/sneaky_legacy.tar", finish_tar([sneaky_legacy]))
+        assert !inspect_ok("$root/sneaky_legacy.tar", 0)
+
+        // 12. GNU oldgnu header (`"ustar "` with atime bytes at 345..356) must NOT treat atime as a ustar prefix!
+        let gnu_sym = make_tar_entry("lib/lnk", '2', "../../etc/passwd", [])
+        gnu_sym[262] = ' '
+        gnu_sym[263] = ' '
+        gnu_sym[264] = 0
+        put_str_fixed(mut gnu_sym, 345, "14700000000", 11)
+        for i in 148..156 { gnu_sym[i] = ' ' }
+        let gsum: u64 = 0
+        for i in 0..512 { gsum += gnu_sym[i].to_u64() }
+        let gcs = octal_bytes(gsum, 6)
+        for i in 0..6 { gnu_sym[148 + i] = gcs[i] }
+        gnu_sym[154] = 0
+        gnu_sym[155] = ' '
+        let _ = try std.sys.Fs.write("$root/gnu_sym.tar", finish_tar([gnu_sym]))
+        assert !inspect_ok("$root/gnu_sym.tar", 0)
+
+        // 13. PAX `size` must not override the header size of a subsequent GNU 'L' metadata header.
+        let pax_plus_gnu = finish_tar([
+            make_tar_entry("PaxHeaders/s", 'x', "", make_pax_record("size", "1024"))
+            make_tar_entry("././@LongLink", 'L', "", std.bytes.of_str("ok/long.txt\0"))
+            make_tar_entry("short", '0', "", Vec.filled<u8>(1024, 'a'))
+        ])
+        let _ = try std.sys.Fs.write("$root/pax_gnu.tar", pax_plus_gnu)
+        assert inspect_ok("$root/pax_gnu.tar", 0)
+    }
+}
+
+test "verify_unpacked_tree strips macOS AppleDouble ._* files and catches existing and dangling chained symlink escapes" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tree-verify-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = try { std.sys.Fs.resolve(tmp.path())? } catch { _ => { assert false; return } }
+        let unpack = "$root/unpack"
+        let _ = try std.sys.Fs.make_dir_all("$unpack/a/b")
+        let _ = try std.sys.write_text("$unpack/a/b/libvt.a", "real-lib")
+        let _ = try std.sys.write_text("$unpack/a/b/._libvt.a", "appledouble-junk")
+        let _ = try std.sys.write_text("$unpack/._root", "appledouble-root")
+        let _ = try std.sys.Fs.symlink("libvt.a", "$unpack/a/b/alias.a")
+
+        assert tree_ok(unpack)
+        assert std.sys.Fs.exists("$unpack/a/b/libvt.a") ?? false
+        assert !(std.sys.Fs.exists("$unpack/a/b/._libvt.a") ?? true)
+        assert !(std.sys.Fs.exists("$unpack/._root") ?? true)
+
+        // Dangling chained symlink escape: `a/b/up -> ../..` (depth 2, inside) + `a/b/esc -> up/../../nonexistent_outside` (escapes even though target does not exist!).
+        let _ = try std.sys.Fs.symlink("../..", "$unpack/a/b/up")
+        let _ = try std.sys.Fs.symlink("up/../../nonexistent_outside", "$unpack/a/b/esc")
+        assert !tree_ok(unpack)
+        let _ = try std.sys.Fs.remove("$unpack/a/b/esc")
+
+        // Existing chained symlink escape also caught.
+        let _ = try std.sys.write_text("$root/outside", "host-secret")
+        let _ = try std.sys.Fs.symlink("up/../outside", "$unpack/a/b/sneaky")
+        assert !tree_ok(unpack)
+    }
+}
+
+test "fetch_cache_key separates plain files from archives with the same sha256" {
+    let f = kiln.wire.Fetch { url: "https://example.com/a.tar.gz", sha256: std.text.repeat("a", 64), dest: "d", strip_components: 0 }
+    assert fetch_cache_key(f, .TarGz) == "${f.sha256}-s0"
+    assert fetch_cache_key(f, .Plain) == "${f.sha256}-file"
+    assert fetch_cache_key(f, .TarGz) != fetch_cache_key(f, .Plain)
+}
+
+test "inspect_tar_file preserves GNU/PAX link, global PAX, and corruption outcomes through shared reader" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tar-policy-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Valid GNU LongName + GNU LongLink stay accepted.
+        let gnu_ok = finish_tar([
+            make_tar_entry("././@LongLink", 'L', "", std.bytes.of_str("dir/sub/link\0"))
+            make_tar_entry("././@LongLink", 'K', "", std.bytes.of_str("../target.a\0"))
+            make_tar_entry("short", '2', "ignored", [])
+        ])
+        let _ = try std.sys.Fs.write("$root/gnu_ok.tar", gnu_ok)
+        assert inspect_ok("$root/gnu_ok.tar", 0)
+
+        // GNU LongLink overriding benign symlink with absolute target -> rejected.
+        let gnu_k_bad = finish_tar([
+            make_tar_entry("././@LongLink", 'K', "", std.bytes.of_str("/etc/passwd\0"))
+            make_tar_entry("dir/lnk", '2', "safe.a", [])
+        ])
+        let _ = try std.sys.Fs.write("$root/gnu_k_bad.tar", gnu_k_bad)
+        assert !inspect_ok("$root/gnu_k_bad.tar", 0)
+
+        // PAX global header setting traversal path -> rejected.
+        let pax_g_bad = finish_tar([
+            make_tar_entry("PaxHeaders/g", 'g', "", make_pax_record("path", "a/../escape"))
+            make_tar_entry("benign.txt", '0', "", std.bytes.of_str("x"))
+        ])
+        let _ = try std.sys.Fs.write("$root/pax_g_bad.tar", pax_g_bad)
+        assert !inspect_ok("$root/pax_g_bad.tar", 0)
+
+        // PAX local linkpath overriding benign symlink with absolute target -> rejected.
+        let pax_link_bad = finish_tar([
+            make_tar_entry("PaxHeaders/l", 'x', "", make_pax_record("linkpath", "/etc/passwd"))
+            make_tar_entry("dir/lnk", '2', "safe.a", [])
+        ])
+        let _ = try std.sys.Fs.write("$root/pax_link_bad.tar", pax_link_bad)
+        assert !inspect_ok("$root/pax_link_bad.tar", 0)
+
+        // PAX local path containing embedded NUL byte -> rejected.
+        let pax_nul = finish_tar([
+            make_tar_entry("PaxHeaders/n", 'x', "", make_pax_record("path", "ok\0evil"))
+            make_tar_entry("benign.txt", '0', "", std.bytes.of_str("x"))
+        ])
+        let _ = try std.sys.Fs.write("$root/pax_nul.tar", pax_nul)
+        assert !inspect_ok("$root/pax_nul.tar", 0)
+
+        // Truncated header -> rejected.
+        let _ = try std.sys.Fs.write("$root/trunc.tar", Vec.filled<u8>(100, 'a'))
+        assert !inspect_ok("$root/trunc.tar", 0)
+
+        // Hardlink with '..' or absolute target -> rejected.
+        let _ = try std.sys.Fs.write("$root/hard_dotdot.tar", finish_tar([make_tar_entry("a/file", '1', "a/../b", [])]))
+        assert !inspect_ok("$root/hard_dotdot.tar", 0)
+        let _ = try std.sys.Fs.write("$root/hard_abs.tar", finish_tar([make_tar_entry("a/file", '1', "/etc/passwd", [])]))
+        assert !inspect_ok("$root/hard_abs.tar", 0)
+    }
+}

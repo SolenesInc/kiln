@@ -1,0 +1,150 @@
+namespace kiln.worker
+
+/// An extra read-only bind mount overlaid inside the sandbox (used for verified `[[fetch]]` assets).
+pub struct Mount { pub outside: str, pub inside: str }
+
+/// Where a build finds things. The names inside the sandbox are the same on every worker, because the
+/// compiler cache takes paths into account.
+pub struct Places {
+    pub image: str
+    pub rust: str
+    /// The project's files, and the folder that shows them inside.
+    pub source: str
+    pub root: str
+    pub cargo: str
+    pub mounts: Vec<Mount> = []
+}
+
+/// CPU scheduling priority applied to a sandboxed build command.
+/// - `Normal`: own-machine builds run at normal priority, matching local `cargo`.
+/// - `Nice`: remote and warm builds when `chrt --idle 0` is unavailable (`nice -n 19`).
+/// - `Idle`: remote and warm builds under Linux `SCHED_IDLE` (`chrt --idle 0 nice -n 19`).
+@derive(Copy, Eq, Show)
+pub enum SandboxPriority { Normal, Nice, Idle }
+
+/// A program in the build image: no home folder, no variables, no network, no nested user namespaces,
+/// and no process that outlives it. Everything the build may see is named here, so this list is the build's whole world.
+fn sandbox(p: Places, priority: SandboxPriority) -> Vec<str> {
+    let a: Vec<str> = match priority {
+        .Normal => []
+        .Nice => ["nice", "-n", "19"]
+        .Idle => ["chrt", "--idle", "0", "nice", "-n", "19"]
+    }
+    let head = ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"]
+    for h in head { a.push(h.clone()) }
+    let rest = [
+        "--ro-bind", "${p.image}/usr", "/usr", "--ro-bind", "${p.image}/etc", "/etc", "--ro-bind", "${p.image}/opt", "/opt"
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin"
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"
+        "--ro-bind", p.source.clone(), p.root.clone()
+    ]
+    for r in rest { a.push(r.clone()) }
+    for m in p.mounts {
+        bind(mut a, "--ro-bind", m.outside, m.inside)
+    }
+    a
+}
+
+fn set(mut a: Vec<str>, name: str, value: str) {
+    a.push("--setenv")
+    a.push(name.clone())
+    a.push(value.clone())
+}
+
+fn bind(mut a: Vec<str>, how: str, outside: str, inside: str) {
+    a.push(how.clone())
+    a.push(outside.clone())
+    a.push(inside.clone())
+}
+
+fn common(mut a: Vec<str>, p: Places) {
+    set(mut a, "HOME", "/tmp")
+    set(mut a, "LANG", "C.UTF-8")
+    set(mut a, "CARGO_HOME", "/cargo")
+    set(mut a, "PATH", "/opt/rust-${p.rust}/bin:/usr/bin")
+}
+
+/// Downloads the crates of a lock file. This is the only step with a network, so it must run no code of the
+/// project: it starts outside the project, where cargo does not read the project's configuration.
+pub fn fetch_command(p: Places, manifest: str, priority: SandboxPriority = .Nice) -> Vec<str> {
+    let a = sandbox(p, priority)
+    a.push("--share-net")
+    bind(mut a, "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf")
+    bind(mut a, "--bind", p.cargo, "/cargo")
+    common(mut a, p)
+    for r in ["--chdir", "/", "cargo", "fetch", "--locked", "--manifest-path", manifest.clone(), "--target", "x86_64-unknown-linux-gnu", "--target", "aarch64-apple-darwin"] { a.push(r.clone()) }
+    a
+}
+
+/// Reads workspace layout inside the read-only, network-free sandbox without running project code.
+pub fn metadata_command(p: Places, dir: str, manifest: Option<str>, priority: SandboxPriority = .Nice) -> Vec<str> {
+    let a = sandbox(p, priority)
+    common(mut a, p)
+    for r in ["--chdir", dir.clone(), "cargo", "metadata", "--no-deps", "--format-version", "1"] { a.push(r.clone()) }
+    if manifest is .Some(mp) { a.push("--manifest-path"); a.push(mp.clone()) }
+    a
+}
+
+/// Prefetches compiled crates from peer workers into `/mbx` via the worker's local loopback proxy.
+/// Runs before the build sandbox with zero project code executed (only `Cargo.toml` and `Cargo.lock` are read).
+pub fn prefetch_command(p: Places, mbx: str, proxy_url: str, zone: str, r: kiln.wire.Request, priority: SandboxPriority = .Nice) -> Vec<str> {
+    let a = sandbox(p, priority)
+    a.push("--share-net")
+    bind(mut a, "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf")
+    bind(mut a, "--ro-bind", p.cargo, "/cargo")
+    bind(mut a, "--bind", mbx, "/mbx")
+    common(mut a, p)
+    set(mut a, "MBX_CACHE_DIR", "/mbx")
+    set(mut a, "MBX_REMOTE_URL", "$proxy_url/p/$zone")
+    set(mut a, "MBX_REMOTE_NAMESPACE", zone)
+    set(mut a, "MBX_REMOTE_MODE", "read-only")
+    for word in ["--chdir", r.dir.clone(), "/opt/kiln/bin/mbx", "prefetch", r.args[0].clone(), "--offline"] { a.push(word.clone()) }
+    if r.target != "x86_64-unknown-linux-gnu" { a.push("--target"); a.push(r.target.clone()) }
+    for i in 1..r.args.len() { a.push(r.args[i].clone()) }
+    a
+}
+
+/// The folders that a build may write to.
+pub struct Writable { pub target: str, pub kits: str, pub mbx: str, pub zig: str }
+
+pub fn build_command(p: Places, w: Writable, r: kiln.wire.Request, jobs: u64, priority: SandboxPriority = .Nice) -> Vec<str> {
+    let a = sandbox(p, priority)
+    bind(mut a, "--ro-bind", p.cargo, "/cargo")
+    bind(mut a, "--bind", w.target, r.target_dir)
+    bind(mut a, "--bind", w.kits, "/kits")
+    bind(mut a, "--bind", w.mbx, "/mbx")
+    bind(mut a, "--bind", w.zig, "/zig-cache")
+    a.push("--dir")
+    a.push("/sdk")
+    // The project's own variables come first, so that none of them replaces one of the image's.
+    for e in r.env {
+        let at = e.find("=") ?? 0
+        set(mut a, e[0..at].clone(), e[at + 1..e.len()].clone())
+    }
+    common(mut a, p)
+    set(mut a, "CARGO_TARGET_DIR", r.target_dir)
+    set(mut a, "CARGO_BUILD_JOBS", "$jobs")
+    // mbx keeps compiled crates. Without shared output folders and target views, target/ looks as cargo makes it.
+    set(mut a, "MBX_CARGO_SHIM_MODE", "1")
+    set(mut a, "MBX_CACHE_DIR", "/mbx")
+    set(mut a, "MBX_BUILD_SCRIPT_EXECUTION", "0")
+    set(mut a, "MBX_INCREMENTAL", "1")
+    set(mut a, "MBX_SHARE_OUT_DIR", "0")
+    set(mut a, "MBX_TARGET_VIEWS", "0")
+    set(mut a, "MBX_SUMMARY", "off")
+    // Mac programs: zig compiles C, and the linker's stand-in writes what the Mac needs for the last link.
+    set(mut a, "KILN_KITS", "/kits")
+    set(mut a, "ZIG_GLOBAL_CACHE_DIR", "/zig-cache")
+    set(mut a, "ZIG_LOCAL_CACHE_DIR", "/zig-cache")
+    set(mut a, "SDKROOT", "/sdk")
+    set(mut a, "MACOSX_DEPLOYMENT_TARGET", "11.0")
+    set(mut a, "CC_aarch64_apple_darwin", "/opt/kiln/bin/mac-cc")
+    set(mut a, "CXX_aarch64_apple_darwin", "/opt/kiln/bin/mac-cxx")
+    set(mut a, "AR_aarch64_apple_darwin", "/opt/kiln/bin/mac-ar")
+    set(mut a, "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", "/opt/kiln/bin/mac-link")
+    for word in ["--chdir", r.dir.clone(), "/opt/kiln/bin/mbx", r.args[0].clone(), "--offline", "--color", "always", "--message-format", "json-diagnostic-rendered-ansi"] { a.push(word.clone()) }
+    // Without --target, programs land in target/debug as they do on a Linux client.
+    if r.target != "x86_64-unknown-linux-gnu" { a.push("--target"); a.push(r.target.clone()) }
+    for i in 1..r.args.len() { a.push(r.args[i].clone()) }
+    a
+}

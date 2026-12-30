@@ -1,0 +1,56 @@
+namespace kiln.client
+
+test "notice_once_with reminds once per server release, skips ineligible outputs, and handles unwritable homes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kiln-notice-")?
+        defer { let _ = try dir.close() }
+        let home = dir.path().clone()
+        let m = Machine { folder: home.clone(), server: "https://kiln.example.com", key: "k" }
+        let m_slash = Machine { folder: home.clone(), server: "https://kiln.example.com/", key: "k" }
+        let m_other = Machine { folder: home.clone(), server: "https://kiln-2.example.com", key: "k" }
+        let human = Output { color: false, quiet: false, interactive: true, format: .Human }
+
+        // Ineligible output channels never emit and never claim a marker.
+        assert !notice_once_with(m, "0.2.0", Output { color: false, quiet: true, interactive: true, format: .Human }, "0.1.0", true)
+        assert !notice_once_with(m, "0.2.0", Output { color: false, quiet: false, interactive: false, format: .Human }, "0.1.0", true)
+        assert !notice_once_with(m, "0.2.0", Output { color: false, quiet: false, interactive: true, format: .Short }, "0.1.0", true)
+        assert !notice_once_with(m, "0.2.0", Output { color: false, quiet: false, interactive: true, format: .Json }, "0.1.0", true)
+        assert !notice_once_with(m, "0.2.0", Output { color: false, quiet: false, interactive: true, format: .JsonRenderDiagnostics }, "0.1.0", true)
+        assert !std.sys.Fs.exists("$home/notices")?
+
+        // Updater off, dev, empty, malformed, same, or older versions never claim a marker.
+        assert !notice_once_with(m, "0.2.0", human, "0.1.0", false)
+        assert !notice_once_with(m, "0.2.0", human, "dev", true)
+        for v in ["", "dev", "0.1.0", "0.0.9", "v0.2.0", "0.2.0-rc1", "bad"] {
+            assert !notice_once_with(m, v, human, "0.1.0", true)
+        }
+        assert !std.sys.Fs.exists("$home/notices")?
+
+        // First eligible interactive human reply for 0.2.0 emits once and creates marker.
+        assert notice_once_with(m, "0.2.0", human, "0.1.0", true)
+        // Second call (and trailing-slash equivalent) is suppressed.
+        assert !notice_once_with(m, "0.2.0", human, "0.1.0", true)
+        assert !notice_once_with(m_slash, "0.2.0", human, "0.1.0", true)
+
+        // Newer release (0.10.0 > 0.2.0 numerically) emits once again, then suppresses.
+        assert notice_once_with(m, "0.10.0", human, "0.2.0", true)
+        assert !notice_once_with(m, "0.10.0", human, "0.2.0", true)
+
+        // Different server with the same release gets its own marker.
+        assert notice_once_with(m_other, "0.2.0", human, "0.1.0", true)
+        assert !notice_once_with(m_other, "0.2.0", human, "0.1.0", true)
+
+        // Unwritable notices path (regular file blocking directory creation) skips cleanly without error.
+        let blocked_home = "$home/blocked"
+        std.sys.Fs.make_dir_all(blocked_home)?
+        std.sys.write_text("$blocked_home/notices", "not-a-dir")?
+        let m_blocked = Machine { folder: blocked_home, server: "https://kiln.example.com", key: "k" }
+        assert !notice_once_with(m_blocked, "0.2.0", human, "0.1.0", true)
+    }
+}
+
+test "server_error diagnoses malformed replies accurately" {
+    assert server_error(kiln.remote.Failed { status: 0, why: "malformed reply" }) == "Kiln server returned a malformed reply"
+    assert server_error(kiln.remote.Failed { status: 0, why: "could not connect" }) == "Could not reach kiln server: could not connect"
+    assert server_error(kiln.remote.Failed { status: 403, why: "Not approved" }) == "Kiln server: Not approved"
+}

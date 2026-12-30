@@ -1,0 +1,238 @@
+namespace kiln.archive
+
+/// 1 MiB: tripwire well above real PAX/GNU longname tar metadata records (typically < 1 KiB)
+/// so a crafted archive cannot cause unbounded allocation before rejection.
+pub const MAX_TAR_META_BYTES: u64 = 1_048_576
+
+/// One resolved member from a raw tar archive after applying POSIX ustar prefix,
+/// GNU LongName/LongLink (`'L'`/`'K'`), and PAX local/global (`'x'`/`'g'`) metadata records.
+@derive(Eq, Show)
+pub struct TarEntry {
+    pub path: str
+    pub link: str
+    pub typeflag: u8
+    /// Raw parsed header mode bits (`hdr[100..108]`); may include file-type (`S_IFMT`)
+    /// and special (`0o7000`) bits, so callers checking permissions should inspect or mask as needed.
+    pub mode: u64
+    pub size: u64
+}
+
+fn is_zero_block(block: [u8]) -> bool {
+    for i in 0..block.len() {
+        if block[i] != 0 { return false }
+    }
+    true
+}
+
+fn read_cstr(slice: [u8]) -> str {
+    let end = slice.len()
+    for i in 0..slice.len() {
+        if slice[i] == 0 { end = i; break }
+    }
+    std.text.from_utf8_lossy(slice[0..end])
+}
+
+fn parse_octal_u64(slice: [u8]) -> u64 fails { kiln.wire.Refused } {
+    let i: u64 = 0
+    while i < slice.len() && (slice[i] == ' ' || slice[i] == 0) { i += 1 }
+    let val: u64 = 0
+    let digits: u64 = 0
+    while i < slice.len() {
+        let b = slice[i]
+        if b == 0 || b == ' ' { break }
+        if b < '0' || b > '7' { fail kiln.wire.Refused { why: "invalid octal field in tar header" } }
+        if val > (std.u64.MAX - 7) / 8 { fail kiln.wire.Refused { why: "tar header number overflow" } }
+        val = val * 8 + (b - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { 0 } else { val }
+}
+
+fn parse_tar_uint(slice: [u8], field: str) -> u64 fails { kiln.wire.Refused } {
+    if slice.is_empty() { return 0 }
+    // GNU base-256 positive integer encoding (byte 0 == 0x80).
+    if slice[0] == 0x80 {
+        let val: u64 = 0
+        for i in 1..slice.len() {
+            if val > std.u64.MAX / 256 { fail kiln.wire.Refused { why: "tar entry $field overflow" } }
+            val = val * 256 + slice[i].to_u64()
+        }
+        return val
+    }
+    if (slice[0] & 0x80) != 0 { fail kiln.wire.Refused { why: "negative tar entry $field" } }
+    parse_octal_u64(slice)?
+}
+
+fn verify_tar_checksum(hdr: [u8]) fails { kiln.wire.Refused } {
+    let expected = parse_octal_u64(hdr[148..156])?
+    let usum: u64 = 0
+    let ssum: i64 = 0
+    for i in 0..512 {
+        let b: u8 = if i >= 148 && i < 156 { 32 } else { hdr[i] }
+        usum += b.to_u64()
+        let sb: i64 = if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }
+        ssum += sb
+    }
+    if usum != expected && ssum != expected.to_i64() {
+        fail kiln.wire.Refused { why: "tar header checksum mismatch" }
+    }
+}
+
+struct PaxFields {
+    path: Option<str>
+    linkpath: Option<str>
+    size: Option<u64>
+}
+
+fn parse_pax_records(data: [u8], mut pax: PaxFields) fails { kiln.wire.Refused } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let sp = pos
+        while sp < data.len() && data[sp] != ' ' { sp += 1 }
+        if sp == pos || sp >= data.len() { fail kiln.wire.Refused { why: "malformed PAX header record" } }
+        let len_str = std.text.from_utf8_lossy(data[pos..sp])
+        let rec_len = try { std.num.parse_u64(len_str)? } catch { _ => fail kiln.wire.Refused { why: "malformed PAX record length" } }
+        if rec_len <= (sp - pos) + 2 || rec_len > data.len() - pos {
+            fail kiln.wire.Refused { why: "PAX record length out of bounds" }
+        }
+        let body_start = sp + 1
+        let body_end = pos + rec_len - 1
+        if data[body_end] != '\n' { fail kiln.wire.Refused { why: "PAX record missing newline" } }
+        let eq = body_start
+        while eq < body_end && data[eq] != '=' { eq += 1 }
+        if eq == body_start || eq >= body_end {
+            fail kiln.wire.Refused { why: "malformed PAX header record" }
+        }
+        let key = std.text.from_utf8_lossy(data[body_start..eq])
+        let val = std.text.from_utf8_lossy(data[eq + 1..body_end])
+        if key == "path" { pax.path = .Some(val) }
+        else if key == "linkpath" { pax.linkpath = .Some(val) }
+        else if key == "size" {
+            let sz = try { std.num.parse_u64(val)? } catch { _ => fail kiln.wire.Refused { why: "malformed PAX size" } }
+            pax.size = .Some(sz)
+        }
+        pos += rec_len
+    }
+}
+
+fn read_exact_fd(fd: std.os.Fd, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < len {
+        let n = std.sys.Fs.read_at(fd, off + buf.len(), len - buf.len(), mut buf)?
+        if n == 0 { fail kiln.wire.Refused { why: "tar archive ended unexpectedly" } }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn pad512(n: u64) -> u64 fails { kiln.wire.Refused } {
+    if n > std.u64.MAX - 511 { fail kiln.wire.Refused { why: "tar entry size overflow" } }
+    ((n + 511) / 512) * 512
+}
+
+/// Exact POSIX ustar magic (`"ustar\0"`): GNU oldgnu headers use `"ustar "` where bytes 345..500
+/// hold `atime`/`ctime` rather than a ustar path prefix.
+fn is_posix_ustar_magic(hdr: [u8]) -> bool {
+    hdr[257] == 'u' && hdr[258] == 's' && hdr[259] == 't' && hdr[260] == 'a' && hdr[261] == 'r' && hdr[262] == 0
+}
+
+/// Walks an uncompressed `.tar` file's raw 512-byte headers (POSIX ustar, GNU LongName/LongLink,
+/// and PAX local/global extended headers), checking header checksums, octal/base-256 lengths,
+/// metadata bounds, zero-payload invariants, and EOF boundaries. Invokes `visit` once per resolved
+/// non-metadata member with `(entry, data_offset)` before advancing past its padded payload.
+pub fn walk_tar_with_offsets(
+    tar_path: str
+    visit: (TarEntry, u64) -> () from { visit } fails E
+) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused, E } {
+    let fd = std.sys.Fs.open(tar_path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let total = st.len
+    let off: u64 = 0
+
+    let global_pax = PaxFields { path: .None, linkpath: .None, size: .None }
+    let next_pax = PaxFields { path: .None, linkpath: .None, size: .None }
+    let has_next_pax = false
+    let gnu_name: Option<str> = .None
+    let gnu_link: Option<str> = .None
+
+    while off < total {
+        if total - off < 512 { fail kiln.wire.Refused { why: "truncated tar header" } }
+        let hdr = read_exact_fd(fd, off, 512)?
+        off += 512
+        if is_zero_block(hdr) { break }
+        verify_tar_checksum(hdr)?
+
+        let typeflag = hdr[156]
+        let hdr_size = parse_tar_uint(hdr[124..136], "size")?
+
+        // Metadata headers ('L'/'K'/'x'/'g') always use their own header size, never a pending PAX size.
+        if typeflag == 'L' || typeflag == 'K' || typeflag == 'x' || typeflag == 'g' {
+            let meta_padded = pad512(hdr_size)?
+            if meta_padded > total - off { fail kiln.wire.Refused { why: "tar metadata extends past end of archive" } }
+            if hdr_size > MAX_TAR_META_BYTES { fail kiln.wire.Refused { why: "tar metadata entry is too large" } }
+            let meta = read_exact_fd(fd, off, hdr_size)?
+            off += meta_padded
+            if typeflag == 'L' {
+                if gnu_name.is_some() { fail kiln.wire.Refused { why: "duplicate GNU LongName tar metadata header" } }
+                gnu_name = .Some(read_cstr(meta))
+            } else if typeflag == 'K' {
+                if gnu_link.is_some() { fail kiln.wire.Refused { why: "duplicate GNU LongLink tar metadata header" } }
+                gnu_link = .Some(read_cstr(meta))
+            } else if typeflag == 'x' {
+                if has_next_pax { fail kiln.wire.Refused { why: "duplicate PAX extended tar header" } }
+                has_next_pax = true
+                parse_pax_records(meta, mut next_pax)?
+            } else if typeflag == 'g' {
+                parse_pax_records(meta, mut global_pax)?
+            }
+            continue
+        }
+
+        let mode = parse_tar_uint(hdr[100..108], "mode")?
+        let name = read_cstr(hdr[0..100])
+        let prefix = if is_posix_ustar_magic(hdr) { read_cstr(hdr[345..500]) } else { "" }
+        let default_path = if prefix.is_empty() { name } else { "$prefix/$name" }
+        let default_link = read_cstr(hdr[157..257])
+
+        // Reject ambiguous mixing of PAX global path/linkpath with GNU LongName/LongLink (GNU tar
+        // and bsdtar disagree on precedence when no local PAX override supersedes both).
+        if next_pax.path.is_none() && global_pax.path.is_some() && gnu_name.is_some() {
+            fail kiln.wire.Refused { why: "ambiguous PAX global path combined with GNU LongName" }
+        }
+        if next_pax.linkpath.is_none() && global_pax.linkpath.is_some() && gnu_link.is_some() {
+            fail kiln.wire.Refused { why: "ambiguous PAX global linkpath combined with GNU LongLink" }
+        }
+
+        let size = next_pax.size ?? global_pax.size ?? hdr_size
+        let entry_path = (next_pax.path ?? global_pax.path ?? gnu_name ?? default_path).clone()
+        let entry_link = (next_pax.linkpath ?? global_pax.linkpath ?? gnu_link ?? default_link).clone()
+
+        next_pax = PaxFields { path: .None, linkpath: .None, size: .None }
+        has_next_pax = false
+        gnu_name = .None
+        gnu_link = .None
+
+        // GNU tar consumes 0 payload blocks for dirs, symlinks, hardlinks, and legacy trailing-'/' dirs;
+        // refuse non-zero size on those types so crafted headers cannot hide subsequent entries.
+        let is_zero_payload = typeflag == '5' || typeflag == '2' || typeflag == '1'
+            || ((typeflag == 0 || typeflag == '0') && entry_path.ends_with("/"))
+        if is_zero_payload && size != 0 {
+            fail kiln.wire.Refused { why: "tar entry $entry_path has non-zero size on a zero-payload type" }
+        }
+
+        let padded = pad512(size)?
+        if padded > total - off { fail kiln.wire.Refused { why: "tar entry extends past end of archive" } }
+        visit(TarEntry { path: entry_path, link: entry_link, typeflag, mode, size }, off)?
+        off += padded
+    }
+}
+
+/// Walks an uncompressed `.tar` file's raw 512-byte headers, invoking `visit` once per resolved
+/// non-metadata member before advancing past its padded payload.
+pub fn walk_tar(
+    tar_path: str
+    visit: (TarEntry) -> () from { visit } fails E
+) needs { std.sys.Fs } fails { std.sys.IoError, kiln.wire.Refused, E } {
+    walk_tar_with_offsets(tar_path, { entry, _ => visit(entry)? })?
+}

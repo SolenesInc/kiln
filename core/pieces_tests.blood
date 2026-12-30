@@ -1,0 +1,56 @@
+namespace kiln.pieces
+
+test "parallel add, describe, and write_file_mode match serial on multi-piece files and abort cleanly on missing piece" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-pieces-par-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let src = "$root/multi.bin"
+
+        // Build a 20 MiB (> 2 * PIECE) file with distinct bytes per chunk so ordering bugs fail immediately.
+        let total: u64 = 2 * kiln.wire.PIECE + 3_000_000
+        let raw = std.bytes.Bytes.with_capacity(total)
+        let block = std.bytes.Bytes.with_capacity(4096)
+        for j in 0..4096 { block.push_byte((j % 251).to_u8()) }
+        let written: u64 = 0
+        while written < total {
+            let chunk_id = (written / kiln.wire.PIECE).to_u8()
+            let left = std.num.min(4096, total - written)
+            raw.push_byte(chunk_id)
+            if left > 1 { raw.push_bytes(block.view_of()[1..left]) }
+            written += left
+        }
+        let _ = try { std.sys.Fs.write(src, std.bytes.Bytes.into_vec(move raw))? } catch { _ => { assert false; return } }
+
+        let serial_store = Store { dir: "$root/serial-store" }
+        let par_store = Store { dir: "$root/par-store" }
+        let c_serial = try { add(serial_store, src)? } catch { _ => { assert false; return } }
+        let c_par = try { add_parallel(par_store, src, 4)? } catch { _ => { assert false; return } }
+        assert c_serial.size == total
+        assert c_serial.pieces.len() == 3
+        assert c_par.size == c_serial.size
+        assert c_par.pieces == c_serial.pieces
+
+        let d_par = try { describe_parallel(src, 4)? } catch { _ => { assert false; return } }
+        assert d_par.size == total
+        assert d_par.pieces == c_serial.pieces
+
+        let dst = "$root/rebuilt.bin"
+        let _ = try { write_file_parallel(par_store, c_par.pieces, dst, true, 4)? } catch { _ => { assert false; return } }
+        let d_dst = try { describe_parallel(dst, 4)? } catch { _ => { assert false; return } }
+        assert d_dst.size == total
+        assert d_dst.pieces == c_serial.pieces
+        let st = try { std.sys.Fs.lstat(dst)? } catch { _ => { assert false; return } }
+        assert st.kind == .File && (st.mode & 64) != 0
+
+        // Missing middle piece must fail without leaving a partial output file behind.
+        let bad_pieces = c_par.pieces.clone()
+        let missing_sum = bad_pieces[1].clone()
+        let _ = try std.sys.Fs.remove("${par_store.dir}/${missing_sum[0..2]}/$missing_sum")
+        let bad_dst = "$root/failed.bin"
+        let failed = false
+        try { write_file_parallel(par_store, bad_pieces, bad_dst, true, 4)? } catch { _ => { failed = true } }
+        assert failed
+        assert !(std.sys.Fs.exists(bad_dst) ?? true)
+    } }
+}

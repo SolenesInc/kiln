@@ -1,0 +1,157 @@
+namespace kiln.project
+
+fn init_git(dir: str) needs { std.sys.Process } {
+    let g = std.sys.command("git")
+    g.args = ["init", "-q", "."]
+    g.cwd = dir.clone()
+    let _: Option<std.sys.Output> = try std.sys.Process.run(g)
+}
+
+test "per-workspace kiln.toml with root = .. mounts repo root, includes manifest, and isolates workspaces" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-root-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = try { std.sys.Fs.resolve(tmp.path())? } catch { _ => { assert false; return } }
+        let _ = try std.sys.Fs.make_dir_all("$repo/rust/crates/a/src")
+        let _ = try std.sys.Fs.make_dir_all("$repo/native/src")
+        let _ = try std.sys.Fs.make_dir_all("$repo/shared")
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"..\"\nimage = \"ubuntu-24.04\"\ninputs = [\"rust/crates\", \"shared\"]\n")
+        let _ = try std.sys.write_text("$repo/rust/crates/a/src/lib.rs", "pub fn r() {}\n")
+        let _ = try std.sys.write_text("$repo/native/kiln.toml", "root = \"..\"\nimage = \"ubuntu-24.04\"\ninputs = [\"native\"]\n")
+        let _ = try std.sys.write_text("$repo/native/src/lib.rs", "pub fn n() {}\n")
+        let _ = try std.sys.write_text("$repo/shared/proto.txt", "v1\n")
+        init_git(repo)
+
+        // Finding from deep inside rust/ discovers rust/kiln.toml and resolves root to repo.
+        let rp = try { find_within("$repo/rust/crates/a", repo)? } catch { _ => { assert false; return } }
+        assert rp.root == repo
+        assert rp.manifest == "rust/kiln.toml"
+        assert manifest_dir(rp) == "$repo/rust"
+
+        let r_paths = try { raw_paths(rp)? } catch { _ => { assert false; return } }
+        assert r_paths.contains("rust/kiln.toml")
+        assert r_paths.contains("rust/crates/a/src/lib.rs")
+        assert r_paths.contains("shared/proto.txt")
+        assert !r_paths.contains("native/src/lib.rs")
+        assert !r_paths.contains("native/kiln.toml")
+
+        // Finding from native/ isolates to native/ only.
+        let np = try { find_within("$repo/native", repo)? } catch { _ => { assert false; return } }
+        assert np.root == repo
+        assert np.manifest == "native/kiln.toml"
+        assert manifest_dir(np) == "$repo/native"
+        let n_paths = try { raw_paths(np)? } catch { _ => { assert false; return } }
+        assert n_paths.contains("native/kiln.toml")
+        assert n_paths.contains("native/src/lib.rs")
+        assert !n_paths.contains("rust/crates/a/src/lib.rs")
+        assert !n_paths.contains("shared/proto.txt")
+    }
+}
+
+test "root validation rejects escaping boundary, sibling, child, and absolute paths" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-root-bad-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = try { std.sys.Fs.resolve(tmp.path())? } catch { _ => { assert false; return } }
+        let repo = "$base/repo"
+        let _ = try std.sys.Fs.make_dir_all("$repo/rust/sub")
+        let _ = try std.sys.Fs.make_dir_all("$repo/sibling")
+
+        // Escapes warm checkout boundary (`../..` goes to `base`, outside `repo`).
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"../..\"\nimage = \"ubuntu-24.04\"\n")
+        assert (try find_within("$repo/rust", repo)).is_err()
+
+        // Sibling directory (kiln.toml dir is not inside resolved root).
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"../sibling\"\nimage = \"ubuntu-24.04\"\n")
+        assert (try find("$repo/rust")).is_err()
+
+        // Child directory (kiln.toml dir is not inside resolved root).
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"sub\"\nimage = \"ubuntu-24.04\"\n")
+        assert (try find("$repo/rust")).is_err()
+
+        // Absolute path.
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"$repo\"\nimage = \"ubuntu-24.04\"\n")
+        assert (try find("$repo/rust")).is_err()
+
+        // Non-existent path.
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"../does-not-exist\"\nimage = \"ubuntu-24.04\"\n")
+        assert (try find("$repo/rust")).is_err()
+
+        // Valid `root = ".."` inside boundary succeeds.
+        let _ = try std.sys.write_text("$repo/rust/kiln.toml", "root = \"..\"\nimage = \"ubuntu-24.04\"\n")
+        let ok_p = try { find_within("$repo/rust", repo)? } catch { _ => { assert false; return } }
+        assert ok_p.root == repo
+        assert ok_p.manifest == "rust/kiln.toml"
+    }
+}
+
+test "kiln.toml [[fetch]] validates, filters by target, sorts, and excludes covered paths" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-fetch-cfg-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = try { std.sys.Fs.resolve(tmp.path())? } catch { _ => { assert false; return } }
+        let s1 = std.text.repeat("1", 64)
+        let s2 = std.text.repeat("2", 64)
+        let s3 = std.text.repeat("3", 64)
+
+        // Two different targets may share the same dest, plus a target-agnostic fetch at another dest.
+        let toml_ok = "image = \"ubuntu-24.04\"\n\n[[fetch]]\nurl = \"https://example.com/mac.tar.gz\"\nsha256 = \"$s1\"\ndest = \"third_party/vt/\"\ntarget = \"aarch64-apple-darwin\"\nstrip_components = 2\n\n[[fetch]]\nurl = \"https://example.com/linux.tar.gz\"\nsha256 = \"$s2\"\ndest = \"third_party/vt\"\ntarget = \"x86_64-unknown-linux-gnu\"\nstrip_components = 2\n\n[[fetch]]\nurl = \"https://example.com/common.bin\"\nsha256 = \"$s3\"\ndest = \"assets/data.bin\"\n"
+        let _ = try std.sys.write_text("$dir/kiln.toml", toml_ok)
+        let p = try { read(dir)? } catch { _ => { assert false; return } }
+        assert p.fetches.len() == 3
+
+        let mac = select_fetches(p.fetches, "aarch64-apple-darwin")
+        assert mac.len() == 2
+        assert mac[0].dest == "assets/data.bin" && mac[0].sha256 == s3 && mac[0].strip_components == 0
+        assert mac[1].dest == "third_party/vt" && mac[1].sha256 == s1 && mac[1].strip_components == 2
+
+        let lin = select_fetches(p.fetches, "x86_64-unknown-linux-gnu")
+        assert lin.len() == 2
+        assert lin[1].dest == "third_party/vt" && lin[1].sha256 == s2
+
+        assert is_covered_by_fetch("third_party/vt", mac)
+        assert is_covered_by_fetch("third_party/vt/lib/libvt.a", mac)
+        assert is_covered_by_fetch("assets/data.bin", mac)
+        assert !is_covered_by_fetch("third_party/vt-other/lib.a", mac)
+
+        // Overlapping dests on overlapping targets are rejected.
+        let overlap_toml = "image = \"ubuntu-24.04\"\n[[fetch]]\nurl = \"https://example.com/a.tar.gz\"\nsha256 = \"$s1\"\ndest = \"third_party/vt\"\n[[fetch]]\nurl = \"https://example.com/b.tar.gz\"\nsha256 = \"$s2\"\ndest = \"third_party/vt/sub\"\ntarget = \"aarch64-apple-darwin\"\n"
+        let _ = try std.sys.write_text("$dir/kiln.toml", overlap_toml)
+        assert (try read(dir)).is_err()
+
+        // Negative strip_components, bad target, and HTTP without opt-in are rejected.
+        let _ = try std.sys.write_text("$dir/kiln.toml", "image = \"ubuntu-24.04\"\n[[fetch]]\nurl = \"https://example.com/a.tar.gz\"\nsha256 = \"$s1\"\ndest = \"third_party/vt\"\nstrip_components = -1\n")
+        assert (try read(dir)).is_err()
+
+        let _ = try std.sys.write_text("$dir/kiln.toml", "image = \"ubuntu-24.04\"\n[[fetch]]\nurl = \"https://example.com/a.tar.gz\"\nsha256 = \"$s1\"\ndest = \"third_party/vt\"\ntarget = \"wasm32-wasip1\"\n")
+        assert (try read(dir)).is_err()
+
+        let _ = try std.sys.write_text("$dir/kiln.toml", "image = \"ubuntu-24.04\"\n[[fetch]]\nurl = \"http://127.0.0.1:8080/a.tar.gz\"\nsha256 = \"$s1\"\ndest = \"third_party/vt\"\n")
+        assert (try read(dir)).is_err()
+        let ok_http = try { read(dir, "", true)? } catch { _ => { assert false; return } }
+        assert ok_http.fetches.len() == 1
+
+        // KILN_MAC_LINK_SECTCREATE is never allowed in kiln.toml env or select_env.
+        let _ = try std.sys.write_text("$dir/kiln.toml", "image = \"ubuntu-24.04\"\nenv = [\"KILN_MAC_LINK_SECTCREATE\"]\n")
+        assert (try read(dir)).is_err()
+        let env_filtered = try { select_env([], [("KILN_MAC_LINK_SECTCREATE", "demo:__DATA:__s:/tmp/x"), ("RUSTFLAGS", "-D warnings")])? } catch { _ => { assert false; return } }
+        assert env_filtered == ["RUSTFLAGS=-D warnings"]
+
+        // CARGO_INCREMENTAL stays local to the asking machine and does not enter Request.env.
+        let env_incr = try {
+            select_env(["APP_FLAG"], [
+                ("CARGO_INCREMENTAL", "0")
+                ("CARGO_PROFILE_DEV_DEBUG", "none")
+                ("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG", "none")
+                ("APP_FLAG", "1")
+                ("RUSTFLAGS", "-C target-cpu=generic")
+            ])?
+        } catch { _ => { assert false; return } }
+        assert env_incr == [
+            "APP_FLAG=1"
+            "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=none"
+            "CARGO_PROFILE_DEV_DEBUG=none"
+            "RUSTFLAGS=-C target-cpu=generic"
+        ]
+    }
+}

@@ -1,0 +1,83 @@
+#!/bin/sh
+# Wraps a Rust toolchain's host rust-objcopy so stripped aarch64-apple-darwin builds translate
+# KILNKIT placeholders into Apple ld64 strip flags (-S / -x) in the link kit's args. Every other
+# invocation runs the real rust-objcopy.real binary unchanged (including under a cleared env).
+set -eu
+
+case "$0" in
+  */*) real="${0%/*}/rust-objcopy.real" ;;
+  *) real="rust-objcopy.real" ;;
+esac
+
+# Match an exact 41-byte "KILNKIT <32-lower-hex>\n" regular file without reading large binaries.
+is_kilnkit() {
+  kit_id=""
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+  size="$(/usr/bin/stat -c %s -- "$1" 2>/dev/null || true)"
+  [ "$size" = "41" ] || return 1
+  IFS= read -r line < "$1" || return 1
+  case "$line" in
+    "KILNKIT "*)
+      id="${line#KILNKIT }"
+      [ "${#id}" -eq 32 ] || return 1
+      case "$id" in
+        *[!0-9a-f]*) return 1 ;;
+      esac
+      kit_id="$id"
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+found_id=""
+found_arg=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) continue ;;
+  esac
+  if is_kilnkit "$arg"; then
+    found_id="$kit_id"
+    found_arg="$arg"
+    break
+  fi
+done
+
+if [ -z "$found_id" ]; then
+  exec "$real" "$@"
+fi
+
+if [ "$#" -ne 2 ] || [ "$2" != "$found_arg" ]; then
+  printf 'kiln: rust-objcopy: unsupported options for Mac link kit %s (%s): %s\n' "$found_id" "$found_arg" "$*" >&2
+  exit 1
+fi
+
+case "$1" in
+  --strip-debug)
+    mode="debug"
+    ;;
+  --strip-all)
+    mode="all"
+    ;;
+  *)
+    printf 'kiln: rust-objcopy: unsupported option %s for Mac link kit %s (%s)\n' "$1" "$found_id" "$found_arg" >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "${KILN_KITS:-}" ]; then
+  printf 'kiln: rust-objcopy: missing Mac link kit %s for %s (KILN_KITS is not set)\n' "$found_id" "$found_arg" >&2
+  exit 1
+fi
+
+args_file="$KILN_KITS/$found_id/args"
+if [ ! -f "$args_file" ] || [ -L "$args_file" ]; then
+  printf 'kiln: rust-objcopy: missing Mac link kit %s at %s\n' "$found_id" "$args_file" >&2
+  exit 1
+fi
+
+if [ "$mode" = "debug" ]; then
+  printf '%s\n' -Xlinker -S >> "$args_file"
+else
+  printf '%s\n' -Xlinker -S -Xlinker -x >> "$args_file"
+fi

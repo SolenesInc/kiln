@@ -1,0 +1,171 @@
+namespace kiln.client
+
+/// A build that this client asked for, and where it runs.
+pub struct Place { pub url: str, pub ticket: str, pub worker: str }
+
+/// The user stopped the command.
+@derive(Show, Eq)
+pub struct Interrupted {}
+
+/// The worker does not finish the build. Another machine can do it. `reached`: the worker answered.
+@derive(Show, Eq)
+pub struct Gone { pub why: str, pub reached: bool }
+
+fn gone(e: kiln.remote.Failed) -> Gone { Gone { why: e.why.clone(), reached: e.status != 0 } }
+
+fn check_signals(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Interrupted } {
+    let got = try { std.sys.Signals.try_recv(signals)? } catch { _ => .None }
+    if got.is_some() { fail Interrupted {} }
+}
+
+/// Sends the pieces that the worker asked for, several in one message. Answers how many bytes of files that was.
+fn send_pieces(p: Place, root: str, r: kiln.wire.Request, wants: Vec<str>, signals: std.sys.SignalWatcher) -> u64 needs { http.Client, std.sys.Fs, std.sys.Signals } fails { Local, Gone, Interrupted } {
+    let left: Set<str> = Set.new()
+    for w in wants { let _ = left.insert(w.clone()) }
+    let message = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    for f in r.files {
+        for i in 0..f.pieces.len() {
+            if !left.remove(f.pieces[i]) { continue }
+            let raw = read_piece("$root/${f.path}", i)?
+            if kiln.wire.sum(raw) != f.pieces[i] { fail local("${f.path} changed while kiln was reading it") }
+            try { kiln.pieces.frame(mut message, f.pieces[i], std.compress.zstd.compress(raw))? } catch { kiln.wire.Refused { why } => fail Local { why } }
+            sent += raw.len()
+            if message.len() >= kiln.wire.PIECE {
+                check_signals(signals)?
+                send_message(p, std.bytes.Bytes.into_vec(std.mem.replace(mut message, std.bytes.Bytes.new())))?
+            }
+        }
+    }
+    if !message.is_empty() { send_message(p, std.bytes.Bytes.into_vec(move message))? }
+    sent
+}
+
+fn send_message(p: Place, move message: Vec<u8>) needs { http.Client } fails { Gone } {
+    try { let _ = kiln.remote.post_bytes("${p.url}/w1/pieces", p.ticket, move message)? } catch { e => fail gone(e) }
+}
+
+fn read_piece(path: str, index: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Local } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while out.len() < kiln.wire.PIECE {
+            if std.sys.Fs.read_at(fd, index * kiln.wire.PIECE + out.len(), kiln.wire.PIECE - out.len(), mut out)? == 0 { break }
+        }
+    } catch { _ => fail local("Could not read $path") }
+    out
+}
+
+/// Has the worker build a request, and shows cargo's output as it comes. Answers cargo's exit status
+/// plus any deferred JSON lines (`compiler-artifact`, `build-finished`) to emit once binaries land on disk.
+pub fn build(p: Place, real_root: str, body: Vec<u8>, r: kiln.wire.Request, mut took: kiln.wire.Took, out: Output, signals: std.sys.SignalWatcher) -> (u8, Vec<str>) needs { http.Client, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Local, Gone, Interrupted } {
+    let began = std.sys.Clock.now()
+    let answer = try { kiln.remote.post_bytes("${p.url}/w1/build", p.ticket, body.clone())? } catch { e => fail gone(e) }
+    let wants = try { std.json.decode_bytes<kiln.wire.Missing>(answer)? } catch { _ => fail local("Worker ${p.worker} returned a malformed piece list") }
+    took.sent_bytes = send_pieces(p, real_root, r, wants.pieces, signals)?
+    try { let _ = kiln.remote.post_bytes("${p.url}/w1/start", p.ticket, [])? } catch { e => fail gone(e) }
+    took.sending_ms = ms_since(began)
+    let sent_at = std.sys.Clock.now()
+    let from: u64 = 0
+    let m_from: u64 = 0
+    let pending_out = ""
+    let pending_msg = ""
+    let seen_rendered: Set<str> = Set.new()
+    let deferred: Vec<str> = []
+    loop {
+        check_signals(signals)?
+        let now = try { kiln.remote.get<kiln.wire.Progress>("${p.url}/w1/progress/$from?m=$m_from", p.ticket)? } catch { e => fail gone(e) }
+        feed_lines(mut pending_out, now.output, { line => out.show("$line\n") })
+        feed_lines(mut pending_msg, now.messages, { line => out.handle_message_line(line, mut seen_rendered, mut deferred, false) })
+        from = now.next
+        m_from = now.messages_next
+        match now.state {
+            "done" => {
+                if !pending_out.is_empty() { out.show(pending_out); pending_out = "" }
+                if !pending_msg.is_empty() { out.handle_message_line(pending_msg, mut seen_rendered, mut deferred, false); pending_msg = "" }
+                took.compiling_ms = ms_since(sent_at)
+                return (0, deferred)
+            }
+            "failed" => {
+                if !pending_out.is_empty() { out.show(pending_out); pending_out = "" }
+                if !pending_msg.is_empty() { out.handle_message_line(pending_msg, mut seen_rendered, mut deferred, false); pending_msg = "" }
+                out.flush_deferred(deferred)
+                return (now.code, [])
+            }
+            "moved" => fail Gone { why: now.why, reached: true }
+            "broken" => fail local("Worker ${p.worker} could not run the build: ${now.why}")
+            _ => std.sys.Clock.sleep(std.time.millis(40))
+        }
+    }
+}
+
+struct Wanted { sum: str, size: u64 }
+
+fn want(mut all: Vec<Wanted>, mut seen: Set<str>, store: kiln.pieces.Store, pieces: Vec<str>, size: u64) needs { std.sys.Fs } {
+    for i in 0..pieces.len() {
+        if !seen.insert(pieces[i].clone()) || kiln.pieces.has(store, pieces[i]) { continue }
+        all.push(Wanted { sum: pieces[i].clone(), size: std.num.min(kiln.wire.PIECE, size - i * kiln.wire.PIECE) })
+    }
+}
+
+pub fn read_result(p: Place) -> kiln.wire.Result needs { http.Client } fails { Local, Gone } {
+    let bytes = try { kiln.remote.get_bytes("${p.url}/w1/result", p.ticket)? } catch { e => fail gone(e) }
+    try { kiln.wire.parse_result(bytes)? } catch { kiln.wire.Refused { why } => fail Local { why } }
+}
+
+@derive(Show, Eq)
+enum FetchErr { Local(str), Gone(str, bool) }
+
+/// 4 concurrent 8 MB fetch batches: measured on a multi-binary warm-up (371 MB fetched on a 16-core x86-64 Linux host,
+/// 29 Dec 2026), cutting `fetching_ms` from 534 ms (serial) to 310 ms (1.7x) while bounding
+/// concurrent compressed + decompressed batch buffers in flight to 4 x 8 MB (~64 MB peak).
+const FETCH_CONCURRENCY: u64 = 4
+
+fn fetch_batch(p: Place, store: kiln.pieces.Store, message: kiln.wire.Missing) -> Result<u8, FetchErr> needs { http.Client, std.sys.Fs } {
+    let answer = try { kiln.remote.post_bytes("${p.url}/w1/fetch", p.ticket, std.bytes.of_str(std.json.encode(message)))? } catch {
+        e => return .Err(.Gone(e.why, e.status != 0))
+    }
+    try { kiln.pieces.receive_all(store, answer)? } catch {
+        kiln.wire.Refused { why } => return .Err(.Local("Worker ${p.worker} sent an invalid piece: $why"))
+        std.sys.IoError { path, kind } => return .Err(.Local("Could not write piece to $path ($kind)"))
+    }
+    .Ok(0)
+}
+
+/// Fetches the pieces that this machine lacks, checks them, and answers their size.
+pub fn fetch(p: Place, store: kiln.pieces.Store, files: Vec<kiln.wire.File>, signals: std.sys.SignalWatcher) -> u64 needs { http.Client, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { Local, Gone, Interrupted } {
+    let all: Vec<Wanted> = []
+    let seen: Set<str> = Set.new()
+    for f in files { want(mut all, mut seen, store, f.pieces, f.size) }
+    let batches: Vec<kiln.wire.Missing> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < all.len() {
+        let message = kiln.wire.Missing { pieces: [] }
+        let size: u64 = 0
+        while i < all.len() && (size == 0 || size + all[i].size <= kiln.wire.PIECE) {
+            message.pieces.push(all[i].sum.clone())
+            size += all[i].size
+            i += 1
+        }
+        batches.push(message)
+        total += size
+    }
+    let at: u64 = 0
+    while at < batches.len() {
+        check_signals(signals)?
+        let count = std.num.min(FETCH_CONCURRENCY, batches.len() - at)
+        let res = std.tasks.all_n<u8, FetchErr>(count, count, { k => fetch_batch(p, store, batches[at + k]) })
+        match res {
+            .Ok(_) => {}
+            .Err(.Local(why)) => fail Local { why }
+            .Err(.Gone(why, reached)) => fail Gone { why, reached }
+        }
+        at += count
+    }
+    total
+}
+
+/// Tells the worker that this client waits no longer.
+pub fn leave(p: Place) needs { http.Client } { let _ = try kiln.remote.delete("${p.url}/w1/build", p.ticket) }

@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned compiler and tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang-18 lld-18 binutils file
+          uname -a
+          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
+          clang-18 --version
+
+      - name: Install verified Blood toolchain
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Fetch locked packages, check, and test
+        env:
+          BLOOD_CC: clang-18
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Verify packaging contract and native Linux archive
+        run: |
+          bash tests/release-contract.sh
+          scripts/release.sh package \
+            --os linux \
+            --arch x86_64 \
+            --cc clang-18 \
+            --skip-tests \
+            --out "$RUNNER_TEMP/dist/linux"
+          tar -tzvf "$RUNNER_TEMP/dist/linux/kiln-linux-x86_64.tar.gz"
+          cat "$RUNNER_TEMP/dist/linux/kiln-linux-x86_64.tar.gz.sha256"
+
+  macos-arm64:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report runner and compiler versions
+        run: |
+          sw_vers
+          uname -a
+          /usr/bin/clang --version
+
+      - name: Install verified Blood toolchain
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Fetch locked packages, check, and test
+        env:
+          BLOOD_CC: /usr/bin/clang
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Verify packaging contract and native macOS archive
+        run: |
+          bash tests/release-contract.sh
+          scripts/release.sh package \
+            --os macos \
+            --arch arm64 \
+            --cc /usr/bin/clang \
+            --skip-tests \
+            --out "$RUNNER_TEMP/dist/macos"
+          tar -tzvf "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz"
+          cat "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz.sha256"

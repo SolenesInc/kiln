@@ -1,0 +1,93 @@
+namespace kiln.worker
+
+fn quiet() -> Room { Room { cores: 24, free_cores: 20.0, free_memory_gb: 40.0, free_disk_gb: 500.0 } }
+
+const LONG: f64 = 600.0
+const BUSY: str = "is busy with other work"
+
+test "a worker closes when others leave it few cores, and opens after they left it many for a minute" {
+    let least = least_cores_of(24)
+    let cases: Vec<(f64, bool, f64, str)> = [
+        (20.0, true, 0.0, "")
+        (5.0, true, 0.0, "")
+        (3.0, true, LONG, BUSY)
+        (5.0, false, LONG, BUSY)
+        (9.0, false, 30.0, BUSY)
+        (9.0, false, LONG, "")
+    ]
+    for (free, is_open, quiet_seconds, want) in cases {
+        let room = quiet()
+        room.free_cores = free
+        assert room_state(room, least, is_open, is_open, quiet_seconds).closed() == want
+    }
+}
+
+test "a worker closes before the machine runs out of memory or disk, and opens with room to work" {
+    let cases: Vec<(f64, f64, bool, str)> = [
+        (2.0, 500.0, true, "")
+        (0.5, 500.0, true, "has too little memory")
+        (2.0, 500.0, false, "has too little memory")
+        (4.0, 500.0, false, "")
+        (40.0, 10.0, true, "")
+        (40.0, 4.0, true, "has too little disk")
+        (40.0, 10.0, false, "has too little disk")
+    ]
+    for (memory, disk, is_open, want) in cases {
+        let room = quiet()
+        room.free_memory_gb = memory
+        room.free_disk_gb = disk
+        assert room_state(room, 4.0, is_open, is_open, LONG).closed() == want
+    }
+}
+
+test "idle time counts waiting for the disk, and leaves out what the host took" {
+    assert idle_us("cpu  100 20 30 5000 600 4 6 4000 9 9\ncpu0 1 1 1 1 1 1 1 1 1 1") == 56_000_000
+}
+
+test "soft CPU load closes normal/warm builds without hard-closing landings, while low memory or disk hard-closes everything" {
+    let least = least_cores_of(24) // 4.0
+
+    // High CPU load with healthy memory & disk: soft_closed only; landings stay open!
+    let busy = quiet()
+    busy.free_cores = 1.0
+    let s1 = room_state(busy, least, true, true, 0.0)
+    assert s1.soft_closed == BUSY
+    assert s1.hard_closed.is_empty()
+    assert s1.closed() == BUSY
+
+    // Still busy on subsequent look (cpu closed, hard still open): landings remain open.
+    let s2 = room_state(busy, least, false, true, 0.0)
+    assert s2.soft_closed == BUSY
+    assert s2.hard_closed.is_empty()
+
+    // High CPU load PLUS low memory: hard_closed reports memory (not masked by CPU busyness!), so even landings yield.
+    let oom = busy
+    oom.free_memory_gb = 0.5
+    let s3 = room_state(oom, least, false, true, 0.0)
+    assert s3.hard_closed == "has too little memory"
+    assert s3.soft_closed == BUSY
+    assert s3.closed() == "has too little memory"
+
+    // Hard closure re-opening hysteresis is independent of CPU: memory 2.0 GB stays hard-closed after OOM, 4.0 GB reopens hard while CPU stays soft-closed.
+    let recovering = busy
+    recovering.free_memory_gb = 2.0
+    let s4 = room_state(recovering, least, false, false, 0.0)
+    assert s4.hard_closed == "has too little memory"
+    recovering.free_memory_gb = 4.0
+    let s5 = room_state(recovering, least, false, false, 0.0)
+    assert s5.hard_closed.is_empty()
+    assert s5.soft_closed == BUSY
+
+    // Low disk hard-closes landings too, and reopens at >= 20 GB.
+    let low_disk = quiet()
+    low_disk.free_disk_gb = 4.0
+    let s6 = room_state(low_disk, least, true, true, LONG)
+    assert s6.hard_closed == "has too little disk"
+    assert s6.soft_closed.is_empty()
+    low_disk.free_disk_gb = 15.0
+    let s7 = room_state(low_disk, least, true, false, LONG)
+    assert s7.hard_closed == "has too little disk"
+    low_disk.free_disk_gb = 25.0
+    let s8 = room_state(low_disk, least, true, false, LONG)
+    assert s8.hard_closed.is_empty()
+}

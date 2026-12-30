@@ -1,0 +1,82 @@
+namespace kiln.remote
+
+/// A call that did not work. `status` is 0 when the other side did not answer.
+@derive(Show, Eq)
+pub struct Failed { pub status: u16, pub why: str }
+
+/// How long the other side may take. A machine that is off must not hold up a build for long, because the
+/// local build waits for this.
+const QUICK: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 15_000, total_ms: 20_000, idle_ms: 15_000 }
+/// A message of 8 MB at 1 MB/s, the slowest link that is still worth using.
+const BULK: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 60_000, total_ms: 120_000, idle_ms: 30_000 }
+
+/// A large binary result names some 1,200 link inputs in 200 kB. A message with pieces has 8 MB of them.
+const MAX_ANSWER: u64 = 64_000_000
+
+/// Machines talk over the tailnet, so their addresses are private and the worker speaks plain HTTP inside it.
+pub fn config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+const ROOTS: str = "/etc/ssl/cert.pem"
+
+/// The public certificate roots from the file that macOS and most Linux systems have. Without it, the system is asked.
+/// On a Mac that is one question for each root to one service for all programs, 0.09 s for each command, one after the
+/// other: 40 commands at once waited 3.7 s, so all of them passed the time to connect (29 December 2026).
+pub layer Roots: std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let file = try { std.sys.Fs.read(ROOTS)? } catch { _ => return std.sys.TlsRoots.system_roots()? }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(file)
+        std.sys.RootSource.Pem { bytes }
+    }
+}
+
+fn explain(e: http.RequestError) -> str {
+    match e {
+        .Connect { .. } => "could not connect"
+        .Dns { .. } => "could not resolve host name"
+        .Timeout { .. } => "timed out waiting for a reply"
+        .Tls { .. } => "TLS certificate check failed"
+        _ => "connection closed unexpectedly"
+    }
+}
+
+fn run(move req: http.ClientRequest, token: str) -> Vec<u8> needs { http.Client } fails { Failed } {
+    let signed = try { req.with_bearer(token)?.with_max_response_bytes(MAX_ANSWER) } catch { _ => fail Failed { status: 0, why: "invalid authentication key" } }
+    let answer = try { http.Client.execute(signed)? } catch {
+        http.ClientError.Request { kind, .. } => fail Failed { status: 0, why: explain(kind) }
+        http.ClientError.Response { status, .. } => fail Failed { status, why: "unexpected HTTP response (status $status)" }
+    }
+    if answer.is_ok() { return answer.body }
+    let why = try { std.json.decode_bytes<kiln.wire.Problem>(answer.body)?.error } catch { _ => "HTTP status ${answer.status}" }
+    fail Failed { status: answer.status, why }
+}
+
+fn read<T: std.Json>(bytes: [u8]) -> T fails { Failed } {
+    try { std.json.decode_bytes<T>(bytes)? } catch { _ => fail Failed { status: 0, why: "malformed reply" } }
+}
+
+pub fn get<T: std.Json>(url: str, token: str) -> T needs { http.Client } fails { Failed } {
+    read<T>(run(http.ClientRequest.get(url).with_timeout(QUICK), token)?)?
+}
+
+pub fn post<T: std.Json, B: std.Json>(url: str, token: str, body: B) -> T needs { http.Client } fails { Failed } {
+    read<T>(run(http.ClientRequest.post(url).with_json(body).with_timeout(QUICK), token)?)?
+}
+
+pub fn post_empty<B: std.Json>(url: str, token: str, body: B) needs { http.Client } fails { Failed } {
+    let _ = run(http.ClientRequest.post(url).with_json(body).with_timeout(QUICK), token)?
+}
+
+pub fn delete(url: str, token: str) needs { http.Client } fails { Failed } {
+    let _ = run(http.ClientRequest.delete(url).with_timeout(QUICK), token)?
+}
+
+pub fn get_bytes(url: str, token: str) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run(http.ClientRequest.get(url).with_timeout(BULK), token)?
+}
+
+pub fn post_bytes(url: str, token: str, move body: Vec<u8>) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run(http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(BULK), token)?
+}

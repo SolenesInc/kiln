@@ -1,0 +1,679 @@
+namespace kiln.server
+
+fn test_beat(places: u64, closed: str, hard_closed: str, building: Vec<u64>, ended: Vec<kiln.wire.Ended>, refs: Vec<kiln.wire.RefSeen>) -> kiln.wire.Beat {
+    kiln.wire.Beat {
+        url: "http://127.0.0.1:4380"
+        image: "ubuntu-24.04-abc1234567890def"
+        rusts: ["1.100.0"]
+        targets: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        cores: 16
+        places
+        load: 0.0
+        free_cores: 16.0
+        free_memory_gb: 20
+        free_disk_gb: 200
+        closed: closed.clone()
+        hard_closed: hard_closed.clone()
+        building: building.clone()
+        ended: ended.clone()
+        dropped: []
+        refs: refs.clone()
+        results: .Some([])
+    }
+}
+
+fn test_ask(seed: str, worktree: str, priority: str) -> kiln.wire.Ask {
+    kiln.wire.Ask {
+        key: kiln.wire.sum(std.bytes.of_str(seed))
+        worktree: worktree.clone()
+        profile: "dev"
+        target: "x86_64-unknown-linux-gnu"
+        image: "ubuntu-24.04"
+        rust: "1.100.0"
+        command: "cargo build"
+        here: false
+        cores: 4
+        load: 0.0
+        mode: "debug"
+        priority: priority.clone()
+    }
+}
+
+test "priority queue orders landing > user > github > warm and preempts lower-priority builds" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-priority-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 100_000)?
+        defer db.close()
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [], []), 100_000)?
+
+        // Start a user build U1 on the 1-place worker.
+        let t_u1 = ask(mut db, c, test_ask("u1", "/wt1", "user"), "ticket-u1", 100_100)?
+        assert t_u1.state == "yours"
+        let g_u1 = grant(mut db, w, "ticket-u1")?
+        assert g_u1.priority == "user"
+        let b1 = beat(mut db, w, test_beat(1, "", "", [g_u1.build], [], []), 100_200)?
+        assert b1.cancel.is_empty()
+
+        // Queue a warm, a github, a user, and a landing build behind U1.
+        let t_w = ask(mut db, c, test_ask("w", "/wtw", "warm"), "ticket-w", 100_300)?
+        let t_g = ask(mut db, c, test_ask("g", "/wtg", "github"), "ticket-g", 100_310)?
+        let t_u2 = ask(mut db, c, test_ask("u2", "/wt2", "user"), "ticket-u2", 100_320)?
+        assert t_w.state == "waiting" && t_g.state == "waiting" && t_u2.state == "waiting"
+        // None of warm/github/user preempts U1 (same or lower priority).
+        let b2 = beat(mut db, w, test_beat(1, "", "", [g_u1.build], [], []), 100_400)?
+        assert b2.cancel.is_empty()
+
+        // Now a landing build arrives -> MUST preempt U1!
+        let t_l = ask(mut db, c, test_ask("l", "/wtl", "landing"), "ticket-l", 100_500)?
+        assert t_l.state == "waiting"
+        let b3 = beat(mut db, w, test_beat(1, "", "", [g_u1.build], [], []), 100_600)?
+        assert b3.cancel.len() == 1
+        assert b3.cancel[0].build == g_u1.build
+        assert b3.cancel[0].preempt
+
+        // Worker stops U1 as moved -> landing L gets the turn FIRST, and U1 re-queues cleanly behind it.
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_u1.build, kept: false, moved: true }], []), 100_700)?
+        assert turn_of(mut db, c, t_l.ask.to_i64(), 100_800)?.state == "yours"
+        assert turn_of(mut db, c, t_u1.ask.to_i64(), 100_800)?.state == "waiting"
+
+        // Finish landing -> user U1 (oldest user) goes next, then U2, then github, then warm!
+        let g_l = grant(mut db, w, "ticket-l")?
+        assert g_l.priority == "landing"
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_l.build, kept: true }], []), 100_900)?
+        assert turn_of(mut db, c, t_u1.ask.to_i64(), 101_000)?.state == "yours"
+        assert turn_of(mut db, c, t_u2.ask.to_i64(), 101_000)?.state == "waiting"
+        assert turn_of(mut db, c, t_g.ask.to_i64(), 101_000)?.state == "waiting"
+        assert turn_of(mut db, c, t_w.ask.to_i64(), 101_000)?.state == "waiting"
+    }
+}
+
+test "landing runs on a soft-CPU-closed worker while normal builds do not, and hard-closed rejects landings" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-soft-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 200_000)?
+        defer db.close()
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        // Soft CPU closed only (closed = "is busy with other work", hard_closed = "").
+        let _ = beat(mut db, w, test_beat(1, "is busy with other work", "", [], [], []), 200_000)?
+        let t_user = ask(mut db, c, test_ask("u", "/wtu", "user"), "ticket-u", 200_100)?
+        assert t_user.state == "none"
+        let t_land = ask(mut db, c, test_ask("l", "/wtl", "landing"), "ticket-l", 200_200)?
+        assert t_land.state == "yours"
+
+        // Hard closed (low memory): even a new landing is refused.
+        let _ = beat(mut db, w, test_beat(1, "has too little memory", "has too little memory", [], [], []), 200_300)?
+        let t_land2 = ask(mut db, c, test_ask("l2", "/wtl2", "landing"), "ticket-l2", 200_400)?
+        assert t_land2.state == "none"
+    }
+}
+
+test "warm refs build newest commit only, supersede older commits, yield to landings, and serve kept hits" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-warm-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 300_000)?
+        defer db.close()
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let added = upsert_warm_ref(mut db, kiln.wire.WarmSpec {
+            repo: "file:///repo.git"
+            r#ref: "main"
+            command: "build --release"
+            poll_seconds: 10
+        })?
+        assert added.id > 0
+
+        // First worker beat gets check_refs for the due warm ref.
+        let b1 = beat(mut db, w, test_beat(1, "", "", [], [], []), 300_000)?
+        assert b1.check_refs.len() == 1
+        assert b1.check_refs[0].repo == "file:///repo.git"
+
+        // Worker reports commit1 -> server assigns warm job for commit1.
+        let c1 = "1111111111111111111111111111111111111111"
+        let b2 = beat(mut db, w, test_beat(1, "", "", [], [], [kiln.wire.RefSeen { repo: "file:///repo.git", r#ref: "main", commit: c1.clone() }]), 301_000)?
+        assert b2.warm_jobs.len() == 1
+        assert b2.warm_jobs[0].commit == c1
+        let warm1 = b2.warm_jobs[0].build
+
+        // While warm1 is building, commit2 arrives -> warm1 MUST be cancelled (preempt=false), and warm2 queued!
+        let c2 = "2222222222222222222222222222222222222222"
+        let b3 = beat(mut db, w, test_beat(1, "", "", [warm1], [], [kiln.wire.RefSeen { repo: "file:///repo.git", r#ref: "main", commit: c2.clone() }]), 302_000)?
+        assert b3.cancel.len() == 1
+        assert b3.cancel[0].build == warm1 && !b3.cancel[0].preempt
+
+        // Worker ends superseded warm1 -> server immediately hands out warm2 for commit2.
+        let b4 = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: warm1, kept: false, moved: false }], []), 303_000)?
+        assert b4.warm_jobs.len() == 1
+        assert b4.warm_jobs[0].commit == c2
+        let warm2 = b4.warm_jobs[0].build
+
+        // Worker completes warm2 with canonical key K -> pushing client asking for K gets `held`!
+        let warm_key = kiln.wire.sum(std.bytes.of_str("canonical-commit-2-request"))
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: warm2, kept: true, key: warm_key.clone(), ms: 500 }], []), 304_000)?
+        let refs = list_warm_refs(mut db)?
+        assert refs.len() == 1 && refs[0].status == "ready" && refs[0].built_commit == c2
+
+        let client_ask = test_ask("canonical-commit-2-request", "/client/wt-any", "user")
+        assert client_ask.key == warm_key
+        let turn = ask(mut db, c, client_ask, "ticket-hit", 305_000)?
+        assert turn.state == "held"
+        assert turn.worker == "box"
+    }
+}
+
+test "load_warm_config parses [[warm]] TOML entries and rejects invalid env or dir" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-wcfg-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 400_000)?
+        defer db.close()
+        let cfg = "${tmp.path()}/server.toml"
+        let _ = try std.sys.write_text(cfg, "[[warm]]\nrepo = \"https://example.com/demo.git\"\nref = \"main\"\ndir = \"rust/\"\npoll_seconds = 15\nenv = [\"DEMO_FLAG=1\"]\nbuilds = [\"--release -p app --target aarch64-apple-darwin\", \"test --tests --no-run\"]\n")
+        load_warm_config(mut db, cfg)?
+        let refs = list_warm_refs(mut db)?
+        assert refs.len() == 2
+        assert refs[0].dir == "rust" && refs[0].command == "build --release -p app" && refs[0].target == "aarch64-apple-darwin" && refs[0].poll_seconds == 15
+        assert refs[1].dir == "rust" && refs[1].command == "test --tests --no-run" && refs[1].target == "x86_64-unknown-linux-gnu"
+
+        // Removing one warm ref drops it cleanly.
+        remove_warm_ref(mut db, refs[0].id.to_i64())?
+        assert list_warm_refs(mut db)?.len() == 1
+
+        // Forbidden env var, escaping dir, option-injection repo, or bare `run` in config is refused.
+        let bad_cfg = "${tmp.path()}/bad.toml"
+        let _ = try std.sys.write_text(bad_cfg, "[[warm]]\nrepo = \"x\"\nenv = [\"PATH=/evil\"]\nbuilds = [\"check\"]\n")
+        let bad1: Option<()> = try load_warm_config(mut db, bad_cfg)
+        assert bad1.is_none()
+        let _ = try std.sys.write_text(bad_cfg, "[[warm]]\nrepo = \"x\"\ndir = \"../out\"\nbuilds = [\"check\"]\n")
+        let bad2: Option<()> = try load_warm_config(mut db, bad_cfg)
+        assert bad2.is_none()
+        let bad3: Option<kiln.wire.WarmAdded> = try upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "--upload-pack=evil", command: "check" })
+        assert bad3.is_none()
+        let bad4: Option<kiln.wire.WarmAdded> = try upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "file:///r.git", command: "run -p app" })
+        assert bad4.is_none()
+
+        // Updating env resets tried_commit so the current commit rebuilds with the new env.
+        let up = upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "https://example.com/demo.git", r#ref: "main", dir: "rust", command: "test --tests --no-run", env: ["DEMO_FLAG=2"], poll_seconds: 15 })?
+        assert up.id > 0
+        // Non-SHA commits reported in beat refs are ignored.
+        record_refs_seen(mut db, [kiln.wire.RefSeen { repo: "https://example.com/demo.git", r#ref: "main", commit: "--bad-commit" }], 401_000)?
+        let after_bad = list_warm_refs(mut db)?
+        assert after_bad[0].commit.is_empty()
+    }
+}
+
+test "lose() and beat() preemption races do not kill a preempted build, and same-home wait does not thrash other homes" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-races-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 500_000)?
+        defer db.close()
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [], []), 500_000)?
+
+        // Sequence A: client `/lost` arrives BEFORE worker `beat(Ended{moved:true})` on a single worker.
+        let t_u1 = ask(mut db, c, test_ask("u1", "/wt1", "user"), "t-u1", 500_100)?
+        let g_u1 = grant(mut db, w, "t-u1")?
+        let _ = beat(mut db, w, test_beat(1, "", "", [g_u1.build], [], []), 500_200)?
+        let t_l1 = ask(mut db, c, test_ask("l1", "/wtl", "landing"), "t-l1", 500_300)?
+        assert t_l1.state == "waiting"
+        // Client sees `moved` first and calls `/lost`.
+        let after_lose = lose(mut db, c, t_u1.ask.to_i64(), kiln.wire.Lost { worker: "box", reached: true, attempt: t_u1.attempt }, 500_400)?
+        assert after_lose.state == "waiting"
+        // Worker's `Ended { moved: true }` arrives afterward: MUST NOT clobber U1 to `lost`!
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_u1.build, kept: false, moved: true }], []), 500_500)?
+        assert turn_of(mut db, c, t_u1.ask.to_i64(), 500_600)?.state == "waiting"
+        let g_l1 = grant(mut db, w, "t-l1")?
+
+        // Sequence B: L1 finishes so U1 is re-promoted to `yours` (attempt 2); a stale `/lost` for attempt 1 MUST be ignored!
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_l1.build, kept: true }], []), 500_700)?
+        let u1_retry = turn_of(mut db, c, t_u1.ask.to_i64(), 500_800)?
+        assert u1_retry.state == "yours" && u1_retry.attempt > t_u1.attempt
+        let stale_res = lose(mut db, c, t_u1.ask.to_i64(), kiln.wire.Lost { worker: "box", reached: true, attempt: t_u1.attempt }, 500_900)?
+        assert stale_res.state == "yours" && stale_res.worker == "box"
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_u1.build, kept: true }], []), 501_000)?
+
+        // Same-home serialization on a 2-place worker MUST NOT preempt an unrelated warm build on another home!
+        let _ = beat(mut db, w, test_beat(2, "", "", [], [], []), 502_000)?
+        let t_a1 = ask(mut db, c, test_ask("a1", "/same-home", "user"), "t-a1", 502_100)?
+        let g_a1 = grant(mut db, w, "t-a1")?
+        let t_w1 = ask(mut db, c, test_ask("w1", "/warm-home", "warm"), "t-w1", 502_200)?
+        let g_w1 = grant(mut db, w, "t-w1")?
+        let _ = beat(mut db, w, test_beat(2, "", "", [g_a1.build, g_w1.build], [], []), 502_300)?
+        let t_a2 = ask(mut db, c, test_ask("a2", "/same-home", "user"), "t-a2", 502_400)?
+        assert t_a2.state == "waiting"
+        let b_no_thrash = beat(mut db, w, test_beat(2, "", "", [g_a1.build, g_w1.build], [], []), 502_500)?
+        assert b_no_thrash.cancel.is_empty()
+    }
+}
+
+fn test_beat_loaded(url: str, places: u64, load: f64, closed: str, building: Vec<u64>, ended: Vec<kiln.wire.Ended>, refs: Vec<kiln.wire.RefSeen>) -> kiln.wire.Beat {
+    kiln.wire.Beat {
+        url: url.clone()
+        image: "ubuntu-24.04-abc1234567890def"
+        rusts: ["1.100.0"]
+        targets: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        cores: 16
+        places
+        load
+        free_cores: 16.0
+        free_memory_gb: 20
+        free_disk_gb: 200
+        closed: closed.clone()
+        hard_closed: ""
+        building: building.clone()
+        ended: ended.clone()
+        dropped: []
+        refs: refs.clone()
+        results: .None
+    }
+}
+
+test "warm refs stay pinned to their warm home worker across commits and fall over only when closed or down" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-wpin-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 600_000)?
+        defer db.close()
+
+        let w_forge = Machine { name: "forge", role: "worker", zone: "own" }
+        let w_sand = Machine { name: "foundry", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        // Initial beats: forge is idle (load 0.0), foundry is busier (load 8.0).
+        let _ = beat(mut db, w_forge, test_beat(2, "", "", [], [], []), 600_000)?
+        let _ = beat(mut db, w_sand, test_beat(2, "", "", [], [], []), 600_000)?
+        let _ = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 2, 8.0, "", [], [], []), 600_100)?
+
+        let _ = upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "file:///demo.git", r#ref: "main", command: "build --release", poll_seconds: 10 })?
+        let c1 = "1111111111111111111111111111111111111111"
+        let b1 = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 2, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c1.clone() }]), 601_000)?
+        assert b1.warm_jobs.len() == 1
+        let k1 = kiln.wire.sum(std.bytes.of_str("demo-c1"))
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 2, 0.0, "", [], [kiln.wire.Ended { build: b1.warm_jobs[0].build, kept: true, key: k1.clone(), ms: 100 }], []), 602_000)?
+        let refs1 = list_warm_refs(mut db)?
+        assert refs1[0].status == "ready" && refs1[0].worker == "forge"
+
+        // Commit 2 lands while forge has MUCH higher load (12.0 + an active user build) and foundry is idle (0.0).
+        // Warm ref MUST stay pinned to forge instead of bouncing to cold foundry!
+        let _ = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 2, 0.0, "", [], [], []), 603_000)?
+        let t_u = ask(mut db, c, test_ask("u-busy", "/wt-busy", "user"), "t-ubusy", 603_100)?
+        let _ = t_u
+        let c2 = "2222222222222222222222222222222222222222"
+        let b_sand_c2 = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 2, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c2.clone() }]), 604_000)?
+        assert b_sand_c2.warm_jobs.is_empty()
+        let b_forge_c2 = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 2, 12.0, "", [], [], []), 604_100)?
+        assert b_forge_c2.warm_jobs.len() == 1 && b_forge_c2.warm_jobs[0].commit == c2
+        let k2 = kiln.wire.sum(std.bytes.of_str("demo-c2"))
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 2, 12.0, "", [], [kiln.wire.Ended { build: b_forge_c2.warm_jobs[0].build, kept: true, key: k2.clone(), ms: 100 }], []), 605_000)?
+
+        // When forge is closed, commit 3 falls over to open foundry.
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 2, 12.0, "is busy with other work", [], [], []), 606_000)?
+        let c3 = "3333333333333333333333333333333333333333"
+        let b_sand_c3 = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 2, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c3.clone() }]), 607_000)?
+        assert b_sand_c3.warm_jobs.len() == 1 && b_sand_c3.warm_jobs[0].commit == c3
+        assert list_warm_refs(mut db)?[0].worker == "foundry"
+    }
+}
+
+test "report_warm_key skips compiling when another answering worker already holds the exact key" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-wskip-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 700_000)?
+        defer db.close()
+
+        let w_a = Machine { name: "forge", role: "worker", zone: "own" }
+        let w_b = Machine { name: "foundry", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        let _ = beat(mut db, w_a, test_beat(2, "", "", [], [], []), 700_000)?
+        let _ = beat(mut db, w_b, test_beat(2, "", "", [], [], []), 700_000)?
+        let _ = beat(mut db, w_b, test_beat_loaded("http://127.0.0.1:4381", 2, 5.0, "", [], [], []), 700_100)?
+
+        let _ = upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "file:///demo.git", r#ref: "main", command: "build --release", poll_seconds: 10 })?
+        let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let b1 = beat(mut db, w_a, test_beat_loaded("http://127.0.0.1:4380", 2, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c1.clone() }]), 701_000)?
+        assert b1.warm_jobs.len() == 1
+        let key_same = kiln.wire.sum(std.bytes.of_str("unchanged-rust-key"))
+        let _ = beat(mut db, w_a, test_beat_loaded("http://127.0.0.1:4380", 2, 0.0, "", [], [kiln.wire.Ended { build: b1.warm_jobs[0].build, kept: true, key: key_same.clone(), ms: 100 }], []), 702_000)?
+
+        // forge is briefly soft-closed (still answering!) when commit 2 lands -> foundry picks up the warm job.
+        let _ = beat(mut db, w_a, test_beat_loaded("http://127.0.0.1:4380", 2, 16.0, "is busy with other work", [], [], []), 703_000)?
+        let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let b2 = beat(mut db, w_b, test_beat_loaded("http://127.0.0.1:4381", 2, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c2.clone() }]), 704_000)?
+        assert b2.warm_jobs.len() == 1 && b2.warm_jobs[0].commit == c2
+        let w2_bid = b2.warm_jobs[0].build
+
+        // foundry computes the same canonical key and calls report_warm_key -> server answers already_kept=true!
+        let ans = report_warm_key(mut db, w_b, kiln.wire.WarmKey { build: w2_bid, key: key_same.clone() }, 704_500)?
+        assert ans.already_kept
+        let refs = list_warm_refs(mut db)?
+        assert refs[0].status == "ready" && refs[0].built_commit == c2 && refs[0].worker == "forge"
+
+        // foundry reports Ended{kept: false} after skipping -> warm ref stays ready, and client gets `held` on forge (NOT foundry).
+        let _ = beat(mut db, w_b, test_beat_loaded("http://127.0.0.1:4381", 2, 0.0, "", [], [kiln.wire.Ended { build: w2_bid, kept: false, key: key_same.clone() }], []), 705_000)?
+        assert list_warm_refs(mut db)?[0].status == "ready"
+        let turn = ask(mut db, c, test_ask("unchanged-rust-key", "/wt-cli", "user"), "t-skip-hit", 705_500)?
+        assert turn.state == "held" && turn.worker == "forge"
+    }
+}
+
+test "in-flight client-to-warm coalescing waits, elevates priority, transitions to held, and rescues on failure or disconnect" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-coal-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 800_000)?
+        defer db.close()
+
+        let w_forge = Machine { name: "forge", role: "worker", zone: "own" }
+        let w_sand = Machine { name: "foundry", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        let _ = beat(mut db, w_forge, test_beat(1, "", "", [], [], []), 800_000)?
+        let _ = beat(mut db, w_sand, test_beat(1, "", "", [], [], []), 800_000)?
+        let _ = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 1, 5.0, "", [], [], []), 800_100)?
+
+        let _ = upsert_warm_ref(mut db, kiln.wire.WarmSpec { repo: "file:///demo.git", r#ref: "main", command: "build --release", poll_seconds: 10 })?
+        let c1 = "1111111111111111111111111111111111111111"
+        let b1 = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c1.clone() }]), 801_000)?
+        assert b1.warm_jobs.len() == 1
+        let warm1 = b1.warm_jobs[0].build
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [warm1], [], []), 801_200)?
+
+        // Warm build reports its canonical key before compiling.
+        let k1 = kiln.wire.sum(std.bytes.of_str("coalesce-k1"))
+        let wk1 = report_warm_key(mut db, w_forge, kiln.wire.WarmKey { build: warm1, key: k1.clone() }, 801_500)?
+        assert !wk1.already_kept
+
+        // Client asks for k1 while foundry is completely idle -> MUST wait on forge, NOT start a duplicate build on foundry!
+        let _ = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], []), 801_600)?
+        let t_cli = ask(mut db, c, test_ask("coalesce-k1", "/wt-c1", "user"), "ticket-c1", 802_000)?
+        assert t_cli.state == "waiting" && t_cli.worker == "forge" && t_cli.ahead == 1 && t_cli.why == "A matching warm build is already running"
+
+        // Warm build priority was elevated to `user`: another `user` build queued on forge MUST NOT preempt warm1!
+        let _ = ask(mut db, c, test_ask("other-u", "/wt-other", "user"), "ticket-other", 802_200)?
+        let b_no_preempt = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [warm1], [], []), 802_500)?
+        assert b_no_preempt.cancel.is_empty()
+
+        // Warm build finishes -> client's next poll immediately transitions to `held` on forge and its ticket grants fetch!
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [kiln.wire.Ended { build: warm1, kept: true, key: k1.clone(), ms: 200 }], []), 803_000)?
+        let t_held = turn_of(mut db, c, t_cli.ask.to_i64(), 803_200)?
+        assert t_held.state == "held" && t_held.worker == "forge"
+        let g_held = grant(mut db, w_forge, "ticket-c1")?
+        assert !g_held.may_build && g_held.address.key == k1
+
+        // Rescue path A: warm build fails -> coalesced client is rescued onto an open worker (`yours`), not wedged.
+        let c2 = "2222222222222222222222222222222222222222"
+        let b2 = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c2.clone() }]), 805_000)?
+        assert b2.warm_jobs.len() == 1
+        let warm2 = b2.warm_jobs[0].build
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [warm2], [], []), 805_200)?
+        let k2 = kiln.wire.sum(std.bytes.of_str("coalesce-k2-fail"))
+        assert !report_warm_key(mut db, w_forge, kiln.wire.WarmKey { build: warm2, key: k2.clone() }, 805_400)?.already_kept
+        let t_cli2 = ask(mut db, c, test_ask("coalesce-k2-fail", "/wt-c2", "user"), "ticket-c2", 805_600)?
+        assert t_cli2.state == "waiting" && t_cli2.worker == "forge"
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [kiln.wire.Ended { build: warm2, kept: false, why: "boom" }], []), 806_000)?
+        let t_rescued_fail = turn_of(mut db, c, t_cli2.ask.to_i64(), 806_200)?
+        assert t_rescued_fail.state == "yours"
+        leave(mut db, c, t_cli2.ask.to_i64(), 806_300)?
+
+        // Rescue path B: warm build's worker disconnects -> coalesced client is rescued onto surviving foundry.
+        let c3 = "3333333333333333333333333333333333333333"
+        let b3 = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [], [kiln.wire.RefSeen { repo: "file:///demo.git", r#ref: "main", commit: c3.clone() }]), 810_000)?
+        assert b3.warm_jobs.len() == 1
+        let warm3 = b3.warm_jobs[0].build
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [warm3], [], []), 810_200)?
+        let k3 = kiln.wire.sum(std.bytes.of_str("coalesce-k3-gone"))
+        assert !report_warm_key(mut db, w_forge, kiln.wire.WarmKey { build: warm3, key: k3.clone() }, 810_400)?.already_kept
+        let t_cli3 = ask(mut db, c, test_ask("coalesce-k3-gone", "/wt-c3", "user"), "ticket-c3", 810_600)?
+        assert t_cli3.state == "waiting" && t_cli3.worker == "forge"
+        // Advance time past GONE_MS (25 s) while only foundry beats.
+        let _ = beat(mut db, w_sand, test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], []), 840_000)?
+        let t_rescued_gone = turn_of(mut db, c, t_cli3.ask.to_i64(), 840_100)?
+        assert t_rescued_gone.state == "yours" && t_rescued_gone.worker == "foundry"
+    }
+}
+
+test "beat returns same-image answering peers and check_peer authorizes approved workers only" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-peers-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 900_000)?
+        defer db.close()
+
+        let w1_key = "1111111111111111111111111111111111111111111111111111111111111111"
+        let w2_key = "2222222222222222222222222222222222222222222222222222222222222222"
+        let cli_key = "3333333333333333333333333333333333333333333333333333333333333333"
+        let j1 = join(mut db, kiln.wire.sum(std.bytes.of_str(w1_key)), kiln.wire.Join { name: "w1", role: "worker" }, "code1", 900_000)?
+        let _ = approve(mut db, j1.code)?
+        let j2 = join(mut db, kiln.wire.sum(std.bytes.of_str(w2_key)), kiln.wire.Join { name: "w2", role: "worker" }, "code2", 900_000)?
+        let _ = approve(mut db, j2.code)?
+        let jc = join(mut db, kiln.wire.sum(std.bytes.of_str(cli_key)), kiln.wire.Join { name: "cli", role: "client" }, "code3", 900_000)?
+        let _ = approve(mut db, jc.code)?
+
+        // Approved worker key passes check_peer; client key and unknown key are refused.
+        check_peer(mut db, w1_key)?
+        let cli_res: Option<()> = try check_peer(mut db, cli_key)
+        assert cli_res is .None
+        let unk_res: Option<()> = try check_peer(mut db, "0000000000000000000000000000000000000000000000000000000000000000")
+        assert unk_res is .None
+
+        // Same-image answering workers see each other in `Beaten.peers`; different-image and gone workers are excluded.
+        let w1 = Machine { name: "w1", role: "worker", zone: "own" }
+        let w2 = Machine { name: "w2", role: "worker", zone: "own" }
+        let w3 = Machine { name: "w3", role: "worker", zone: "own" }
+        let b_w1 = test_beat_loaded("http://127.0.0.1:4380", 1, 0.0, "", [], [], [])
+        b_w1.results = .Some([])
+        let b_w2 = test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], [])
+        b_w2.results = .Some([])
+        let b_other_img = test_beat_loaded("http://127.0.0.1:4382", 1, 0.0, "", [], [], [])
+        b_other_img.image = "ubuntu-24.04-different00000000"
+        b_other_img.results = .Some([])
+        let _ = beat(mut db, w1, b_w1, 901_000)?
+        let _ = beat(mut db, w3, b_other_img, 901_000)?
+        let ans_w2 = beat(mut db, w2, b_w2, 901_500)?
+        assert ans_w2.peers.len() == 1 && ans_w2.peers[0] == "http://127.0.0.1:4380"
+
+        // After w1 goes silent past GONE_MS (25 s), w2 no longer sees w1 as a peer.
+        let ans_w2_late = beat(mut db, w2, test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], []), 930_000)?
+        assert ans_w2_late.peers.is_empty()
+    }
+}
+
+fn test_ask_here(seed: str, worktree: str, priority: str, cores: u64) -> kiln.wire.Ask {
+    let a = test_ask(seed, worktree, priority)
+    a.here = true
+    a.cores = cores
+    a
+}
+
+test "own answering worker replaces is_client, stays open under CPU load, never waits for a place, and respects hard closure and same-home" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-own-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 1_000_000)?
+        defer db.close()
+
+        let w_workstation = Machine { name: "workstation", role: "worker", zone: "own" }
+        let c_workstation = Machine { name: "workstation", role: "client", zone: "own" }
+        let c_laptop = Machine { name: "laptop", role: "client", zone: "own" }
+        let c_other = Machine { name: "other", role: "client", zone: "own" }
+
+        // 1. Even with `here = true` and huge client cores, `workstation` goes to its own answering worker (no is_client choice).
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [], []), 1_000_000)?
+        let t_own = ask(mut db, c_workstation, test_ask_here("own1", "/wt1", "user", 128), "tk-own1", 1_000_100)?
+        assert t_own.state == "yours" && t_own.worker == "workstation"
+        let g_own = grant(mut db, w_workstation, "tk-own1")?
+        assert g_own.own_machine
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [kiln.wire.Ended { build: g_own.build, kept: true, ms: 100 }], []), 1_000_200)?
+
+        // 2. Soft CPU closure blocks remote `user` builds, but allows `workstation`'s own `user` builds with own_machine=true.
+        let _ = beat(mut db, w_workstation, test_beat(1, "is busy with other work", "", [], [], []), 1_000_300)?
+        let t_rem_busy = ask(mut db, c_laptop, test_ask("rem-busy", "/wt-r", "user"), "tk-rb", 1_000_400)?
+        assert t_rem_busy.state == "none"
+        let t_own_busy = ask(mut db, c_workstation, test_ask_here("own-busy", "/wt2", "user", 128), "tk-ob", 1_000_500)?
+        assert t_own_busy.state == "yours" && t_own_busy.worker == "workstation"
+        let g_ob = grant(mut db, w_workstation, "tk-ob")?
+        assert g_ob.own_machine
+        let _ = beat(mut db, w_workstation, test_beat(1, "is busy with other work", "", [], [kiln.wire.Ended { build: g_ob.build, kept: true, ms: 100 }], []), 1_000_600)?
+
+        // 3. Hard closure (memory/disk) still refuses `workstation`'s own builds (and moves them to another open worker if one exists).
+        let _ = beat(mut db, w_workstation, test_beat(1, "has too little memory", "has too little memory", [], [], []), 1_000_700)?
+        let t_own_oom = ask(mut db, c_workstation, test_ask_here("own-oom", "/wt3", "user", 128), "tk-oom", 1_000_800)?
+        assert t_own_oom.state == "none"
+        let w_forge = Machine { name: "forge", role: "worker", zone: "own" }
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], []), 1_000_850)?
+        let b_l0 = test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "", [], [], [])
+        b_l0.results = .Some([])
+        let _ = beat(mut db, w_forge, b_l0, 1_000_860)?
+        let t_own_offload = ask(mut db, c_workstation, test_ask_here("own-oom2", "/wt3", "user", 128), "tk-oom2", 1_000_900)?
+        assert t_own_offload.state == "yours" && t_own_offload.worker == "forge"
+        let g_off = grant(mut db, w_forge, "tk-oom2")?
+        assert !g_off.own_machine
+        leave(mut db, c_workstation, t_own_offload.ask.to_i64(), 1_000_950)?
+
+        // 4. Own-machine builds NEVER wait for a place (even on a 1-place worker already full), while remote builds still wait
+        //    and same-home builds still serialize.
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [], []), 1_001_000)?
+        let _ = beat(mut db, w_forge, test_beat_loaded("http://127.0.0.1:4381", 1, 0.0, "is busy with other work", [], [], []), 1_001_000)?
+        // Fill workstation's single place with a remote build from laptop.
+        let t_r1 = ask(mut db, c_laptop, test_ask("r1", "/wt-r1", "user"), "tk-r1", 1_001_100)?
+        assert t_r1.state == "yours" && t_r1.worker == "workstation"
+        let g_r1 = grant(mut db, w_workstation, "tk-r1")?
+        assert !g_r1.own_machine
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [g_r1.build], [], []), 1_001_200)?
+        // A second remote build waits because places == 1.
+        let t_r2 = ask(mut db, c_other, test_ask("r2", "/wt-r2", "user"), "tk-r2", 1_001_300)?
+        assert t_r2.state == "waiting" && t_r2.worker == "workstation"
+        // Own-machine build in a different home starts IMMEDIATELY (`yours`), with 0 estimated waiting time!
+        let t_o1 = ask(mut db, c_workstation, test_ask_here("o1", "/wt-o1", "user", 24), "tk-o1", 1_001_400)?
+        assert t_o1.state == "yours" && t_o1.worker == "workstation"
+        let runs = log(mut db, 1_001_400)?.runs
+        let last_run = runs[runs.len() - 1]
+        let saw_workstation_zero_wait = false
+        for em in last_run.machines { if em.machine == "workstation" && em.waiting == 0.0 { saw_workstation_zero_wait = true } }
+        assert saw_workstation_zero_wait
+        // A second own-machine build in the SAME home still waits (same-home serialization).
+        let t_o1_same = ask(mut db, c_workstation, test_ask_here("o1-same", "/wt-o1", "user", 24), "tk-o1s", 1_001_500)?
+        assert t_o1_same.state == "waiting" && t_o1_same.worker == "workstation"
+        // A third own-machine build in ANOTHER home ALSO starts immediately!
+        let t_o2 = ask(mut db, c_workstation, test_ask_here("o2", "/wt-o2", "user", 24), "tk-o2", 1_001_600)?
+        assert t_o2.state == "yours" && t_o2.worker == "workstation"
+
+        // 5. Held hits prefer the asking machine's own worker when multiple workers hold the result.
+        let k_shared = kiln.wire.sum(std.bytes.of_str("shared-held"))
+        let b_a = test_beat(1, "", "", [], [], [])
+        b_a.results = .Some([kiln.wire.Address { zone: "own", image: b_a.image.clone(), key: k_shared.clone() }])
+        let w_alpha = Machine { name: "alpha", role: "worker", zone: "own" }
+        let _ = beat(mut db, w_alpha, b_a.clone(), 1_002_000)?
+        let _ = beat(mut db, w_workstation, b_a, 1_002_000)?
+        let t_held_own = ask(mut db, c_workstation, test_ask_here("shared-held", "/wt-h", "user", 24), "tk-h", 1_002_100)?
+        assert t_held_own.state == "held" && t_held_own.worker == "workstation"
+
+        // 6. When workstation's worker stops answering (past GONE_MS), workstation falls back to is_client when here=true and faster/less busy.
+        let _ = beat(mut db, w_alpha, test_beat_loaded("http://127.0.0.1:4382", 1, 8.0, "", [], [], []), 1_040_000)?
+        let t_no_own = ask(mut db, c_workstation, test_ask_here("after-down", "/wt-down", "user", 256), "tk-down", 1_040_100)?
+        assert t_no_own.state == "none"
+    }
+}
+
+test "own-machine preemption has no livelock with remote landings, protects bystanders on same-home preemption, promotes coalesced own asks, and ignores queued remote builds in own expect" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-own-edge-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 1_100_000)?
+        defer db.close()
+
+        let w_workstation = Machine { name: "workstation", role: "worker", zone: "own" }
+        let c_workstation = Machine { name: "workstation", role: "client", zone: "own" }
+        let c_laptop = Machine { name: "laptop", role: "client", zone: "own" }
+        let c_other = Machine { name: "other", role: "client", zone: "own" }
+
+        // A. Two own user builds active on a 1-place worker + remote landing: landing starts immediately alongside them,
+        //    ZERO preemption of own builds and ZERO livelock!
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [], []), 1_100_000)?
+        let t_o1 = ask(mut db, c_workstation, test_ask_here("o1", "/wt-o1", "user", 24), "tk-o1", 1_100_100)?
+        let t_o2 = ask(mut db, c_workstation, test_ask_here("o2", "/wt-o2", "user", 24), "tk-o2", 1_100_150)?
+        assert t_o1.state == "yours" && t_o2.state == "yours"
+        let g_o1 = grant(mut db, w_workstation, "tk-o1")?
+        let g_o2 = grant(mut db, w_workstation, "tk-o2")?
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [g_o1.build, g_o2.build], [], []), 1_100_200)?
+        // Remote user build waits because total_working (2) >= places (1).
+        let t_ru = ask(mut db, c_other, test_ask("ru", "/wt-ru", "user"), "tk-ru", 1_100_250)?
+        assert t_ru.state == "waiting"
+        // Remote landing starts immediately (non_own_working == 0 < places == 1) without preempting O1 or O2!
+        let t_rl = ask(mut db, c_laptop, test_ask("rl", "/wt-rl", "landing"), "tk-rl", 1_100_300)?
+        assert t_rl.state == "yours" && t_rl.worker == "workstation"
+        let b_no_livelock = beat(mut db, w_workstation, test_beat(1, "", "", [g_o1.build, g_o2.build], [], []), 1_100_350)?
+        assert b_no_livelock.cancel.is_empty()
+
+        // Clean up A.
+        let g_rl = grant(mut db, w_workstation, "tk-rl")?
+        leave(mut db, c_other, t_ru.ask.to_i64(), 1_100_400)?
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [
+            kiln.wire.Ended { build: g_o1.build, kept: true, ms: 50 }
+            kiln.wire.Ended { build: g_o2.build, kept: true, ms: 50 }
+            kiln.wire.Ended { build: g_rl.build, kept: true, ms: 50 }
+        ], []), 1_100_450)?
+
+        // B. Own landing waiting on an ALREADY-PREEMPTED same-home own user build MUST NOT preempt an unrelated remote bystander R1!
+        let t_r1 = ask(mut db, c_laptop, test_ask("r1-by", "/wt-r1", "user"), "tk-r1", 1_101_000)?
+        let t_oh1 = ask(mut db, c_workstation, test_ask_here("oh1", "/wt-same", "user", 24), "tk-oh1", 1_101_050)?
+        let g_r1 = grant(mut db, w_workstation, "tk-r1")?
+        let g_oh1 = grant(mut db, w_workstation, "tk-oh1")?
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [g_r1.build, g_oh1.build], [], []), 1_101_100)?
+        // Own landing in same home `/wt-same` arrives -> preempts OH1 only.
+        let t_oh2 = ask(mut db, c_workstation, test_ask_here("oh2", "/wt-same", "landing", 24), "tk-oh2", 1_101_150)?
+        assert t_oh2.state == "waiting"
+        // Poll again BEFORE OH1 stops: R1 must NOT be cancelled!
+        let _ = turn_of(mut db, c_workstation, t_oh2.ask.to_i64(), 1_101_200)?
+        let b_bystander = beat(mut db, w_workstation, test_beat(1, "", "", [g_r1.build, g_oh1.build], [], []), 1_101_250)?
+        assert b_bystander.cancel.len() == 1 && b_bystander.cancel[0].build == g_oh1.build
+        leave(mut db, c_workstation, t_oh2.ask.to_i64(), 1_101_300)?
+        leave(mut db, c_workstation, t_oh1.ask.to_i64(), 1_101_310)?
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [], [
+            kiln.wire.Ended { build: g_r1.build, kept: true, ms: 50 }
+            kiln.wire.Ended { build: g_oh1.build, kept: false, moved: true }
+        ], []), 1_101_350)?
+
+        // C. Coalescing an own-machine ask onto a queued remote build promotes it past `places` and sets Grant.own_machine=true for all tickets!
+        let t_fill = ask(mut db, c_laptop, test_ask("fill-1", "/wt-fill", "user"), "tk-fill", 1_102_000)?
+        let g_fill = grant(mut db, w_workstation, "tk-fill")?
+        let _ = beat(mut db, w_workstation, test_beat(1, "", "", [g_fill.build], [], []), 1_102_050)?
+        // Remote build `coal-k` queues behind `fill-1`.
+        let t_rem_q = ask(mut db, c_other, test_ask("coal-k", "/wt-coal-r", "user"), "tk-coal-r", 1_102_100)?
+        assert t_rem_q.state == "waiting"
+        // Own machine `workstation` asks for the EXACT SAME key `coal-k` -> coalesces and immediately promotes to `yours`!
+        let t_own_q = ask(mut db, c_workstation, test_ask_here("coal-k", "/wt-coal-o", "user", 24), "tk-coal-o", 1_102_150)?
+        assert t_own_q.state == "yours" && t_own_q.worker == "workstation"
+        // Both tickets (remote AND own) now report own_machine = true!
+        assert grant(mut db, w_workstation, "tk-coal-r")?.own_machine
+        assert grant(mut db, w_workstation, "tk-coal-o")?.own_machine
+
+        // D. Queued `waiting` remote builds MUST NOT divide own-machine `free_cores` in `expect()`.
+        let _ = ask(mut db, c_other, test_ask("q1", "/wt-q1", "user"), "tk-q1", 1_102_200)?
+        let _ = ask(mut db, c_other, test_ask("q2", "/wt-q2", "user"), "tk-q2", 1_102_210)?
+        let _ = ask(mut db, c_other, test_ask("q3", "/wt-q3", "user"), "tk-q3", 1_102_220)?
+        let _ = ask(mut db, c_other, test_ask("q4", "/wt-q4", "user"), "tk-q4", 1_102_230)?
+        let probe = test_ask_here("probe-exp", "/wt-probe", "user", 16)
+        probe.crates = [kiln.wire.Crate { name: "big", id: "1", size: 100_000 }]
+        let _ = ask(mut db, c_workstation, probe, "tk-probe", 1_102_250)?
+        let runs = log(mut db, 1_102_250)?.runs
+        let exp_workstation = runs[runs.len() - 1].machines[0].compiling
+        // 2 active builds (fill-1 + coal-k) => sharing = 3 => free = 16/3 = 5.333 => compiling ~ (700 + 700/5.333)/1000 = 0.831s.
+        // If the 4 waiting builds had been counted, sharing would be 7 => compiling > 1.0s.
+        assert exp_workstation < 0.90
+    }
+}

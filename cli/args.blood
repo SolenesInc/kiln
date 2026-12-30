@@ -1,0 +1,490 @@
+namespace kiln.cli
+
+@derive(Eq, Show)
+pub struct Usage {
+    pub why: str
+    pub hint: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum HelpTopic {
+    Root
+    Status
+    Log
+    Join
+    Approve
+    Revoke
+    Warm
+    WarmList
+    WarmAdd
+    WarmRemove
+    WarmPoll
+    Server
+    Worker
+    WorkerJoin
+    Version
+    Update
+    DebugKey
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogMode {
+    Default
+    Verbose
+    Json
+}
+
+@derive(Eq, Show)
+pub struct WarmAddArgs {
+    pub repo: str
+    pub r#ref: str
+    pub dir: str
+    pub target: str
+    pub poll_seconds: u64
+    pub env: Vec<str>
+    pub command: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Help(HelpTopic)
+    Version
+    Update { source: kiln.update.Source, prefix: Option<str> }
+    Cargo(Vec<str>)
+    DebugKey { request: bool, cargo_args: Vec<str> }
+    Status { verbose: bool }
+    Log { mode: LogMode }
+    JoinClient { name: Option<str> }
+    Approve { code: str }
+    Revoke { name: str }
+    WarmList { verbose: bool }
+    WarmAdd(WarmAddArgs)
+    WarmRemove { id: u64 }
+    WarmPoll
+    Server { folder: str, port: Option<u64>, local: bool, config: str }
+    WorkerJoin { server: str, name: Option<str>, listen: str, jobs: Option<u64>, places: Option<u64>, least_cores: Option<f64>, results_gb: u64, homes_gb: u64 }
+}
+
+fn is_help_flag(arg: str) -> bool { arg == "-h" || arg == "--help" }
+
+/// Checks whether `-h` or `--help` appears before any `--` separator starting at `from`.
+fn has_help_before_dash(args: Vec<str>, from: u64) -> bool {
+    let i = from
+    while i < args.len() {
+        if args[i] == "--" { return false }
+        if is_help_flag(args[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Splits `--flag=value` into `(flag, Some(value))`, or returns `(arg, None)`.
+fn split_opt(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        if (try arg.find("=")).ok() is .Some(eq) {
+            return (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+/// Reads the value for option `flag` from either inline `val` or `args[i + 1]`, advancing `i`.
+fn take_value(args: Vec<str>, mut i: u64, flag: str, inline: Option<str>, hint: str) -> str fails { Usage } {
+    if inline is .Some(v) {
+        if v.is_empty() { fail Usage { why: "$flag requires a value", hint: hint.clone() } }
+        i += 1
+        return v.clone()
+    }
+    if i + 1 >= args.len() { fail Usage { why: "$flag requires a value", hint: hint.clone() } }
+    let v = args[i + 1].clone()
+    i += 2
+    v
+}
+
+fn parse_u64_opt(flag: str, raw: str, hint: str) -> u64 fails { Usage } {
+    try { std.num.parse_u64(raw)? } catch { _ => fail Usage { why: "$flag expects a whole number, got '$raw'", hint: hint.clone() } }
+}
+
+fn parse_f64_opt(flag: str, raw: str, hint: str) -> f64 fails { Usage } {
+    let v = try { std.num.parse_f64(raw)? } catch { _ => fail Usage { why: "$flag expects a number, got '$raw'", hint: hint.clone() } }
+    if v < 0.0 || v - v != 0.0 { fail Usage { why: "$flag must be a finite non-negative number", hint: hint.clone() } }
+    v
+}
+
+fn parse_help_cmd(args: Vec<str>) -> Command fails { Usage } {
+    if args.len() == 1 { return .Help(.Root) }
+    match args[1] {
+        "status" => if args.len() == 2 { .Help(.Status) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln status --help" } }
+        "log" => if args.len() == 2 { .Help(.Log) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln log --help" } }
+        "join" => if args.len() == 2 || (args.len() == 3 && args[2] == "client") { .Help(.Join) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln join --help" } }
+        "approve" => if args.len() == 2 { .Help(.Approve) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln approve --help" } }
+        "revoke" => if args.len() == 2 { .Help(.Revoke) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln revoke --help" } }
+        "server" => if args.len() == 2 { .Help(.Server) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln server --help" } }
+        "version" => if args.len() == 2 { .Help(.Version) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln version --help" } }
+        "update" => if args.len() == 2 { .Help(.Update) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln update --help" } }
+        "debug-key" => if args.len() == 2 { .Help(.DebugKey) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln debug-key --help" } }
+        "worker" => {
+            if args.len() == 2 { return .Help(.Worker) }
+            if args.len() == 3 && args[2] == "join" { return .Help(.WorkerJoin) }
+            fail Usage { why: "unknown worker command '${args[2]}'", hint: "Run kiln worker --help" }
+        }
+        "warm" => {
+            if args.len() == 2 { return .Help(.Warm) }
+            if args.len() == 3 {
+                match args[2] {
+                    "list" => return .Help(.WarmList)
+                    "add" => return .Help(.WarmAdd)
+                    "remove" => return .Help(.WarmRemove)
+                    "poll" => return .Help(.WarmPoll)
+                    _ => {}
+                }
+            }
+            fail Usage { why: "unknown warm command '${args[2]}'", hint: "Run kiln warm --help" }
+        }
+        other => fail Usage { why: "unknown command '$other'", hint: "Run kiln --help to see available commands" }
+    }
+}
+
+fn parse_status(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Status) }
+    let verbose = false
+    for i in 1..args.len() {
+        match args[i] {
+            "--verbose" | "-v" => verbose = true
+            other => fail Usage { why: "unknown argument '$other'", hint: "Usage: kiln status [--verbose]" }
+        }
+    }
+    .Status { verbose }
+}
+
+fn parse_log(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Log) }
+    let verbose = false
+    let json = false
+    for i in 1..args.len() {
+        match args[i] {
+            "--verbose" | "-v" => verbose = true
+            "--json" => json = true
+            other => fail Usage { why: "unknown argument '$other'", hint: "Usage: kiln log [--verbose | --json]" }
+        }
+    }
+    if verbose && json {
+        fail Usage { why: "--verbose and --json cannot be used together", hint: "Usage: kiln log [--verbose | --json]" }
+    }
+    let mode: LogMode = if json { .Json } else if verbose { .Verbose } else { .Default }
+    .Log { mode }
+}
+
+fn parse_join(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Join) }
+    if args.len() < 2 {
+        fail Usage { why: "join needs a role", hint: "Usage: kiln join client [--name NAME]\nTo add a Linux worker, run: kiln worker join SERVER [--name NAME]" }
+    }
+    if args[1] == "worker" {
+        fail Usage { why: "workers join with 'kiln worker join SERVER'", hint: "Run kiln worker join --help for options" }
+    }
+    if args[1] != "client" {
+        fail Usage { why: "unknown join role '${args[1]}'", hint: "Usage: kiln join client [--name NAME]" }
+    }
+    let name: Option<str> = .None
+    let i: u64 = 2
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        match flag {
+            "--name" => name = .Some(take_value(args, mut i, "--name", inline, "Usage: kiln join client [--name NAME]")?)
+            other => fail Usage { why: "unknown argument '$other'", hint: "Usage: kiln join client [--name NAME]" }
+        }
+    }
+    .JoinClient { name }
+}
+
+fn parse_approve(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Approve) }
+    if args.len() < 2 { fail Usage { why: "approve needs the pending code", hint: "Usage: kiln approve CODE" } }
+    if args[1].starts_with("-") { fail Usage { why: "unknown option '${args[1]}'", hint: "Usage: kiln approve CODE" } }
+    if args.len() > 2 { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Usage: kiln approve CODE" } }
+    .Approve { code: args[1].clone() }
+}
+
+fn parse_revoke(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Revoke) }
+    if args.len() < 2 { fail Usage { why: "revoke needs a machine name", hint: "Usage: kiln revoke NAME" } }
+    if args[1].starts_with("-") { fail Usage { why: "unknown option '${args[1]}'", hint: "Usage: kiln revoke NAME" } }
+    if args.len() > 2 { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Usage: kiln revoke NAME" } }
+    .Revoke { name: args[1].clone() }
+}
+
+fn parse_warm(args: Vec<str>) -> Command fails { Usage } {
+    if args.len() < 2 {
+        fail Usage { why: "warm needs a subcommand", hint: "Usage: kiln warm list|add|remove|poll\nRun kiln warm --help for details" }
+    }
+    if is_help_flag(args[1]) { return .Help(.Warm) }
+    match args[1] {
+        "list" => {
+            if has_help_before_dash(args, 2) { return .Help(.WarmList) }
+            let verbose = false
+            for i in 2..args.len() {
+                match args[i] {
+                    "--verbose" | "-v" => verbose = true
+                    other => fail Usage { why: "unknown argument '$other'", hint: "Usage: kiln warm list [--verbose]" }
+                }
+            }
+            .WarmList { verbose }
+        }
+        "add" => {
+            if has_help_before_dash(args, 2) { return .Help(.WarmAdd) }
+            let hint = "Usage: kiln warm add --repo URL [--ref REF] [--dir DIR] [--target TARGET] [--poll SECONDS] [--env K=V] -- <cargo args>"
+            let repo = ""
+            let r#ref = "main"
+            let dir = ""
+            let target = "x86_64-unknown-linux-gnu"
+            let poll_seconds: u64 = 30
+            let env: Vec<str> = []
+            let command: Vec<str> = []
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--" {
+                    i += 1
+                    while i < args.len() { command.push(args[i].clone()); i += 1 }
+                    break
+                }
+                let (flag, inline) = split_opt(args[i])
+                match flag {
+                    "--repo" => repo = take_value(args, mut i, "--repo", inline, hint)?
+                    "--ref" => r#ref = take_value(args, mut i, "--ref", inline, hint)?
+                    "--dir" => dir = take_value(args, mut i, "--dir", inline, hint)?
+                    "--target" => target = take_value(args, mut i, "--target", inline, hint)?
+                    "--poll" => {
+                        let raw = take_value(args, mut i, "--poll", inline, hint)?
+                        poll_seconds = parse_u64_opt("--poll", raw, hint)?
+                        if poll_seconds == 0 { fail Usage { why: "--poll must be at least 1 second", hint } }
+                    }
+                    "--env" => env.push(take_value(args, mut i, "--env", inline, hint)?)
+                    other => fail Usage { why: "unknown argument '$other'", hint }
+                }
+            }
+            if repo.is_empty() { fail Usage { why: "warm add requires --repo URL", hint } }
+            if command.is_empty() { fail Usage { why: "warm add requires cargo arguments after --", hint } }
+            .WarmAdd(WarmAddArgs { repo, r#ref, dir, target, poll_seconds, env, command })
+        }
+        "remove" => {
+            if has_help_before_dash(args, 2) { return .Help(.WarmRemove) }
+            if args.len() < 3 { fail Usage { why: "warm remove needs a warm build ID", hint: "Usage: kiln warm remove ID" } }
+            if args[2].starts_with("-") { fail Usage { why: "unknown option '${args[2]}'", hint: "Usage: kiln warm remove ID" } }
+            if args.len() > 3 { fail Usage { why: "unexpected argument '${args[3]}'", hint: "Usage: kiln warm remove ID" } }
+            let raw_id = if args[2].starts_with("#") { args[2][1..args[2].len()].clone() } else { args[2].clone() }
+            let id = try { std.num.parse_u64(raw_id)? } catch { _ => fail Usage { why: "warm remove expects a numeric ID, got '${args[2]}'", hint: "Usage: kiln warm remove ID" } }
+            if id == 0 { fail Usage { why: "warm build ID must be a positive number", hint: "Usage: kiln warm remove ID" } }
+            .WarmRemove { id }
+        }
+        "poll" => {
+            if has_help_before_dash(args, 2) { return .Help(.WarmPoll) }
+            if args.len() > 2 { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Usage: kiln warm poll" } }
+            .WarmPoll
+        }
+        other => fail Usage { why: "unknown warm subcommand '$other'", hint: "Usage: kiln warm list|add|remove|poll" }
+    }
+}
+
+fn parse_server(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Server) }
+    let hint = "Usage: kiln server [--config FILE] [--folder DIR] [--port PORT] [--local yes|no]"
+    let folder = "/data"
+    let port: Option<u64> = .None
+    let local = false
+    let config = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        match flag {
+            "--folder" => folder = take_value(args, mut i, "--folder", inline, hint)?
+            "--config" => config = take_value(args, mut i, "--config", inline, hint)?
+            "--port" => {
+                let raw = take_value(args, mut i, "--port", inline, hint)?
+                let p = parse_u64_opt("--port", raw, hint)?
+                if p == 0 || p > 65535 { fail Usage { why: "--port must be between 1 and 65535", hint } }
+                port = .Some(p)
+            }
+            "--local" => {
+                let raw = take_value(args, mut i, "--local", inline, hint)?
+                match raw {
+                    "yes" | "true" | "1" => local = true
+                    "no" | "false" | "0" => local = false
+                    _ => fail Usage { why: "--local expects yes or no, got '$raw'", hint }
+                }
+            }
+            other => fail Usage { why: "unknown argument '$other'", hint }
+        }
+    }
+    .Server { folder, port, local, config }
+}
+
+fn parse_worker(args: Vec<str>) -> Command fails { Usage } {
+    if args.len() < 2 {
+        fail Usage { why: "worker needs a subcommand", hint: "Usage: kiln worker join SERVER [options]\nRun kiln worker --help for details" }
+    }
+    if is_help_flag(args[1]) { return .Help(.Worker) }
+    if args[1] != "join" {
+        fail Usage { why: "unknown worker subcommand '${args[1]}'", hint: "Usage: kiln worker join SERVER [options]" }
+    }
+    if has_help_before_dash(args, 2) { return .Help(.WorkerJoin) }
+    let hint = "Usage: kiln worker join SERVER [--name NAME] [--listen ADDR:PORT] [--jobs N] [--places N] [--least-cores N] [--results-gb N] [--homes-gb N]"
+    let server = ""
+    let name: Option<str> = .None
+    let listen = ""
+    let jobs: Option<u64> = .None
+    let places: Option<u64> = .None
+    let least_cores: Option<f64> = .None
+    let results_gb: u64 = 50
+    let homes_gb: u64 = 100
+    let i: u64 = 2
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        if !flag.starts_with("-") {
+            if server.is_empty() {
+                server = args[i].clone()
+                i += 1
+                continue
+            }
+            fail Usage { why: "unexpected argument '${args[i]}'", hint }
+        }
+        match flag {
+            "--name" => name = .Some(take_value(args, mut i, "--name", inline, hint)?)
+            "--listen" => listen = take_value(args, mut i, "--listen", inline, hint)?
+            "--jobs" => {
+                let raw = take_value(args, mut i, "--jobs", inline, hint)?
+                let v = parse_u64_opt("--jobs", raw, hint)?
+                if v == 0 { fail Usage { why: "--jobs must be at least 1", hint } }
+                jobs = .Some(v)
+            }
+            "--places" => {
+                let raw = take_value(args, mut i, "--places", inline, hint)?
+                let v = parse_u64_opt("--places", raw, hint)?
+                if v == 0 { fail Usage { why: "--places must be at least 1", hint } }
+                places = .Some(v)
+            }
+            "--least-cores" => {
+                let raw = take_value(args, mut i, "--least-cores", inline, hint)?
+                least_cores = .Some(parse_f64_opt("--least-cores", raw, hint)?)
+            }
+            "--results-gb" => {
+                let raw = take_value(args, mut i, "--results-gb", inline, hint)?
+                results_gb = parse_u64_opt("--results-gb", raw, hint)?
+                if results_gb > std.u64.MAX / 1_000_000_000 { fail Usage { why: "--results-gb is too large", hint } }
+            }
+            "--homes-gb" => {
+                let raw = take_value(args, mut i, "--homes-gb", inline, hint)?
+                homes_gb = parse_u64_opt("--homes-gb", raw, hint)?
+                if homes_gb > std.u64.MAX / 1_000_000_000 { fail Usage { why: "--homes-gb is too large", hint } }
+            }
+            other => fail Usage { why: "unknown option '$other'", hint }
+        }
+    }
+    if server.is_empty() { fail Usage { why: "worker join requires a SERVER URL", hint } }
+    .WorkerJoin { server, name, listen, jobs, places, least_cores, results_gb, homes_gb }
+}
+
+fn parse_debug_key(args: Vec<str>) -> Command fails { Usage } {
+    let request = false
+    let i: u64 = 1
+    while i < args.len() {
+        if is_help_flag(args[i]) { return .Help(.DebugKey) }
+        if args[i] == "--request" {
+            request = true
+            i += 1
+        } else if args[i] == "--" {
+            i += 1
+            break
+        } else {
+            break
+        }
+    }
+    if i >= args.len() {
+        fail Usage { why: "debug-key requires cargo arguments", hint: "Usage: kiln debug-key [--request] [--] <cargo args...>" }
+    }
+    .DebugKey { request, cargo_args: args.slice(i, args.len()) }
+}
+
+fn parse_version(args: Vec<str>) -> Command fails { Usage } {
+    if args[0] == "version" {
+        if has_help_before_dash(args, 1) { return .Help(.Version) }
+        if args.len() > 1 { fail Usage { why: "unexpected argument '${args[1]}'", hint: "Usage: kiln version" } }
+        return .Version
+    }
+    if args.len() > 1 { fail Usage { why: "unexpected argument '${args[1]}'", hint: "Usage: kiln --version" } }
+    .Version
+}
+
+fn parse_update(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Update) }
+    let hint = "Usage: kiln update [--version X.Y.Z | --from URL] [--prefix DIR]"
+    let version_opt: Option<str> = .None
+    let from_opt: Option<str> = .None
+    let prefix_opt: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        match flag {
+            "--version" => {
+                if version_opt.is_some() { fail Usage { why: "--version was passed more than once", hint } }
+                let raw = take_value(args, mut i, "--version", inline, hint)?
+                if kiln.version.parse_stable(raw).is_none() {
+                    fail Usage {
+                        why: "invalid version '${safe_text(raw)}'"
+                        hint: "Pass a stable release version as MAJOR.MINOR.PATCH (for example: --version 0.1.0)"
+                    }
+                }
+                version_opt = .Some(raw)
+            }
+            "--from" => {
+                if from_opt.is_some() { fail Usage { why: "--from was passed more than once", hint } }
+                let raw = take_value(args, mut i, "--from", inline, hint)?
+                try { kiln.update.validate_from_syntax(raw)? } catch {
+                    kiln.update.UpdateError { why } => fail Usage { why, hint }
+                }
+                from_opt = .Some(raw)
+            }
+            "--prefix" => {
+                if prefix_opt.is_some() { fail Usage { why: "--prefix was passed more than once", hint } }
+                let raw = take_value(args, mut i, "--prefix", inline, hint)?
+                if raw.contains("\0") || raw.contains("\n") || raw.contains("\r") {
+                    fail Usage { why: "invalid --prefix path", hint }
+                }
+                prefix_opt = .Some(raw)
+            }
+            other => fail Usage { why: "unknown argument '$other'", hint }
+        }
+    }
+    if version_opt.is_some() && from_opt.is_some() {
+        fail Usage { why: "--version and --from cannot be used together", hint }
+    }
+    let source: kiln.update.Source = match (version_opt, from_opt) {
+        (.Some(v), .None) => .Version(v)
+        (.None, .Some(u)) => .Archive(u)
+        _ => .Latest
+    }
+    .Update { source, prefix: prefix_opt }
+}
+
+/// Parses root and nested CLI invocations before any filesystem, environment, or network I/O.
+/// Preserves all forwarded arguments after `cargo`, `warm add ... --`, and `debug-key`.
+pub fn parse_command(args: Vec<str>) -> Command fails { Usage } {
+    if args.is_empty() { return .Help(.Root) }
+    match args[0] {
+        "-h" | "--help" => .Help(.Root)
+        "-V" | "--version" | "version" => parse_version(args)?
+        "update" => parse_update(args)?
+        "help" => parse_help_cmd(args)?
+        "cargo" => .Cargo(args.slice(1, args.len()))
+        "debug-key" => parse_debug_key(args)?
+        "status" => parse_status(args)?
+        "log" => parse_log(args)?
+        "join" => parse_join(args)?
+        "approve" => parse_approve(args)?
+        "revoke" => parse_revoke(args)?
+        "warm" => parse_warm(args)?
+        "server" => parse_server(args)?
+        "worker" => parse_worker(args)?
+        other => fail Usage { why: "unknown command '$other'", hint: "Run kiln --help to see available commands" }
+    }
+}

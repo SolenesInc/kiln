@@ -1,0 +1,810 @@
+namespace kiln.wire
+
+/// The most bytes in one piece. A body is held in memory whole, so this bounds what a transfer costs:
+/// 4 pieces of 64 MB took 433 MB of memory, 4 of 8 MB took 63 MB (28 December 2026).
+pub const PIECE: u64 = 8_000_000
+
+/// Canonical paths inside the worker sandbox. Every worktree and warm ref compiles under these paths
+/// so exact-commit results and `/mbx` compiled crates are shared across worktrees and machines.
+pub const SANDBOX_ROOT: str = "/src"
+pub const SANDBOX_TARGET: str = "/target"
+
+/// Why a message was not accepted.
+@derive(Show, Eq)
+pub struct Refused { pub why: str }
+
+/// One input file, or one input of a link kit. Its content is its pieces, in order.
+@derive(std.Json, Eq, Show)
+pub struct File {
+    pub path: str
+    /// The target of a symbolic link, or "" for a file.
+    pub link: str = ""
+    pub exec: bool = false
+    pub size: u64 = 0
+    pub pieces: Vec<str> = []
+}
+
+/// A hash-verified external archive or file downloaded by the worker and bind-mounted read-only at `/src/<dest>`.
+@derive(std.Json, Eq, Show)
+pub struct Fetch {
+    pub url: str
+    pub sha256: str
+    pub dest: str
+    pub strip_components: u64 = 0
+}
+
+/// Everything a build depends on, apart from the build image. Its checksum is the build's key.
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    /// Always `/src` inside the sandbox.
+    pub root: str
+    /// The folder that cargo starts in, under `/src`.
+    pub dir: str
+    /// The folder that holds the workspace's `Cargo.lock`, under `/src`.
+    pub workspace: str
+    /// Always `/target` inside the sandbox.
+    pub target_dir: str
+    pub target: str
+    pub rust: str
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub files: Vec<File>
+    pub fetches: Vec<Fetch> = []
+}
+
+/// What the Mac needs for the last link. `IN/<name>` stands for an input file, and `FILELIST/<name>`
+/// stands for an input file listing one kit input name per line (rewritten to local paths on the client).
+@derive(std.Json, Eq, Show)
+pub struct Kit { pub args: Vec<str>, pub inputs: Vec<File> }
+
+/// A program that a build made: its pieces, or a kit from which the client links it.
+@derive(std.Json, Eq, Show)
+pub struct Program {
+    /// In the target folder.
+    pub path: str
+    pub size: u64 = 0
+    pub pieces: Vec<str> = []
+    pub kit: Option<Kit> = .None
+    /// Cargo's id of the package, and its folder.
+    pub package: str
+    pub package_dir: str
+    pub kind: str
+    pub kinds: Vec<str> = []
+    pub name: str
+    pub source: str
+    pub is_test: bool
+    pub executable: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Result {
+    /// What cargo printed on stderr, in pieces.
+    pub output: Vec<str>
+    /// Cargo's JSON message lines from stdout, in pieces.
+    pub messages: Vec<str> = []
+    pub programs: Vec<Program>
+}
+
+// Between a machine and the server.
+
+@derive(std.Json, Eq, Show)
+pub struct Join { pub name: str, pub role: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Joined { pub approved: bool, pub code: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Named { pub name: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Code { pub code: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Problem { pub error: str }
+
+/// A crate that a build needs, with the size of its packed source.
+@derive(std.Json, Eq, Show)
+pub struct Crate {
+    pub name: str
+    /// Its version. For a crate of the project, a checksum of its files and of the project's crates that it uses,
+    /// because it compiles again when one of those changes.
+    pub id: str
+    pub size: u64
+    /// For a crate of the project, a checksum of its files alone.
+    pub files: str = ""
+}
+
+/// How long one crate took to compile. The mode is `check`, `debug` or `release`.
+@derive(std.Json, Eq, Show)
+pub struct Timed { pub name: str, pub mode: str, pub ms: u64 }
+
+/// The parts of a finished build's time, as its client saw them.
+@derive(std.Json, Eq, Show)
+pub struct Took {
+    /// Before the client asked the server: reading the project.
+    pub preparing_ms: u64 = 0
+    pub waiting_ms: u64 = 0
+    pub sending_ms: u64 = 0
+    pub compiling_ms: u64 = 0
+    pub fetching_ms: u64 = 0
+    /// Putting the programs in place, with the Mac's last link.
+    pub linking_ms: u64 = 0
+    pub sent_bytes: u64 = 0
+    pub fetched_bytes: u64 = 0
+}
+
+/// What the server expects of one machine for a build, in seconds, and how busy that machine is.
+@derive(std.Json, Show)
+pub struct Expected {
+    /// "" for the machine that asked.
+    pub machine: str
+    pub busy: f64
+    /// Why the machine took no builds, or "".
+    pub closed: str = ""
+    pub waiting: f64
+    pub sending: f64
+    pub compiling: f64
+    pub fetching: f64
+}
+
+/// A choice that the server made. `least_busy` is the machine that a choice by load alone would pick.
+@derive(std.Json, Show)
+pub struct Run {
+    pub seconds_ago: u64
+    pub machine: str
+    pub command: str
+    /// Whether the build had no folder there yet.
+    pub fresh: bool
+    pub worker: str
+    pub least_busy: str
+    pub machines: Vec<Expected>
+    pub took: Option<Took> = .None
+}
+
+@derive(std.Json, Show)
+pub struct Log { pub runs: Vec<Run> }
+
+/// A client asks for a build. The three parts of a home, with the machine, name the build folder.
+@derive(std.Json, Eq, Show)
+pub struct Ask {
+    pub key: str
+    pub worktree: str
+    pub profile: str
+    pub target: str
+    /// As `kiln.toml` names it: `ubuntu-24.04`. A worker has one version of it.
+    pub image: str
+    pub rust: str
+    /// For people, in `kiln status`.
+    pub command: str
+    /// Whether this machine may be chosen itself, and how busy it is.
+    pub here: bool
+    pub cores: u64
+    pub load: f64
+    /// `check`, `debug` or `release`, and what there is to compile and to send.
+    pub mode: str = ""
+    pub crates: Vec<Crate> = []
+    pub size: u64 = 0
+    /// Priority tier: `landing`, `user`, `github`, or `warm`.
+    pub priority: str = "user"
+}
+
+/// `held`: the worker has the result. `yours`: the worker waits for this client. `waiting`: `ahead` builds
+/// come first. `none`: build locally, because of `why`.
+@derive(std.Json, Eq, Show)
+pub struct Turn {
+    pub ask: u64 = 0
+    pub state: str
+    pub ahead: u64 = 0
+    pub worker: str = ""
+    pub url: str = ""
+    /// The permission for this one build. Only the first answer holds it.
+    pub ticket: str = ""
+    pub why: str = ""
+    /// Monotonic attempt number for this build on the server; sent back in `Lost` so stale reports are ignored.
+    pub attempt: u64 = 0
+    /// Optional compiled release version of the server on the initial `POST /v1/asks` reply.
+    pub server_version: str = ""
+}
+
+/// A client could not finish its build on a worker. `reached`: the worker answered, and gave the build up.
+@derive(std.Json, Eq, Show)
+pub struct Lost { pub worker: str, pub reached: bool, pub attempt: u64 = 0 }
+
+/// Where a result lives. The zone keeps builds apart that do not trust each other.
+@derive(std.Json, Eq, Show)
+pub struct Address { pub zone: str, pub image: str, pub key: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Ended {
+    pub build: u64
+    pub kept: bool
+    /// The worker gave the build up, so another machine has to do it.
+    pub moved: bool = false
+    /// How long cargo worked on it.
+    pub ms: u64 = 0
+    /// Canonical request key computed by a warm-ref build, or "".
+    pub key: str = ""
+    /// Reason a warm-ref build failed, or "".
+    pub why: str = ""
+}
+
+/// A git ref observed by a worker during a warm-ref check.
+@derive(std.Json, Eq, Show)
+pub struct RefSeen {
+    pub repo: str
+    pub r#ref: str
+    pub commit: str = ""
+    pub error: str = ""
+}
+
+/// A worker's report, every few seconds and after each build.
+@derive(std.Json, Eq, Show)
+pub struct Beat {
+    pub url: str
+    pub image: str
+    pub rusts: Vec<str>
+    pub targets: Vec<str>
+    pub cores: u64
+    /// How many builds it does at once.
+    pub places: u64
+    pub load: f64
+    /// Idle cores, and those that the worker's own builds use.
+    pub free_cores: f64
+    pub free_memory_gb: u64
+    pub free_disk_gb: u64
+    /// Why it takes no normal/warm builds now, or "".
+    pub closed: str
+    /// Why it takes no builds at all (memory, disk, or startup), or "". Landings still run when only `closed` is set.
+    pub hard_closed: str = ""
+    pub building: Vec<u64>
+    pub ended: Vec<Ended>
+    /// Results that are gone from the worker's disk.
+    pub dropped: Vec<Address>
+    /// Crates that were compiled since the last report.
+    pub timed: Vec<Timed> = []
+    /// Warm refs observed since the last report.
+    pub refs: Vec<RefSeen> = []
+    /// Every result on the worker's disk, when the server asked for it.
+    pub results: Option<Vec<Address>> = .None
+}
+
+/// A running build the server asks a worker to stop. `preempt` is true when displaced by a
+/// higher-priority build (so it should be re-queued as moved) and false when superseded/removed.
+@derive(std.Json, Eq, Show)
+pub struct Cancel { pub build: u64, pub preempt: bool = true }
+
+/// A git ref the server asks a worker to inspect with `git ls-remote`.
+@derive(std.Json, Eq, Show)
+pub struct CheckRef { pub repo: str, pub r#ref: str }
+
+/// A warm-ref build the server hands to a worker at lowest (`warm`) priority.
+@derive(std.Json, Eq, Show)
+pub struct WarmJob {
+    pub build: u64
+    pub zone: str
+    pub home: str
+    pub repo: str
+    pub r#ref: str
+    pub commit: str
+    pub dir: str = ""
+    pub command: str
+    pub target: str
+    pub env: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Beaten {
+    pub send_results: bool
+    pub cancel: Vec<Cancel> = []
+    pub check_refs: Vec<CheckRef> = []
+    pub warm_jobs: Vec<WarmJob> = []
+    /// Other answering workers with the same build image that share compiled crates.
+    pub peers: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ticket { pub ticket: str }
+
+/// A worker asks the server whether another worker's key is approved to read its shared crate cache.
+@derive(std.Json, Eq, Show)
+pub struct PeerCheck { pub key: str }
+
+/// Reported by a worker once a warm-ref build computes its canonical request key, before compiling.
+@derive(std.Json, Eq, Show)
+pub struct WarmKey { pub build: u64, pub key: str }
+
+/// Server's answer to `WarmKey`. When `already_kept` is true, another answering worker in the same
+/// zone and image already holds `key`, so the worker skips compiling.
+@derive(std.Json, Eq, Show)
+pub struct WarmKeyed { pub already_kept: bool = false }
+
+/// What a ticket permits.
+@derive(std.Json, Eq, Show)
+pub struct Grant {
+    pub build: u64
+    pub address: Address
+    pub home: str
+    /// Whether the client may start a build, or only fetch a result.
+    pub may_build: bool
+    pub priority: str = "user"
+    /// Whether the asking client is the worker's own machine (exempt from CPU-load soft closure).
+    pub own_machine: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Missing { pub pieces: Vec<str> }
+
+/// How a build stands on the worker. `sending`, `queued` and `building` go on. `done`: the result can be
+/// fetched. `failed`: cargo ended with `code`. `moved`: the worker gave the build up, because of `why`, and the
+/// server has another machine for it. `broken`: the worker could not run the build, because of `why`.
+@derive(std.Json, Eq, Show)
+pub struct Progress {
+    pub state: str
+    /// What cargo printed on stderr since the last question, and where the next question starts.
+    pub output: str = ""
+    pub next: u64 = 0
+    /// Cargo's JSON message lines from stdout since the last question, and where the next starts.
+    pub messages: str = ""
+    pub messages_next: u64 = 0
+    pub code: u8 = 0
+    pub why: str = ""
+}
+
+// What `kiln status` shows.
+
+@derive(std.Json, Eq, Show)
+pub struct MachineLine { pub name: str, pub role: str, pub zone: str, pub code: str }
+
+@derive(std.Json, Eq, Show)
+pub struct BuildLine { pub id: u64, pub state: str, pub worker: str, pub machine: str, pub command: str, pub seconds: u64, pub priority: str = "user" }
+
+@derive(std.Json, Eq, Show)
+pub struct HomeLine { pub machine: str, pub worktree: str, pub profile: str, pub target: str, pub worker: str, pub idle_seconds: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct WarmSpec {
+    pub repo: str
+    pub r#ref: str = "main"
+    pub dir: str = ""
+    pub command: str
+    pub target: str = "x86_64-unknown-linux-gnu"
+    pub env: Vec<str> = []
+    pub poll_seconds: u64 = 30
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WarmLine {
+    pub id: u64
+    pub repo: str
+    pub r#ref: str
+    pub dir: str = ""
+    pub command: str
+    pub target: str
+    pub env: Vec<str> = []
+    pub poll_seconds: u64 = 30
+    pub commit: str = ""
+    pub built_commit: str = ""
+    pub status: str = ""
+    pub error: str = ""
+    pub worker: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WarmList { pub refs: Vec<WarmLine> }
+
+@derive(std.Json, Eq, Show)
+pub struct WarmAdded { pub id: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerLine {
+    pub name: str
+    pub answers: bool
+    pub beat: Beat
+    pub results: u64
+    /// How fast it does builds from nothing. The workers' average is 1, and 0 means that nobody knows yet.
+    pub speed: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    pub workers: Vec<WorkerLine>
+    pub builds: Vec<BuildLine>
+    pub homes: Vec<HomeLine>
+    pub machines: Vec<MachineLine>
+    pub warm: Vec<WarmLine> = []
+    /// Optional compiled release version of the server.
+    pub server_version: str = ""
+}
+
+/// Priority tiers: `landing` (0) > `user` (1) > `github` (2) > `warm` (3).
+pub fn normalize_priority(p: str) -> str {
+    match p { "landing" => "landing", "user" => "user", "github" => "github", "warm" => "warm", _ => "user" }
+}
+
+pub fn priority_rank(p: str) -> i64 {
+    match p { "landing" => 0, "user" => 1, "github" => 2, "warm" => 3, _ => 1 }
+}
+
+pub fn priority_name(rank: i64) -> str {
+    match rank { 0 => "landing", 1 => "user", 2 => "github", _ => "warm" }
+}
+
+/// The key of a request, from the exact bytes that the client sent.
+pub fn key(request: [u8]) -> str {
+    let sum = std.crypto.Sha256.new()
+    sum.update(std.bytes.of_str("kiln request 3\n"))
+    sum.update(request)
+    std.enc.hex_32(sum.finish())
+}
+
+pub fn sum(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+/// A checksum in the form that names pieces, keys and homes.
+pub fn is_sum(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+/// A Git object ID (40-char SHA-1 or 64-char SHA-256, lowercase hex).
+pub fn is_git_sha(s: str) -> bool { (s.len() == 40 || s.len() == 64) && std.enc.is_lower_hex(s) }
+
+/// Safe Git repository URL or ref token: non-empty, never starts with `-` (preventing git option injection),
+/// and contains no NUL or ASCII control/whitespace bytes.
+pub fn is_safe_git_arg(s: str) -> bool {
+    if s.is_empty() || s.len() > 1000 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// One plain name: it can be a file name and says nothing about another folder.
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// A path that stays inside the folder it is joined to.
+pub fn is_inside(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// An absolute path in its shortest form.
+pub fn is_absolute(path: str) -> bool { path.starts_with("/") && is_inside(path[1..path.len()]) }
+
+/// `path` relative to `dir`, or `None` when it is not inside.
+pub fn within(dir: str, path: str) -> Option<str> {
+    if path == dir { return .Some("") }
+    if path.starts_with("$dir/") { .Some(path[dir.len() + 1..path.len()].clone()) } else { .None }
+}
+
+/// The files of a request are sorted and each is named once. No file lies under another file or under a
+/// link, so writing them never leaves the folder that they are written to.
+fn check_files(files: Vec<File>) fails { Refused } {
+    let taken: Set<str> = Set.new()
+    let last = ""
+    for f in files {
+        if !is_inside(f.path) { fail Refused { why: "File path ${f.path} escapes the project root" } }
+        if !last.is_empty() && std.text.cmp(last, f.path) != .Less { fail Refused { why: "File ${f.path} is out of order or duplicated" } }
+        last = f.path.clone()
+        let _ = taken.insert(f.path.clone())
+        for p in f.pieces { if !is_sum(p) { fail Refused { why: "File ${f.path} has an invalid piece checksum" } } }
+        if !f.link.is_empty() && !f.pieces.is_empty() { fail Refused { why: "Entry ${f.path} cannot be both a file and a symlink" } }
+    }
+    for f in files {
+        let at: u64 = 0
+        while (try f.path.find_from("/", at)).ok() is .Some(slash) {
+            if taken.contains(f.path[0..slash]) { fail Refused { why: "Path ${f.path} lies under another file" } }
+            at = slash + 1
+        }
+    }
+}
+
+pub fn is_target(target: str) -> bool { target == "x86_64-unknown-linux-gnu" || target == "aarch64-apple-darwin" }
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_secret_name(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo == ".env" || lo.starts_with(".env.")
+}
+
+pub fn has_git_segment(path: str) -> bool {
+    for part in path.split("/") {
+        if ascii_lower(part) == ".git" { return true }
+    }
+    false
+}
+
+pub fn has_secret_segment(path: str) -> bool {
+    for part in path.split("/") {
+        if is_secret_name(part) { return true }
+    }
+    false
+}
+
+/// A valid `[[fetch]].dest` path under `/src`: stays inside, never touches `.git`, `.env`/`.env.*`, or `target/`.
+pub fn is_valid_fetch_dest(dest: str) -> bool {
+    is_inside(dest) && dest != "target" && !dest.starts_with("target/") && !has_git_segment(dest) && !has_secret_segment(dest)
+}
+
+/// Whether two relative paths are identical or one lies inside the other.
+pub fn paths_overlap(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+/// Checks that `url[port_start..]` starts with a valid decimal TCP port (1..=65535) immediately
+/// followed by `/`, `?`, `#`, or end-of-string (blocking userinfo smuggling like `127.0.0.1:80@evil.com`).
+fn has_loopback_port_authority(url: str, port_start: u64) -> bool {
+    let i = port_start
+    let port: u64 = 0
+    let digits: u64 = 0
+    while i < url.len() && url.byte(i) >= '0' && url.byte(i) <= '9' {
+        digits += 1
+        if digits > 5 { return false }
+        port = port * 10 + (url.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if digits == 0 || port == 0 || port > 65535 { return false }
+    if i == url.len() { return true }
+    let next = url.byte(i)
+    next == '/' || next == '?' || next == '#'
+}
+
+/// 4096 bytes: tripwire well past real GitHub release asset URLs (~120 bytes; signed S3/Azure
+/// redirect URLs are ~500-900 bytes), matching common HTTP client URL limits.
+const MAX_FETCH_URL_LEN: u64 = 4096
+
+/// A valid `[[fetch]].url`: `https://...`, or loopback `http://127.0.0.1:<port>...` / `http://localhost:<port>...`
+/// only when `allow_http` is enabled (for local E2E tests). Rejects whitespace, NUL, and control bytes.
+pub fn is_valid_fetch_url(url: str, allow_http: bool) -> bool {
+    if url.is_empty() || url.len() > MAX_FETCH_URL_LEN { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    if url.starts_with("https://") {
+        return url.len() > 8 && url.byte(8) != '/' && url.byte(8) != '?' && url.byte(8) != '#'
+    }
+    if allow_http {
+        if url.starts_with("http://127.0.0.1:") {
+            return has_loopback_port_authority(url, 17)
+        }
+        if url.starts_with("http://localhost:") {
+            return has_loopback_port_authority(url, 17)
+        }
+    }
+    false
+}
+
+fn check_fetches(fetches: Vec<Fetch>, files: Vec<File>, allow_http: bool) fails { Refused } {
+    if fetches.is_empty() { return }
+    let last_dest = ""
+    for f in fetches {
+        if !is_valid_fetch_url(f.url, allow_http) { fail Refused { why: "the fetch url ${f.url} is not allowed" } }
+        if !is_sum(f.sha256) { fail Refused { why: "fetch ${f.dest} has a wrong checksum" } }
+        if !is_valid_fetch_dest(f.dest) { fail Refused { why: "fetch destination ${f.dest} is not allowed" } }
+        if !last_dest.is_empty() && std.text.cmp(last_dest, f.dest) != .Less {
+            fail Refused { why: "fetch ${f.dest} is out of order or duplicated" }
+        }
+        last_dest = f.dest.clone()
+    }
+    for i in 0..fetches.len() {
+        for j in i + 1..fetches.len() {
+            if paths_overlap(fetches[i].dest, fetches[j].dest) {
+                fail Refused { why: "overlapping fetch destinations ${fetches[i].dest} and ${fetches[j].dest}" }
+            }
+        }
+    }
+    for file in files {
+        for f in fetches {
+            if paths_overlap(file.path, f.dest) {
+                fail Refused { why: "fetch destination ${f.dest} collides with file ${file.path}" }
+            }
+        }
+    }
+}
+
+/// A valid POSIX environment variable name.
+pub fn is_valid_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 { return false }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+/// Environment variables owned by the worker sandbox or toolchain that a request may never override.
+pub fn is_forbidden_env(name: str) -> bool {
+    if name == "PATH" || name == "HOME" || name == "LANG" || name == "LC_ALL"
+        || name == "CARGO_HOME" || name == "CARGO_TARGET_DIR" || name == "CARGO_BUILD_JOBS"
+        || name == "CARGO_BUILD_TARGET" || name == "SDKROOT" || name == "MACOSX_DEPLOYMENT_TARGET"
+        || name == "RUSTC" || name == "RUSTC_WRAPPER" || name == "RUSTC_WORKSPACE_WRAPPER"
+        || name == "LD_PRELOAD" || name == "LD_LIBRARY_PATH" || name == "TMPDIR"
+    {
+        return true
+    }
+    if name.starts_with("MBX_") || name.starts_with("KILN_") || name.starts_with("ZIG_")
+        || name.starts_with("CC_") || name.starts_with("CXX_") || name.starts_with("AR_")
+    {
+        return true
+    }
+    name.starts_with("CARGO_TARGET_") && name.ends_with("_LINKER")
+}
+
+/// Maps a client path inside `root` to its canonical path under `/src`.
+pub fn sandbox_path(root: str, path: str) -> Option<str> {
+    let .Some(rel) = within(root, path) else { return .None }
+    if rel.is_empty() { .Some(SANDBOX_ROOT.clone()) } else { .Some("$SANDBOX_ROOT/$rel") }
+}
+
+fn is_path_word_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+}
+
+fn is_path_end_boundary(b: u8) -> bool {
+    b == '/' || b == ':' || b == ')' || b == ']' || b == '}' || b == '"' || b == '\'' || b == '`'
+        || b == '#' || b == ',' || b == ';' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        || b == 27 || b == '\\'
+}
+
+fn matches_prefix_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() { return false }
+    for j in 0..prefix.len() {
+        if text.byte(at + j) != prefix.byte(j) { return false }
+    }
+    let after = at + prefix.len()
+    after == text.len() || is_path_end_boundary(text.byte(after))
+}
+
+/// Rewrites canonical sandbox paths (`/src` and `/target`) back to the client's real paths.
+/// Preserves ANSI CSI sequences and ignores non-root occurrences like `words/src/lib.rs` or `/usr/src`.
+pub fn rewrite_sandbox_paths(text: str, root: str, target_dir: str) -> str {
+    if root.is_empty() && target_dir.is_empty() { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let prev_word = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 27 && i + 1 < text.len() && text.byte(i + 1) == '[' {
+            out.push_byte(b)
+            out.push_byte(text.byte(i + 1))
+            i += 2
+            while i < text.len() {
+                let c = text.byte(i)
+                out.push_byte(c)
+                i += 1
+                if std.text.is_ascii_alpha(c) { break }
+            }
+            prev_word = false
+            continue
+        }
+        // Handle JSON-escaped ANSI `\u001b[...<alpha>` so `/src` right after a color reset still rewrites.
+        if b == '\\' && i + 6 < text.len()
+            && text.byte(i + 1) == 'u' && text.byte(i + 2) == '0' && text.byte(i + 3) == '0'
+            && text.byte(i + 4) == '1' && (text.byte(i + 5) == 'b' || text.byte(i + 5) == 'B')
+            && text.byte(i + 6) == '['
+        {
+            for k in 0..7 { out.push_byte(text.byte(i + k)) }
+            i += 7
+            while i < text.len() {
+                let c = text.byte(i)
+                out.push_byte(c)
+                i += 1
+                if std.text.is_ascii_alpha(c) { break }
+            }
+            prev_word = false
+            continue
+        }
+        // Treat JSON escape pairs like `\n`, `\t`, `\"` as non-word boundaries so `\n/src/...` rewrites cleanly.
+        if b == '\\' && i + 1 < text.len() {
+            let nxt = text.byte(i + 1)
+            if nxt == 'n' || nxt == 'r' || nxt == 't' || nxt == '"' {
+                out.push_byte(b)
+                out.push_byte(nxt)
+                i += 2
+                prev_word = false
+                continue
+            }
+        }
+        if !prev_word && b == '/' {
+            if !root.is_empty() && matches_prefix_at(text, i, SANDBOX_ROOT) {
+                out.push_str(root)
+                i += SANDBOX_ROOT.len()
+                prev_word = true
+                continue
+            }
+            if !target_dir.is_empty() && matches_prefix_at(text, i, SANDBOX_TARGET) {
+                out.push_str(target_dir)
+                i += SANDBOX_TARGET.len()
+                prev_word = true
+                continue
+            }
+        }
+        out.push_byte(b)
+        prev_word = is_path_word_char(b)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Rewrites a program's sandbox metadata paths back to the asking client's worktree.
+pub fn rewrite_program(p: Program, root: str, target_dir: str) -> Program {
+    let out = p.clone()
+    out.package = rewrite_sandbox_paths(p.package, root, target_dir)
+    out.package_dir = rewrite_sandbox_paths(p.package_dir, root, target_dir)
+    out.source = rewrite_sandbox_paths(p.source, root, target_dir)
+    out
+}
+
+/// Reads a request and checks everything that the worker relies on.
+pub fn parse_request(bytes: [u8], allow_http_fetch: bool = false) -> Request fails { Refused } {
+    let r = try { std.json.decode_bytes<Request>(bytes)? } catch { _ => fail Refused { why: "Malformed build request" } }
+    if r.root != SANDBOX_ROOT { fail Refused { why: "Request root must be $SANDBOX_ROOT" } }
+    if within(SANDBOX_ROOT, r.dir) is .None || !is_absolute(r.dir) { fail Refused { why: "Request working directory escapes $SANDBOX_ROOT" } }
+    if within(SANDBOX_ROOT, r.workspace) is .None || !is_absolute(r.workspace) { fail Refused { why: "Request workspace escapes $SANDBOX_ROOT" } }
+    if r.target_dir != SANDBOX_TARGET { fail Refused { why: "Request target_dir must be $SANDBOX_TARGET" } }
+    if !is_target(r.target) { fail Refused { why: "Unsupported target ${r.target}" } }
+    if !is_name(r.rust) { fail Refused { why: "Invalid Rust version '${r.rust}'" } }
+    for e in r.env {
+        if e.contains("\0") { fail Refused { why: "Malformed environment entry in request" } }
+        let at = try { e.find("=")? } catch { _ => fail Refused { why: "Malformed environment entry in request" } }
+        let name = e[0..at].clone()
+        if !is_valid_env_name(name) { fail Refused { why: "Environment variable '$name' is not a valid name" } }
+        if is_forbidden_env(name) { fail Refused { why: "Environment variable $name is reserved by the sandbox" } }
+    }
+    if r.args.is_empty() { fail Refused { why: "Build request has no Cargo command" } }
+    let sub = r.args[0]
+    if sub != "build" && sub != "check" && sub != "clippy" && sub != "test" {
+        fail Refused { why: "Unsupported Cargo subcommand $sub" }
+    }
+    for a in r.args { if a.contains("\0") { fail Refused { why: "Invalid argument in build request" } } }
+    check_files(r.files)?
+    check_fetches(r.fetches, r.files, allow_http_fetch)?
+    r
+}
+
+/// Every piece that a result names.
+pub fn pieces_of(r: Result) -> Vec<str> {
+    let out = r.output.clone()
+    for p in r.messages { out.push(p.clone()) }
+    for program in r.programs {
+        for p in program.pieces { out.push(p.clone()) }
+        if program.kit is .Some(kit) { for f in kit.inputs { for p in f.pieces { out.push(p.clone()) } } }
+    }
+    out
+}
+
+/// Checks a result before the client writes any of it.
+pub fn parse_result(bytes: [u8]) -> Result fails { Refused } {
+    let r = try { std.json.decode_bytes<Result>(bytes)? } catch { _ => fail Refused { why: "Malformed build result" } }
+    for p in r.output { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
+    for p in r.messages { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
+    for p in r.programs {
+        if !is_inside(p.path) { fail Refused { why: "Program path ${p.path} escapes the target folder" } }
+        for s in p.pieces { if !is_sum(s) { fail Refused { why: "Program ${p.path} has an invalid piece checksum" } } }
+        if p.kit is .Some(kit) {
+            for f in kit.inputs {
+                if !is_inside(f.path) || f.path.contains("/") || !f.link.is_empty() { fail Refused { why: "Invalid input filename in link kit" } }
+                for s in f.pieces { if !is_sum(s) { fail Refused { why: "Link kit input ${f.path} has an invalid piece checksum" } } }
+            }
+        }
+    }
+    r
+}

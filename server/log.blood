@@ -1,0 +1,173 @@
+namespace kiln.server
+
+fn real_at(rows: bsqlite.RowSet, row: u64, column: u64) -> f64 {
+    if rows.cell(row, column) is .Some(c) { c.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+/// A number that the server learned from finished builds: `pace/forge`, `send/mac/forge` in bytes for each ms.
+fn learned(mut db: bsqlite.Database, name: str) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM learned WHERE name = ?1", [t(name)])?
+    if rows.is_empty() { .None } else { .Some(real_at(rows, 0, 0)) }
+}
+
+/// How much longer a machine takes than its crates say. One that finished no build from nothing in the last day counts as
+/// the average of the others. Otherwise a machine that was slow once would get no build that could show it is not.
+fn pace_of(mut db: bsqlite.Database, machine: str, now: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if known_pace(mut db, machine, now)? is .Some(pace) { return pace }
+    let rows = db.query_params("SELECT count(*), avg(value) FROM learned WHERE name LIKE 'pace/%' AND at >= ?1", [n(now - DAY_MS)])?
+    if int_at(rows, 0, 0) == 0 { 1.0 } else { real_at(rows, 0, 1) }
+}
+
+fn known_pace(mut db: bsqlite.Database, machine: str, now: i64) -> Option<f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM learned WHERE name = ?1 AND at >= ?2", [t("pace/$machine"), n(now - DAY_MS)])?
+    if rows.is_empty() { .None } else { .Some(real_at(rows, 0, 0)) }
+}
+
+fn speed_of(mut db: bsqlite.Database, worker: str, now: i64) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(pace) = known_pace(mut db, worker, now)? else { return 0.0 }
+    pace_of(mut db, "", now)? / pace
+}
+
+/// A client's own cargo keeps its crates apart from those of a worker on the same machine.
+fn client_store(name: str) -> str { "client/$name" }
+
+fn learn(mut db: bsqlite.Database, name: str, known: Option<f64>, seen: f64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO learned(name, value, at) VALUES(?1, ?2, ?3)", [t(name), .Real(kiln.estimate.learn(known, seen)), n(now)])?
+}
+
+fn learn_crate(mut db: bsqlite.Database, c: kiln.wire.Timed) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ms FROM crates WHERE name = ?1 AND mode = ?2", [t(c.name), t(c.mode)])?
+    let ms = kiln.estimate.learn(if rows.is_empty() { .None } else { .Some(real_at(rows, 0, 0)) }, c.ms.to_f64())
+    let _ = db.exec_params("INSERT INTO crates(name, mode, ms) VALUES(?1, ?2, ?3) ON CONFLICT(name, mode) DO UPDATE SET ms = excluded.ms", [t(c.name), t(c.mode), .Real(ms)])?
+}
+
+/// Every crate of a finished build is in its worker's store now. A build from nothing also shows how fast the worker is.
+fn learn_build(mut db: bsqlite.Database, worker: str, e: kiln.wire.Ended, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ask, fresh, work_ms FROM builds WHERE id = ?1 AND worker = ?2", [n(e.build.to_i64()), t(worker)])?
+    if rows.is_empty() { return }
+    let wants = try { std.json.decode<kiln.wire.Ask>(text_at(rows, 0, 0))? } catch { _ => return }
+    for c in wants.crates { add_compiled(mut db, worker, wants, c, now)? }
+    // What its crates say, without the pace: that may have changed since, by another build.
+    let work = int_at(rows, 0, 2)
+    // Shorter builds are mostly cargo's own work, not that of crates.
+    if int_at(rows, 0, 1) == 1 && work >= 1000 && e.ms >= 1000 { learn(mut db, "pace/$worker", known_pace(mut db, worker, now)?, e.ms.to_f64() / work.to_f64(), now)? }
+    let _ = db.exec_params("DELETE FROM compiled WHERE at < ?1", [n(now - LOG_MS)])?
+    let _ = db.exec_params("DELETE FROM runs WHERE at < ?1", [n(now - LOG_MS)])?
+    let _ = db.exec_params("DELETE FROM learned WHERE at < ?1", [n(now - LOG_MS)])?
+}
+
+fn add_compiled(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, c: kiln.wire.Crate, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO compiled(machine, name, id, mode, target, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET at = excluded.at"
+    let _ = db.exec_params(sql, [t(machine), t(c.name), t(c.id), t(wants.mode), t(wants.target), n(now)])?
+    // The files of a crate are there for every mode and target.
+    if !c.files.is_empty() { let _ = db.exec_params(sql, [t(machine), t(c.name), t(c.files), t("files"), t(""), n(now)])? }
+}
+
+fn has_compiled(mut db: bsqlite.Database, machine: str, name: str, id: str, mode: str, target: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM compiled WHERE machine = ?1 AND name = ?2 AND id = ?3 AND mode = ?4 AND target = ?5", [t(machine), t(name), t(id), t(mode), t(target)])?.is_empty()
+}
+
+/// What the server expects of each machine for this build. Fills in how long it would wait and when it would finish.
+fn expect(mut db: bsqlite.Database, client: str, wants: kiln.wire.Ask, home: str, mut machines: Vec<kiln.choose.Machine>, now: i64) -> Vec<kiln.wire.Expected> needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let times: Map<str, f64> = Map.new()
+    let known = db.query_params("SELECT name, ms FROM crates WHERE mode = ?1", [t(wants.mode)])?
+    for i in 0..known.len() { times.insert(text_at(known, i, 0), real_at(known, i, 1)) }
+    let result = "${wants.worktree} ${wants.target} ${wants.command}"
+    let fetches = learned(mut db, "result/$client/$result")? ?? 0.0
+
+    let workers: Map<str, kiln.wire.Beat> = Map.new()
+    for w in all_workers(mut db, now)? { workers.insert(w.name.clone(), w.beat.clone()) }
+    let out: Vec<kiln.wire.Expected> = []
+    for m in mut machines {
+        let name = if m.is_client { client.clone() } else { m.name.clone() }
+        let store = if m.is_client { client_store(client) } else { m.name.clone() }
+        let crates: Vec<f64> = []
+        // How much of the project's own crates there is, and how much of it this machine lacks.
+        let own: u64 = 0
+        let lacks: u64 = 0
+        for c in wants.crates {
+            if !has_compiled(mut db, store, c.name, c.id, wants.mode, wants.target)? { crates.push(times.lookup(c.name) ?? kiln.estimate.first_guess_ms(wants.mode, c.size)) }
+            if c.files.is_empty() { continue }
+            own += c.size
+            if !has_compiled(mut db, store, c.name, c.files, "files", "")? { lacks += c.size }
+        }
+
+        let e = kiln.wire.Expected { machine: m.name.clone(), busy: kiln.choose.busyness(m), closed: m.closed.clone(), waiting: 0.0, sending: 0.0, compiling: 0.0, fetching: 0.0 }
+        // A program with load L beside it leaves this machine's build its fair share of the cores. So does a build that the
+        // load does not show yet, which wants them all.
+        let cores = m.cores.to_f64()
+        let free = cores * cores / (cores + m.load + m.coming.to_f64() * cores)
+        if workers.lookup(m.name) is .Some(beat) {
+            let left: Vec<f64> = []
+            let active_count: u64 = 0
+            let same_home = 0.0
+            let my_prio = kiln.wire.priority_rank(wants.priority)
+            let builds = db.query_params("SELECT state, since, expected_ms, home FROM builds WHERE worker = ?1 AND state IN ('waiting', 'yours', 'building') AND (priority <= ?2 OR home = ?3)", [t(m.name), n(my_prio), t(home)])?
+            for i in 0..builds.len() {
+                let st = text_at(builds, i, 0)
+                if st != "waiting" { active_count += 1 }
+                let worked = if st == "building" { now - int_at(builds, i, 1) } else { 0 }
+                let seconds = std.num.max(int_at(builds, i, 2) - worked, 0).to_f64() / 1000.0
+                left.push(seconds)
+                if text_at(builds, i, 3) == home { same_home += seconds }
+            }
+            let is_own = m.name == client
+            e.waiting = if is_own { same_home } else { std.f64.max(kiln.estimate.waiting_seconds(left, beat.places), same_home) }
+            let cap = if beat.places > 0 { beat.places - 1 } else { 0 }
+            let sharing = if is_own { active_count + 1 } else { std.num.min(left.len(), cap) + 1 }
+            free = beat.free_cores / sharing.to_f64()
+            if own > 0 { if learned(mut db, "send/$client/$name")? is .Some(speed) { e.sending = wants.size.to_f64() * lacks.to_f64() / own.to_f64() / std.f64.max(speed, 1.0) / 1000.0 } }
+            if learned(mut db, "fetch/$client/$name")? is .Some(speed) { e.fetching = fetches / std.f64.max(speed, 1.0) / 1000.0 }
+        }
+        e.compiling = kiln.estimate.compiling_seconds(crates, free, pace_of(mut db, name, now)?)
+        m.wait_seconds = e.waiting
+        m.finish_seconds = e.waiting + e.sending + e.compiling + e.fetching
+        out.push(e)
+    }
+    out
+}
+
+fn picked(c: kiln.choose.Choice) -> str { match c { .On(name) => name.clone(), .Here(_) => "", .Nowhere(_) => "" } }
+
+fn note_run(mut db: bsqlite.Database, build: i64, c: Chosen, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(r) = c.run else { return }
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO runs(build, at, machine, command, fresh, worker, least_busy, machines, took) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '')"
+        [n(build), n(now), t(r.machine), t(r.command), n(if r.fresh { 1 } else { 0 }), t(r.worker), t(r.least_busy), t(std.json.encode(r.machines))]
+    )?
+}
+
+/// Takes a client's report of a finished build. The build stays until its worker reported it as well.
+pub fn done(mut db: bsqlite.Database, m: Machine, ask: i64, took: kiln.wire.Took, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let rows = db.query_params("SELECT b.id, b.worker, b.ask FROM asks a JOIN builds b ON b.id = a.build WHERE a.id = ?1 AND a.machine = ?2", [n(ask), t(m.name)])?
+    if !rows.is_empty() {
+        let link = "${m.name}/${text_at(rows, 0, 1)}"
+        // Small transfers show the way there and back, not the speed.
+        if took.sent_bytes >= 1_000_000 && took.sending_ms > 0 { learn(mut db, "send/$link", learned(mut db, "send/$link")?, took.sent_bytes.to_f64() / took.sending_ms.to_f64(), now)? }
+        if took.fetched_bytes >= 1_000_000 && took.fetching_ms > 0 { learn(mut db, "fetch/$link", learned(mut db, "fetch/$link")?, took.fetched_bytes.to_f64() / took.fetching_ms.to_f64(), now)? }
+        let wants = try { std.json.decode<kiln.wire.Ask>(text_at(rows, 0, 2))? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
+        let result = "result/${m.name}/${wants.worktree} ${wants.target} ${wants.command}"
+        learn(mut db, result, learned(mut db, result)?, took.fetched_bytes.to_f64(), now)?
+        let _ = db.exec_params("UPDATE runs SET took = ?2 WHERE build = ?1 AND machine = ?3", [n(int_at(rows, 0, 0)), t(std.json.encode(took)), t(m.name)])?
+    }
+}
+
+pub fn log(mut db: bsqlite.Database, now: i64) -> kiln.wire.Log needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let out = kiln.wire.Log { runs: [] }
+    let rows = db.query("SELECT at, machine, command, fresh, worker, least_busy, machines, took FROM runs ORDER BY build")?
+    for i in 0..rows.len() {
+        let machines = try { std.json.decode<Vec<kiln.wire.Expected>>(text_at(rows, i, 6))? } catch { _ => fail Refusal { status: 500, why: "Stored scheduling log entry is corrupted" } }
+        let took = text_at(rows, i, 7)
+        out.runs.push(kiln.wire.Run {
+            seconds_ago: seconds_since(int_at(rows, i, 0), now)
+            machine: text_at(rows, i, 1)
+            command: text_at(rows, i, 2)
+            fresh: int_at(rows, i, 3) == 1
+            worker: text_at(rows, i, 4)
+            least_busy: text_at(rows, i, 5)
+            machines
+            took: if took.is_empty() { .None } else { (try std.json.decode<kiln.wire.Took>(took)).ok() }
+        })
+    }
+    out
+}
