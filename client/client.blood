@@ -331,6 +331,12 @@ struct Built {
     out: Output
 }
 
+/// GitHub Actions OIDC variables stripped before falling back to local Cargo so untrusted
+/// `build.rs` scripts or proc macros cannot mint OIDC tokens for this workflow job.
+fn oidc_env_vars() -> Vec<str> {
+    ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]
+}
+
 /// Runs a cargo command through kiln, and through the local `cargo` when kiln cannot.
 pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { kiln.machine.Native, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } {
     let (early_quiet, early_color) = kiln.cargo.display_options(args)
@@ -365,7 +371,7 @@ pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { ki
                 for a in b.command.choices { words.push(a.clone()) }
                 if !b.command.program.is_empty() { words.push("--") }
                 for a in b.command.program { words.push(a.clone()) }
-                kiln.machine.become(words)
+                kiln.machine.become_without_env(words, oidc_env_vars())
             }
         }
     } catch {
@@ -378,7 +384,7 @@ pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { ki
             early_out.kiln_local(why)
             let words: Vec<str> = [cargo.clone()]
             for a in args { words.push(a.clone()) }
-            kiln.machine.become(words)
+            kiln.machine.become_without_env(words, oidc_env_vars())
         }
     }
 }

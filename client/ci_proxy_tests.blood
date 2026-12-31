@@ -20,3 +20,31 @@ test "parse_ci_wait_ms uses default 60s and clamps valid overrides" {
     assert parse_ci_wait_ms("15") == 15_000
     assert parse_ci_wait_ms("9999") == 300_000
 }
+
+test "is_allowed_ci_proxy_url requires https except for explicit loopback hosts" {
+    assert is_allowed_ci_proxy_url("https://ci.example.com")
+    assert is_allowed_ci_proxy_url("https://ci.example.com:8443/prefix")
+    assert is_allowed_ci_proxy_url("http://127.0.0.1")
+    assert is_allowed_ci_proxy_url("http://127.0.0.1:8080")
+    assert is_allowed_ci_proxy_url("http://127.0.0.1:8080/sub")
+    assert is_allowed_ci_proxy_url("http://[::1]")
+    assert is_allowed_ci_proxy_url("http://[::1]:8080")
+    assert is_allowed_ci_proxy_url("http://localhost")
+    assert is_allowed_ci_proxy_url("http://localhost:8080")
+    assert is_allowed_ci_proxy_url("http://LOCALHOST:8080")
+
+    assert !is_allowed_ci_proxy_url("")
+    assert !is_allowed_ci_proxy_url("http://ci.example.com")
+    assert !is_allowed_ci_proxy_url("http://100.64.0.10:8080")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.2:8080")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.1.evil.test:8080")
+    assert !is_allowed_ci_proxy_url("http://localhost.evil.test:8080")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.1@evil.test:8080")
+    assert !is_allowed_ci_proxy_url("http://localhost@evil.test:8080")
+    assert !is_allowed_ci_proxy_url("http://[::1]@evil.test:8080")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.1:0")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.1:70000")
+    assert !is_allowed_ci_proxy_url("http://127.0.0.1:08080")
+    assert !is_allowed_ci_proxy_url("ftp://127.0.0.1:8080")
+    assert !is_allowed_ci_proxy_url("https://")
+}

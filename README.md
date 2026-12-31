@@ -530,9 +530,9 @@ If your team builds commits on kiln workers before or after pushing, CI jobs can
    }
    ```
 
-   Pass `--worker-url NAME=http://host:port` (repeatable, or comma-separated `KILN_CI_PROXY_WORKER_URLS`) when the proxy reaches workers through container/service hostnames instead of their advertised private IPs.
+   Pass `--worker-url NAME=http://host:port` (repeatable, or comma-separated `KILN_CI_PROXY_WORKER_URLS`) when the proxy reaches workers through container/service hostnames instead of their advertised private IPs; when set, `--worker-url` acts as a strict allowlist and any unmapped worker name is refused with HTTP 502. You can also restrict tokens to specific workflows or events with `--github-workflow-ref` (`KILN_CI_PROXY_GITHUB_WORKFLOW_REFS`) and `--github-event` (`KILN_CI_PROXY_GITHUB_EVENTS`).
 
-3. **Enable CI pickup in a GitHub Actions job** by granting `id-token: write` to that job, installing `kiln` and its `cargo` wrapper ahead of Cargo in `PATH`, and setting `KILN_CI_PROXY`:
+3. **Pin worker signing keys and enable CI pickup in a GitHub Actions job** by reading each worker's 64-hex Ed25519 public key from its startup log or `kiln status --verbose` (`Signing key:`), granting `id-token: write` to that job, installing `kiln` and its `cargo` wrapper ahead of Cargo in `PATH`, and setting `KILN_CI_PROXY` (HTTPS required except on loopback) and `KILN_CI_VERIFY_KEYS`:
 
    ```yaml
    permissions:
@@ -540,11 +540,10 @@ If your team builds commits on kiln workers before or after pushing, CI jobs can
      id-token: write
    env:
      KILN_CI_PROXY: https://ci-cache.example.com
+     KILN_CI_VERIFY_KEYS: <worker1-signing-key>,<worker2-signing-key>
    ```
 
-   The wrapper computes the build key locally, never uploads source files or build requests, waits up to 60 s (`KILN_CI_PROXY_WAIT_SECONDS`) if a worker is already compiling that key, and falls back to normal local Cargo in one line whenever the proxy returns `none`, is unreachable, or fails. Set `KILN=local` in public release workflows so releases always compile directly in CI.
-
-   A job checks that each file arrives as the result describes it, but the result itself is not signed yet. Whoever controls the proxy, or the HTTPS endpoint in front of it, can hand the job a different program. Use CI pickup only where you trust both.
+   Each worker signs finished results with its persistent Ed25519 key (`$KILN_HOME/signing.key`, mode `0600`), and `kiln ci-proxy` passes the signature through unchanged without holding any signing key. The wrapper computes the build key locally, verifies the worker's Ed25519 signature over `(image, key, target, SHA-256(unsigned Result JSON))` against `KILN_CI_VERIFY_KEYS` before fetching any pieces, never uploads source files or build requests, waits up to 60 s (`KILN_CI_PROXY_WAIT_SECONDS`) if a worker is already compiling that key, and fails closed to local Cargo (stripping `ACTIONS_ID_TOKEN_REQUEST_*` from child Cargo processes) whenever `KILN_CI_VERIFY_KEYS` is unset, a signature is missing/unpinned/invalid, or the proxy returns `none` or fails. Set `KILN=local` in public release workflows so releases always compile directly in CI.
 
 ## Inspect, update, roll back, and remove
 

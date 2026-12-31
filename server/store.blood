@@ -822,6 +822,7 @@ pub fn beat(mut db: bsqlite.Database, m: Machine, b: kiln.wire.Beat, now: i64) -
         ended: []
         dropped: []
         tunnel: b.tunnel
+        signing_key: if kiln.wire.is_sum(b.signing_key) { b.signing_key.clone() } else { "" }
     }
     let _ = db.exec_params(
         "INSERT INTO workers(name, beat, beat_at) VALUES(?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET beat = excluded.beat, beat_at = excluded.beat_at"

@@ -348,6 +348,9 @@ fn render_workers_verbose(s: kiln.wire.Status, views: Vec<WorkerView>, o: Option
         out.push("    Image: ${safe_text(w.beat.image)}\n")
         out.push("    Rust: $rust_line · Targets: $targets\n")
         out.push("    Path: ${v.path_text}\n")
+        if !w.beat.signing_key.is_empty() {
+            out.push("    Signing key: ${safe_text(w.beat.signing_key)}\n")
+        }
         for u in s.unreached {
             if u.worker == w.name {
                 out.push("    ${format_unreached_line(u, o)}\n")

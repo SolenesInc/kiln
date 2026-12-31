@@ -85,6 +85,10 @@ pub struct Result {
     pub programs: Vec<Program>
     /// Target triple this result was compiled for, or "" for older results on disk.
     pub target: str = ""
+    /// 64-hex Ed25519 public key of the worker that built and signed this result, or "".
+    pub signer: str = ""
+    /// 128-hex Ed25519 signature over `kiln.sign.result_signing_payload`, or "".
+    pub signature: str = ""
 }
 
 // Between a machine and the server.
@@ -253,6 +257,7 @@ pub struct Found {
 pub struct CiResult {
     pub state: str
     pub worker: str = ""
+    pub image: str = ""
     pub result: Option<Result> = .None
 }
 
@@ -334,6 +339,8 @@ pub struct Beat {
     pub results: Option<Vec<Address>> = .None
     /// Whether this worker's tunnel helper (`kiln-net serve`) is currently connected to the relay.
     pub tunnel: bool = false
+    /// 64-hex Ed25519 public key used by this worker to sign finished build results, or "".
+    pub signing_key: str = ""
 }
 
 /// A running build the server asks a worker to stop. `preempt` is true when displaced by a
@@ -896,6 +903,12 @@ pub fn pieces_of(r: Result) -> Vec<str> {
 
 /// Checks a parsed result before the client writes any of it.
 pub fn validate_result(r: Result) fails { Refused } {
+    if !r.signer.is_empty() && !is_sum(r.signer) {
+        fail Refused { why: "Build result has an invalid signer key" }
+    }
+    if !r.signature.is_empty() && (r.signature.len() != 128 || !std.enc.is_lower_hex(r.signature)) {
+        fail Refused { why: "Build result has an invalid signature" }
+    }
     for p in r.output { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
     for p in r.messages { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
     for p in r.programs {

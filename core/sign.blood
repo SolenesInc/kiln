@@ -1,0 +1,160 @@
+namespace kiln.sign
+
+/// Why result signing, key loading, or CI result verification failed.
+@derive(Eq, Show)
+pub struct SignError { pub why: str }
+
+/// Worker's persistent Ed25519 signing keypair.
+/// Intentionally does not derive `Show` so the secret seed is never formatted into logs.
+@derive(Eq)
+pub struct SigningKey {
+    priv seed: [u8; 32]
+    /// 64-character lowercase hex public key pinned by CI clients via `KILN_CI_VERIFY_KEYS`.
+    pub public_key: str
+}
+
+/// Derives a `SigningKey` from its 32-byte Ed25519 seed.
+pub fn SigningKey.from_seed(seed: [u8; 32]) -> SigningKey {
+    let pub_bytes = std.crypto.ed25519_public(seed)
+    SigningKey { seed, public_key: std.enc.hex_32(pub_bytes) }
+}
+
+fn decode_32(hex: str) -> [u8; 32] fails { SignError } {
+    if !kiln.wire.is_sum(hex) {
+        fail SignError { why: "expected 64 lowercase hex characters" }
+    }
+    let out: [u8; 32] = [0; 32]
+    let n = try { std.enc.hex_decode(hex, mut out)? } catch {
+        _ => fail SignError { why: "malformed hex bytes" }
+    }
+    if n != 32 { fail SignError { why: "expected 32 decoded bytes" } }
+    out
+}
+
+fn decode_64(hex: str) -> [u8; 64] fails { SignError } {
+    if hex.len() != 128 || !std.enc.is_lower_hex(hex) {
+        fail SignError { why: "expected 128 lowercase hex characters" }
+    }
+    let out: [u8; 64] = [0; 64]
+    let n = try { std.enc.hex_decode(hex, mut out)? } catch {
+        _ => fail SignError { why: "malformed hex bytes" }
+    }
+    if n != 64 { fail SignError { why: "expected 64 decoded bytes" } }
+    out
+}
+
+fn read_signing_key(path: str) -> SigningKey needs { std.sys.Fs } fails { SignError, std.sys.IoError } {
+    let raw = try { std.sys.Fs.read_text(path)?.trim() } catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        std.Malformed { .. } => fail SignError { why: "worker signing key in $path is not valid UTF-8" }
+    }
+    let seed = try { decode_32(raw)? } catch {
+        SignError { .. } => fail SignError { why: "worker signing key in $path is invalid (expected 64 lowercase hex characters)" }
+    }
+    SigningKey.from_seed(seed)
+}
+
+/// Loads an existing Ed25519 signing seed from `path`, or atomically creates a new one (mode 0600)
+/// via a locked temp file + rename without ever overwriting an existing key or leaving a partial file.
+pub fn SigningKey.load_or_create(path: str) -> SigningKey needs { std.sys.Fs, std.sys.Random } fails { SignError, std.sys.IoError, std.os.Errno } {
+    if std.sys.Fs.exists(path)? {
+        return read_signing_key(path)?
+    }
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let lock_path = "$path.lock"
+    let lock = std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(path)? {
+        return read_signing_key(path)?
+    }
+    let seed = std.crypto.ed25519_keygen()?
+    let hex = std.enc.hex_32(seed)
+    let tmp_path = "$path.tmp"
+    if std.sys.Fs.exists(tmp_path)? {
+        std.sys.Fs.remove(tmp_path)?
+    }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(hex))?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail e
+        }
+    }
+    std.sys.Fs.rename(tmp_path, path)?
+    SigningKey.from_seed(seed)
+}
+
+/// Canonical fixed-size payload signed by a worker and verified by CI clients:
+/// `"kiln-result-v1\n<image>\n<key>\n<target>\n<sha256(canonical_unsigned_result_json)>"`.
+/// Hashing the canonical unsigned `Result` JSON keeps the signed message fixed-size even for
+/// results referencing thousands of pieces.
+pub fn result_signing_payload(image: str, key: str, target: str, result: kiln.wire.Result) -> str {
+    let unsigned = result.clone()
+    unsigned.signer = ""
+    unsigned.signature = ""
+    let result_sha256 = kiln.wire.sum(std.bytes.of_str(std.json.encode(unsigned)))
+    "kiln-result-v1\n$image\n$key\n$target\n$result_sha256"
+}
+
+/// Signs `result` for `(image, key, result.target)` using `sk` and returns the signed copy with
+/// `signer` (64-hex public key) and `signature` (128-hex Ed25519 signature) populated.
+pub fn SigningKey.sign_result(sk: SigningKey, image: str, key: str, result: kiln.wire.Result) -> kiln.wire.Result {
+    let payload = result_signing_payload(image, key, result.target, result)
+    let sig = std.crypto.ed25519_sign_bytes(sk.seed, std.bytes.of_str(payload))
+    let signed = result.clone()
+    signed.signer = sk.public_key.clone()
+    signed.signature = std.enc.hex_str(sig)
+    signed
+}
+
+/// Parses comma-separated 64-character lowercase hex Ed25519 public keys from `KILN_CI_VERIFY_KEYS`.
+/// Fails closed if any non-empty entry is not a valid 64-hex key.
+pub fn parse_verify_keys(raw: str) -> Vec<str> fails { SignError } {
+    let out: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return out }
+    for part in trimmed.split(",") {
+        let k = part.trim()
+        if k.is_empty() { continue }
+        if !kiln.wire.is_sum(k) {
+            fail SignError { why: "KILN_CI_VERIFY_KEYS contains an invalid Ed25519 public key (expected 64 lowercase hex characters)" }
+        }
+        if !out.contains(k) { out.push(k) }
+    }
+    out
+}
+
+/// Verifies that `result` carries a valid Ed25519 signature from a key in `pinned_keys` covering
+/// `(image, key, target, SHA-256(canonical unsigned Result JSON))`. Fails closed on any missing,
+/// unpinned, mismatched, or invalid signature.
+pub fn verify_result(image: str, key: str, target: str, result: kiln.wire.Result, pinned_keys: Vec<str>) fails { SignError } {
+    if pinned_keys.is_empty() {
+        fail SignError { why: "no pinned worker signing keys configured (set KILN_CI_VERIFY_KEYS)" }
+    }
+    if !kiln.wire.is_name(image) || !kiln.wire.is_sum(key) || !kiln.wire.is_target(target) {
+        fail SignError { why: "invalid build image, key, or target" }
+    }
+    if result.target != target {
+        fail SignError { why: "build result target '${result.target}' does not match expected target '$target'" }
+    }
+    if result.signer.is_empty() || result.signature.is_empty() {
+        fail SignError { why: "build result is not signed" }
+    }
+    if !kiln.wire.is_sum(result.signer) {
+        fail SignError { why: "build result has a malformed signer public key" }
+    }
+    if !pinned_keys.contains(result.signer) {
+        fail SignError { why: "build result signer is not in KILN_CI_VERIFY_KEYS" }
+    }
+    let pub_bytes = decode_32(result.signer)?
+    let sig_bytes = decode_64(result.signature)?
+    let payload = result_signing_payload(image, key, target, result)
+    if std.crypto.ed25519_verify_bytes(pub_bytes, std.bytes.of_str(payload), sig_bytes) != .Valid {
+        fail SignError { why: "build result signature verification failed" }
+    }
+}

@@ -287,10 +287,16 @@ Options:
   --audience URL        Expected JWT aud claim, this proxy's own URL (or KILN_CI_PROXY_AUDIENCE)
   --github-repo-id ID   Allowed numeric GitHub repository_id, repeatable
                         (or comma-separated KILN_CI_PROXY_GITHUB_REPO_IDS)
+  --github-workflow-ref REF
+                        Optional exact allowlist for JWT job_workflow_ref, repeatable
+                        (or comma-separated KILN_CI_PROXY_GITHUB_WORKFLOW_REFS)
+  --github-event EVENT  Optional exact allowlist for JWT event_name, repeatable
+                        (or comma-separated KILN_CI_PROXY_GITHUB_EVENTS)
   --reader-key-file F   Read the 64-hex reader bearer key from file F
                         (or KILN_READER_KEY / KILN_READER_KEY_FILE / KILN_HOME/key)
-  --worker-url N=URL    Optional per-worker URL override for proxied networks, repeatable
-                        (or comma-separated KILN_CI_PROXY_WORKER_URLS)
+  --worker-url N=URL    Optional per-worker URL allowlist for proxied networks, repeatable
+                        (or comma-separated KILN_CI_PROXY_WORKER_URLS); when set, any
+                        unmapped worker name is refused with HTTP 502
   --jwks-url URL        OIDC JWKS endpoint (default: GitHub Actions JWKS, or KILN_CI_PROXY_JWKS_URL)
   --issuer URL          Expected JWT iss claim (default: GitHub Actions issuer, or KILN_CI_PROXY_ISSUER)
   --max-conns N         Maximum concurrent open connections (default: 64)

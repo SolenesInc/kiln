@@ -43,11 +43,13 @@ test "help routing handles root and nested commands before side effects" {
     }
     assert parse_command(argv("ci-proxy --help"))? == .Help(.CiProxy)
     assert parse_command(argv("help ci-proxy"))? == .Help(.CiProxy)
-    assert parse_command(argv("ci-proxy --listen 127.0.0.1:8080 --server http://127.0.0.1:8081 --audience https://ci.example.com --github-repo-id 12345 --github-repo-id 67890 --worker-url box=http://box:4380 --max-conns 32"))? == .CiProxy(CiProxyArgs {
+    assert parse_command(argv("ci-proxy --listen 127.0.0.1:8080 --server http://127.0.0.1:8081 --audience https://ci.example.com --github-repo-id 12345 --github-repo-id 67890 --github-workflow-ref org/repo/.github/workflows/ci.yml@refs/heads/main --github-event push --worker-url box=http://box:4380 --max-conns 32"))? == .CiProxy(CiProxyArgs {
         listen: "127.0.0.1:8080"
         server: "http://127.0.0.1:8081"
         audience: "https://ci.example.com"
         github_repo_ids: ["12345", "67890"]
+        github_workflow_refs: ["org/repo/.github/workflows/ci.yml@refs/heads/main"]
+        github_events: ["push"]
         worker_urls: ["box=http://box:4380"]
         max_conns: .Some(32)
     })

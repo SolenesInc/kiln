@@ -12,6 +12,9 @@ pub const MAX_JWKS_BYTES: u64 = 256_000
 pub const MAX_JWKS_KEYS: u64 = 64
 /// Refresh JWKS from the issuer every hour during normal operation.
 pub const JWKS_TTL_MS: i64 = 3_600_000
+/// Hard 24-hour cap on stale JWKS keys when the issuer endpoint is unreachable: survives a
+/// multi-hour outage while refusing indefinitely-stale keys if refreshes keep failing.
+pub const JWKS_MAX_STALE_MS: i64 = 86_400_000
 /// Minimum interval between JWKS fetches triggered by an unknown `kid`, preventing outbound
 /// request amplification from forged tokens carrying random key IDs.
 pub const JWKS_MIN_REFRESH_MS: i64 = 60_000
@@ -34,6 +37,10 @@ pub struct OidcPolicy {
     pub issuer: str
     pub audience: str
     pub allowed_repo_ids: Vec<str>
+    /// Optional exact allowlist of `job_workflow_ref` claims; empty allows any workflow.
+    pub allowed_workflow_refs: Vec<str> = []
+    /// Optional exact allowlist of `event_name` claims; empty allows any event.
+    pub allowed_events: Vec<str> = []
 }
 
 /// Why an OIDC token was refused.
@@ -65,6 +72,8 @@ struct JwkSet {
 @derive(std.Json)
 struct GithubClaims {
     repository_id: str = ""
+    job_workflow_ref: str = ""
+    event_name: str = ""
 }
 
 /// Parses a JWKS document and keeps only valid RS256 RSA signing keys (`tls.rsa_key_ok`).
@@ -154,6 +163,22 @@ pub fn verify_token_with_key(token: str, key: RsaKey, policy: OidcPolicy, now_se
     if !policy.allowed_repo_ids.contains(claims.repository_id) {
         fail .ForbiddenRepo("repository_id is not allowed")
     }
+    if !policy.allowed_workflow_refs.is_empty() {
+        if claims.job_workflow_ref.is_empty() {
+            fail .ForbiddenRepo("token is missing job_workflow_ref")
+        }
+        if !policy.allowed_workflow_refs.contains(claims.job_workflow_ref) {
+            fail .ForbiddenRepo("job_workflow_ref is not allowed")
+        }
+    }
+    if !policy.allowed_events.is_empty() {
+        if claims.event_name.is_empty() {
+            fail .ForbiddenRepo("token is missing event_name")
+        }
+        if !policy.allowed_events.contains(claims.event_name) {
+            fail .ForbiddenRepo("event_name is not allowed")
+        }
+    }
     claims.repository_id
 }
 
@@ -184,35 +209,71 @@ pub fn JwksCache.new(jwks_url: str) -> JwksCache {
     }
 }
 
+/// Returns a cached key if the last successful JWKS refresh is still within `JWKS_MAX_STALE_MS`
+/// (24 h), refusing keys older than 24 h even when the issuer endpoint is unreachable.
+fn lookup_stale_key(c: JwksCache, kid: str, now_ms: i64) -> Option<RsaKey> {
+    if c.fetched_at_ms <= 0 || now_ms < c.fetched_at_ms || now_ms - c.fetched_at_ms > JWKS_MAX_STALE_MS {
+        return .None
+    }
+    c.keys.lookup(kid)
+}
+
+/// Whether the cache is allowed to initiate an outbound JWKS refresh at `now_ms` (rate-limited
+/// by `JWKS_MIN_REFRESH_MS`, while recovering cleanly if the wall clock steps backward).
+fn can_attempt_refresh(c: JwksCache, now_ms: i64) -> bool {
+    c.last_attempt_ms == 0 || now_ms < c.last_attempt_ms || now_ms - c.last_attempt_ms >= JWKS_MIN_REFRESH_MS
+}
+
 /// Resolves `kid` from the in-memory cache, refreshing from `jwks_url` when empty, expired
-/// (`JWKS_TTL_MS`), or missing `kid` (rate-limited by `JWKS_MIN_REFRESH_MS`).
-pub fn resolve_key(cache: std.sync.Shared<std.sync.Mutex<JwksCache>>, kid: str, now_ms: i64) -> Option<RsaKey> needs { http.Client } {
-    let (cached, url, should_fetch): (Option<RsaKey>, str, bool) = std.sync.Shared.with_mutex(cache, { mut c =>
-        let expired = c.fetched_at_ms == 0 || now_ms - c.fetched_at_ms >= JWKS_TTL_MS
+/// (`JWKS_TTL_MS`), or missing `kid` (rate-limited by `JWKS_MIN_REFRESH_MS`). Concurrent cache
+/// misses serialize on `refresh_lock` so cold-start and key-rotation bursts share one fetch
+/// instead of returning spurious 401s. Never trusts keys older than `JWKS_MAX_STALE_MS` (24 h).
+pub fn resolve_key(
+    cache: std.sync.Shared<std.sync.Mutex<JwksCache>>
+    refresh_lock: std.sync.Shared<std.sync.Mutex<u8>>
+    kid: str
+    now_ms: i64
+) -> Option<RsaKey> needs { http.Client } {
+    // Fast path: fresh cached key hit without taking the refresh lock.
+    let fast: Option<RsaKey> = std.sync.Shared.with_mutex(cache, { mut c =>
+        let expired = c.fetched_at_ms == 0 || now_ms < c.fetched_at_ms || now_ms - c.fetched_at_ms >= JWKS_TTL_MS
         if !expired {
-            if c.keys.lookup(kid) is .Some(k) {
-                return (Option.Some(k), "", false)
-            }
-        }
-        let can_try = c.last_attempt_ms == 0 || now_ms - c.last_attempt_ms >= JWKS_MIN_REFRESH_MS
-        let fallback = c.keys.lookup(kid)
-        if can_try {
-            c.last_attempt_ms = now_ms
-            (fallback, c.jwks_url.clone(), true)
+            c.keys.lookup(kid)
         } else {
-            (fallback, "", false)
+            Option.None
         }
     })
-    if !should_fetch { return cached }
-    let body = try { kiln.remote.get_public_bytes(url, MAX_JWKS_BYTES, JWKS_TIMEOUT)? } catch {
-        kiln.remote.Failed { .. } => return cached
-    }
-    let parsed = try { parse_jwks(body)? } catch {
-        JwksError { .. } => return cached
-    }
-    std.sync.Shared.with_mutex(cache, { mut c =>
-        c.keys = parsed
-        c.fetched_at_ms = now_ms
-        c.keys.lookup(kid)
+    if fast is .Some(k) { return .Some(k) }
+
+    // Slow path: serialize concurrent refreshes (cold start / key rotation / expiry) so waiting
+    // workers re-check the freshly populated cache instead of failing immediately with 401.
+    std.sync.Shared.with_mutex(refresh_lock, { mut _guard =>
+        let (cached, url, should_fetch): (Option<RsaKey>, str, bool) = std.sync.Shared.with_mutex(cache, { mut c =>
+            let expired = c.fetched_at_ms == 0 || now_ms < c.fetched_at_ms || now_ms - c.fetched_at_ms >= JWKS_TTL_MS
+            if !expired {
+                if c.keys.lookup(kid) is .Some(k) {
+                    return (Option.Some(k), "", false)
+                }
+            }
+            let fallback = lookup_stale_key(c, kid, now_ms)
+            if can_attempt_refresh(c, now_ms) {
+                c.last_attempt_ms = now_ms
+                (fallback, c.jwks_url.clone(), true)
+            } else {
+                (fallback, "", false)
+            }
+        })
+        if !should_fetch { return cached }
+        let body = try { kiln.remote.get_public_bytes(url, MAX_JWKS_BYTES, JWKS_TIMEOUT)? } catch {
+            kiln.remote.Failed { .. } => return cached
+        }
+        let parsed = try { parse_jwks(body)? } catch {
+            JwksError { .. } => return cached
+        }
+        std.sync.Shared.with_mutex(cache, { mut c =>
+            c.keys = parsed
+            c.fetched_at_ms = now_ms
+            c.keys.lookup(kid)
+        })
     })
 }

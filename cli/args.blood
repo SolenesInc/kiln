@@ -63,6 +63,8 @@ pub struct CiProxyArgs {
     pub jwks_url: str = ""
     pub reader_key_file: str = ""
     pub github_repo_ids: Vec<str> = []
+    pub github_workflow_refs: Vec<str> = []
+    pub github_events: Vec<str> = []
     pub worker_urls: Vec<str> = []
     pub max_conns: Option<u64> = .None
 }
@@ -388,7 +390,7 @@ fn parse_server(args: Vec<str>) -> Command fails { Usage } {
 
 fn parse_ci_proxy(args: Vec<str>) -> Command fails { Usage } {
     if has_help_before_dash(args, 1) { return .Help(.CiProxy) }
-    let hint = "Usage: kiln ci-proxy [--listen ADDR:PORT] --server URL --audience URL --github-repo-id ID [--reader-key-file PATH] [--worker-url NAME=URL] [--jwks-url URL] [--issuer URL] [--max-conns N]"
+    let hint = "Usage: kiln ci-proxy [--listen ADDR:PORT] --server URL --audience URL --github-repo-id ID [--github-workflow-ref REF] [--github-event EVENT] [--reader-key-file PATH] [--worker-url NAME=URL] [--jwks-url URL] [--issuer URL] [--max-conns N]"
     let out = CiProxyArgs {}
     let i: u64 = 1
     while i < args.len() {
@@ -401,6 +403,8 @@ fn parse_ci_proxy(args: Vec<str>) -> Command fails { Usage } {
             "--jwks-url" => out.jwks_url = take_value(args, mut i, "--jwks-url", inline, hint)?
             "--reader-key-file" => out.reader_key_file = take_value(args, mut i, "--reader-key-file", inline, hint)?
             "--github-repo-id" => out.github_repo_ids.push(take_value(args, mut i, "--github-repo-id", inline, hint)?)
+            "--github-workflow-ref" => out.github_workflow_refs.push(take_value(args, mut i, "--github-workflow-ref", inline, hint)?)
+            "--github-event" => out.github_events.push(take_value(args, mut i, "--github-event", inline, hint)?)
             "--worker-url" => out.worker_urls.push(take_value(args, mut i, "--worker-url", inline, hint)?)
             "--max-conns" => {
                 let raw = take_value(args, mut i, "--max-conns", inline, hint)?

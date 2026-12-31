@@ -24,6 +24,7 @@ const MBX_ACTION_BATCH: u32 = 11
 const MBX_BLOB: u32 = 12
 const MBX_BLOB_PACK: u32 = 13
 
+@derive(Eq, Show)
 pub struct Refusal { pub status: u16, pub why: str }
 
 struct Job {
@@ -42,7 +43,15 @@ struct Job {
     stop_why: Option<(bool, str)> = .None
 }
 
-struct Permit { grant: kiln.wire.Grant, used_at: i64 }
+struct Permit {
+    grant: kiln.wire.Grant
+    used_at: i64
+    /// Fixed absolute expiry for read-only (`may_build == false`) grants so repeated use
+    /// cannot renew a revoked reader ticket past `KEEP_MS`.
+    expires_at: i64
+    /// Lazily cached piece checksums of `grant.address` for `may_build == false` grants.
+    allowed_pieces: Option<Set<str>> = .None
+}
 
 /// What the worker's threads share: the one that answers clients, the tasks running builds, and the one that
 /// looks at the machine and reports to the server.
@@ -97,25 +106,48 @@ fn is_left(j: Job, now: i64) -> bool {
     left
 }
 
-/// Asks the server what a ticket permits, once for each ticket.
+/// Looks up a cached ticket permit. Read-only (`may_build == false`) permits expire at a fixed
+/// absolute timestamp (`expires_at`) and never slide on use; build permits slide `used_at`.
+fn lookup_cached_permit(mut s: State, name: str, route_id: u32, now: i64) -> Option<kiln.wire.Grant> {
+    let .Some(p) = s.permits.lookup(name) else { return .None }
+    if !p.grant.may_build {
+        if now >= p.expires_at {
+            let _ = s.permits.remove(name)
+            return .None
+        }
+        // A regular client whose `held` result vanished may be reassigned `yours` on this worker
+        // with the same ticket; pure reader tickets (`build == 0`) never start builds.
+        if p.grant.build != 0 && route_id == OPEN {
+            return .None
+        }
+        return .Some(p.grant.clone())
+    }
+    if now > p.used_at + KEEP_MS {
+        let _ = s.permits.remove(name)
+        return .None
+    }
+    let recheck = route_id == OPEN && match s.jobs.lookup(p.grant.build) {
+        .Some(j) => j.state == "moved"
+        .None => false
+    }
+    if recheck { return .None }
+    s.permits.insert(name.clone(), Permit {
+        grant: p.grant.clone()
+        used_at: now
+        expires_at: now + KEEP_MS
+        allowed_pieces: p.allowed_pieces.clone()
+    })
+    let _ = s.jobs.modify(p.grant.build, { mut j => if j.clients.contains(name) { j.clients.insert(name.clone(), now) } })
+    .Some(p.grant.clone())
+}
+
+/// Asks the server what a ticket permits, once for each ticket (until it expires).
 fn permit(state: std.sync.Shared<std.sync.Mutex<State>>, server: Server, req: http.Request) -> (str, kiln.wire.Grant) needs { http.Client, std.sys.Clock } fails { Refusal } {
     let ticket = req.bearer() ?? ""
     let name = kiln.wire.sum(std.bytes.of_str(ticket))
     let now = now_ms()
     let known = std.sync.Shared.with_mutex(state, { mut s =>
-        let grant: Option<kiln.wire.Grant> = .None
-        if s.permits.lookup(name) is .Some(p) {
-            let recheck = req.route_id() == OPEN && match s.jobs.lookup(p.grant.build) {
-                .Some(j) => j.state == "moved"
-                .None => false
-            }
-            if !recheck {
-                grant = .Some(p.grant.clone())
-                s.permits.insert(name.clone(), Permit { grant: p.grant.clone(), used_at: now })
-                let _ = s.jobs.modify(p.grant.build, { mut j => if j.clients.contains(name) { j.clients.insert(name.clone(), now) } })
-            }
-        }
-        grant
+        lookup_cached_permit(mut s, name, req.route_id(), now)
     })
     if known is .Some(g) { return (name, g) }
     let grant = try { kiln.remote.post<kiln.wire.Grant, kiln.wire.Ticket>("${server.url}/v1/worker/ticket", server.key, kiln.wire.Ticket { ticket })? } catch {
@@ -125,7 +157,9 @@ fn permit(state: std.sync.Shared<std.sync.Mutex<State>>, server: Server, req: ht
         fail Refusal { status: 503, why: "server returned a malformed build grant" }
     }
     let kept = grant.clone()
-    std.sync.Shared.with_mutex(state, { mut s => s.permits.insert(name.clone(), Permit { grant: kept.clone(), used_at: now }) })
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.permits.insert(name.clone(), Permit { grant: kept.clone(), used_at: now, expires_at: now + KEEP_MS })
+    })
     (name, grant)
 }
 
@@ -270,12 +304,46 @@ fn progress(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, g: kiln.wir
     }
 }
 
-fn fetch_pieces(s: Setup, g: kiln.wire.Grant, body: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Refusal, kiln.wire.Refused } {
+/// Resolves the set of piece checksums belonging to `g.address`, caching it on the permit so
+/// multi-batch fetches for a read-only (`may_build == false`) ticket only parse the result once.
+fn reader_allowed_pieces(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, client: str, g: kiln.wire.Grant) -> Set<str> needs { std.sys.Fs } fails { Refusal } {
+    let cached: Option<Set<str>> = std.sync.Shared.with_mutex(state, { mut st =>
+        match st.permits.lookup(client) {
+            .Some(p) => p.allowed_pieces.clone()
+            .None => Option.None
+        }
+    })
+    if cached is .Some(set) { return set }
+    let .Some(raw) = read_result(s, g.address) else {
+        fail Refusal { status: 404, why: "cached result is no longer on the worker" }
+    }
+    let parsed = try { kiln.wire.parse_result(raw)? } catch {
+        _ => fail Refusal { status: 404, why: "cached result is no longer on the worker" }
+    }
+    let allowed: Set<str> = Set.new()
+    for p in kiln.wire.pieces_of(parsed) { let _ = allowed.insert(p.clone()) }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let _ = st.permits.modify(client, { mut p => p.allowed_pieces = .Some(allowed.clone()) })
+    })
+    allowed
+}
+
+fn fetch_pieces(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, client: str, g: kiln.wire.Grant, body: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Refusal, kiln.wire.Refused } {
     let wants = try { std.json.decode_bytes<kiln.wire.Missing>(body)? } catch { _ => fail Refusal { status: 400, why: "malformed piece fetch request" } }
+    for p in wants.pieces {
+        if !kiln.wire.is_sum(p) { fail Refusal { status: 400, why: "invalid piece checksum" } }
+    }
+    if !g.may_build {
+        let allowed = reader_allowed_pieces(state, s, client, g)?
+        for p in wants.pieces {
+            if !allowed.contains(p) {
+                fail Refusal { status: 403, why: "piece is not part of this build result" }
+            }
+        }
+    }
     let store = store_of(s, g.address.zone)
     let out = std.bytes.Bytes.new()
     for p in wants.pieces {
-        if !kiln.wire.is_sum(p) { fail Refusal { status: 400, why: "invalid piece checksum" } }
         let packed = try { kiln.pieces.packed(store, p)? } catch { _ => fail Refusal { status: 404, why: "piece $p is no longer in the worker cache" } }
         kiln.pieces.frame(mut out, p, packed)?
         if out.len() > 2 * MAX_BODY { fail Refusal { status: 400, why: "piece fetch request exceeds size limit" } }
@@ -361,7 +429,7 @@ fn answer(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64
             }
             http.Response.bytes(200, move bytes)
         }
-        FETCH => http.Response.bytes(200, fetch_pieces(s, g, req.body_bytes())?)
+        FETCH => http.Response.bytes(200, fetch_pieces(state, s, client, g, req.body_bytes())?)
         LEAVE => { leave(state, client, g.build); http.Response.no_content() }
         _ => http.Response.status(404)
     }
@@ -603,7 +671,14 @@ fn sweep(mut st: State, now: i64) -> Vec<u64> {
         let _ = st.cancelled.remove(id)
     }
     let old: Vec<str> = []
-    st.permits.for_each { name, p => if now > p.used_at + KEEP_MS || gone.contains(p.grant.build) { old.push(name.clone()) } }
+    st.permits.for_each { name, p =>
+        let expired = if !p.grant.may_build {
+            now >= p.expires_at
+        } else {
+            now > p.used_at + KEEP_MS || gone.contains(p.grant.build)
+        }
+        if expired { old.push(name.clone()) }
+    }
     for name in old { let _ = st.permits.remove(name) }
     let old_peers: Vec<str> = []
     st.peer_permits.for_each { name, at => if now > at + KEEP_MS { old_peers.push(name.clone()) } }
@@ -791,6 +866,7 @@ fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shar
             refs: refs_seen.clone()
             results: if all { (try all_results(s)).ok() } else { .None }
             tunnel: tunnel_up
+            signing_key: match s.signing_key { .Some(sk) => sk.public_key.clone(), .None => "" }
         }
         try {
             let told = kiln.remote.post<kiln.wire.Beaten, kiln.wire.Beat>("${server.url}/v1/worker/beat", server.key, beat)?
@@ -937,10 +1013,14 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
         let reports = fork { report(state, tc_state, report_sink, refs_sink, wake, s, server, url, cgroup) }
         defer std.tasks.Task.cancel(move reports)
         provide { Api(state, sink, s, server) } {
+            let sig_note = match s.signing_key {
+                .Some(sk) => ", signing key ${sk.public_key}"
+                .None => ""
+            }
             if url.is_empty() {
-                say("worker listening on 127.0.0.1:$actual_port for tunnels (image ${s.image_id})")
+                say("worker listening on 127.0.0.1:$actual_port for tunnels (image ${s.image_id}$sig_note)")
             } else {
-                say("worker listening on $url (image ${s.image_id})")
+                say("worker listening on $url (image ${s.image_id}$sig_note)")
             }
             http.serve_on(worker_fd, http.ServeOptions { addr: address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
         }

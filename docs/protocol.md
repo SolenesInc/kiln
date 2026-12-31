@@ -120,11 +120,13 @@ sequenceDiagram
     P->>W: GET /w1/result?key=<key> (Bearer ticket)
     W->>S: POST /v1/worker/ticket
     S-->>W: Grant (may_build: false)
-    W-->>P: Result (verified Linux, no Mac kits)
-    P-->>G: CiResult { state: "held", worker, result }
+    W-->>P: signed Result (verified Linux, no Mac kits)
+    P-->>G: CiResult { state: "held", worker, image, result }
+    G->>G: verify Ed25519 signature against KILN_CI_VERIFY_KEYS
     G->>P: POST /v1/ci/fetch (bounded <= 8 MB batches)
     P->>P: check every piece belongs to Result
     P->>W: POST /w1/fetch
+    W->>W: check every piece belongs to ticket's Result
     W-->>P: framed compressed pieces
     P-->>G: framed compressed pieces
   else building
@@ -145,40 +147,65 @@ sequenceDiagram
   - `none`: no answering worker holds or is building the key.
   `POST /v1/find` never inserts into `builds`, `asks`, `homes`, `runs`, `crates`, `compiled`, or `learned`, and never
   alters any build's priority.
-- **Worker (`Result.target`):** workers stamp `Result.target = request.target` (defaulting to `""` on older cached
-  results on disk). `kiln ci-proxy` fails closed: it refuses both requests with `target != "x86_64-unknown-linux-gnu"`
-  and any fetched `Result` whose `target` is not `"x86_64-unknown-linux-gnu"`, or whose programs include a link `kit`
-  or `aarch64-apple-darwin/` path.
+- **Worker result signing & read-only ticket enforcement:**
+  - Each worker maintains a persistent 32-byte Ed25519 signing seed in `$KILN_HOME/signing.key` (mode `0600`, never
+    overwritten), logs its 64-hex public key on startup, and reports it in `Beat.signing_key` (shown by
+    `kiln status --verbose`).
+  - When storing a finished `Result`, the worker stamps `Result.target = request.target`, computes the SHA-256 of the
+    canonical unsigned `Result` JSON (`signer: ""`, `signature: ""`), signs
+    `kiln-result-v1\n<image>\n<key>\n<target>\n<result_sha256>` with Ed25519, and records `Result.signer` (64-hex
+    public key) and `Result.signature` (128-hex signature). Both fields are additive with empty defaults so older
+    non-CI clients keep reading signed results without changes. `kiln ci-proxy` passes `image`, `signer`, and
+    `signature` through unchanged and never holds a signing key.
+  - `kiln ci-proxy` fails closed: it refuses both requests with `target != "x86_64-unknown-linux-gnu"` and any fetched
+    `Result` whose `target` is not `"x86_64-unknown-linux-gnu"`, or whose programs include a link `kit` or
+    `aarch64-apple-darwin/` path.
+  - On the worker, cached permits for `may_build: false` grants expire at a **fixed absolute time** (`KEEP_MS` = 5 min,
+    never sliding on repeated use) so revoking a reader stops active tickets cleanly. On `POST /w1/fetch`, `may_build:
+    false` tickets may fetch only piece checksums listed in `pieces_of(result)` for the ticket's exact result key
+    (foreign pieces fail with HTTP 403).
 - **Token verification:** `kiln ci-proxy` exposes only `GET /` (unauthenticated health check), `POST /v1/ci/result`,
   and `POST /v1/ci/fetch`; every other path returns HTTP 404. On both `/v1/ci/*` routes, before making any server or
   worker call, it verifies the `Authorization: Bearer` JWT in memory using `jwt.verify_with` + `tls.rsa_pkcs1_verify`
   (RSASSA-PKCS1-v1_5 SHA-256):
   - `alg` must be exactly `"RS256"` (`HS*`, `EdDSA`, `none`, and unknown algorithms are rejected);
   - signature must verify against an RSA key (`tls.rsa_key_ok`) from the issuer's JWKS cached in memory only
-    (1-hour TTL; refreshes on unknown `kid` rate-limited to once per 60 s; max JWKS response 256 KiB — live GitHub
-    Actions JWKS measured 5,547 bytes on 31 December 2026);
+    (1-hour TTL; refreshes on unknown `kid` rate-limited to once per 60 s; hard 24-hour max stale age when the JWKS
+    endpoint is unreachable; max JWKS response 256 KiB — live GitHub Actions JWKS measured 5,547 bytes on
+    31 December 2026);
   - `iss` matches `--issuer` (default `https://token.actions.githubusercontent.com`), `aud` matches `--audience`,
-    `exp` is required and unexpired (`5 s` clock-skew leeway), `nbf` (when present) is satisfied, and `repository_id`
-    is in the configured `--github-repo-id` allowlist (fail-closed if empty).
-- **Piece scoping and worker addressing:** `POST /v1/ci/fetch` verifies every requested piece checksum is listed by
-  `kiln.wire.pieces_of(result)` for the asked `(image, key)` (cached in memory for up to 60 s / 64 entries, re-fetched
-  from the server/worker on miss or ticket expiry) and refuses any foreign piece with HTTP 403 before calling `/w1/fetch`.
-  When `--worker-url NAME=URL` is configured for a worker, `kiln ci-proxy` uses that explicit URL; otherwise it requires
-  `Found.url` to pass `parse_private_worker_url` (`127.0.0.0/8` or `100.64.0.0/10`) to prevent SSRF.
+    `exp` is required and unexpired (`5 s` clock-skew leeway), `nbf` (when present) is satisfied, `repository_id`
+    is in the configured `--github-repo-id` allowlist (fail-closed if empty), and when `--github-workflow-ref` /
+    `KILN_CI_PROXY_GITHUB_WORKFLOW_REFS` or `--github-event` / `KILN_CI_PROXY_GITHUB_EVENTS` are configured,
+    `job_workflow_ref` / `event_name` must match an allowed value exactly.
+- **Piece scoping, worker addressing, and error hygiene:** `POST /v1/ci/fetch` verifies every requested piece checksum
+  is listed by `kiln.wire.pieces_of(result)` for the asked `(image, key)` (cached in memory for up to 60 s / 64 entries,
+  re-fetched from the server/worker on miss or ticket expiry) and refuses any foreign piece with HTTP 403 before calling
+  `/w1/fetch`. When `--worker-url NAME=URL` (`KILN_CI_PROXY_WORKER_URLS`) is non-empty, it acts as a strict allowlist:
+  any worker name not in that map is refused with HTTP 502 instead of trusting server-reported URLs. When no overrides
+  are configured, `Found.url` must pass `parse_private_worker_url` (`127.0.0.0/8` or `100.64.0.0/10`) to prevent SSRF.
+  Public HTTP error replies use generic messages without leaking internal worker names or raw upstream network/HTTP
+  error text; diagnostics are logged to stderr only.
 - **Limits (with receipts):**
   - Request body: `16 KiB` (`POST /v1/ci/result` is ~130 B; max 64-piece `POST /v1/ci/fetch` is ~4.5 KB; HTTP 413 past cap).
   - Request head: `16 KiB` (GitHub OIDC JWT in `Authorization` header is ~2–4 KB).
-  - Open connections: default `64` (`--max-conns`, upper bound `10,000` matching `http.MAX_CONNS`; 4 concurrent fetch batches per CI job × up to 8 concurrent jobs = 32, 2× headroom). `kiln ci-proxy` serves requests on `http.serve_on_signals` (one upstream call active at a time, bounding live response memory to one 10 MB piece batch, with 8 s JWKS / 10 s server / 20 s worker-fetch upstream timeouts).
+  - Open connections: default `64` (`--max-conns`, upper bound `10,000` matching `http.MAX_CONNS`; 4 concurrent fetch batches per CI job × up to 8 concurrent jobs = 32, 2× headroom). `kiln ci-proxy` serves requests on `http.serve_exchange_on`: `GET /` executes inline on the HTTP reactor (never waiting on upstream I/O), while `/v1/ci/*` routes offload to a bounded `http.WorkerPool` (up to 4 concurrent worker tasks, `max_in_flight: 16`, bounding peak fetch buffers to ~40 MB, with 8 s JWKS / 10 s server / 20 s worker-fetch upstream timeouts).
   - Fetch batch size: max `64` piece hashes per call, `10 MB` response cap (one 8 MB piece + framing/zstd overhead, 10× below 100 MB CDN/proxy limits).
 - **Client CI pickup (`KILN_CI_PROXY`):** when `KILN_CI_PROXY` is set (and `KILN` is not `local`), the `cargo` wrapper
-  computes the canonical `Request` and `key` offline without reading `$KILN_HOME/server` or `$KILN_HOME/key`, never sends
-  source files or the request body, requests a GitHub Actions OIDC token from `ACTIONS_ID_TOKEN_REQUEST_URL` (using
-  `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `audience=<KILN_CI_PROXY>`), and calls `POST /v1/ci/result`. While the proxy
-  answers `"building"`, the client polls every 2 s up to `60 s` (configurable via `KILN_CI_PROXY_WAIT_SECONDS`, capped at
-  300 s; chosen against measured 165–389 s CI compile times and GitHub's 300 s token lifetime). On `"held"`, it fetches
-  missing pieces in bounded `<= 8 MB` batches via `POST /v1/ci/fetch`, verifies every piece's SHA-256, restores binaries
-  and replays warnings/messages. On `"none"`, timeout, error, stopped proxy, or malformed response, it prints one
-  `Kiln Building locally.` line and executes local `cargo`.
+  requires `https://` (allowing plain `http://` only for explicit loopback hosts `127.0.0.1`, `[::1]`, or `localhost`)
+  and requires at least one pinned 64-hex worker public key in `KILN_CI_VERIFY_KEYS` (comma-separated; failing closed
+  to local Cargo if unset, malformed, unsigned, unpinned, or invalid). It computes the canonical `Request` and `key`
+  offline without reading `$KILN_HOME/server` or `$KILN_HOME/key`, never sends source files or the request body,
+  requests a GitHub Actions OIDC token from `ACTIONS_ID_TOKEN_REQUEST_URL` (using `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and
+  `audience=<KILN_CI_PROXY>`), and calls `POST /v1/ci/result`. While the proxy answers `"building"`, the client polls
+  every 2 s up to `60 s` (configurable via `KILN_CI_PROXY_WAIT_SECONDS`, capped at 300 s; chosen against measured
+  165–389 s CI compile times and GitHub's 300 s token lifetime). On `"held"`, it verifies `CiResult.image` matches
+  `<project.image>-*` and verifies the worker's Ed25519 signature over `(image, key, target, SHA-256(canonical unsigned
+  Result JSON))` against `KILN_CI_VERIFY_KEYS` before fetching any pieces in bounded `<= 8 MB` batches via
+  `POST /v1/ci/fetch`, checking every piece's SHA-256, restoring binaries, and replaying warnings/messages. On `"none"`,
+  timeout, verification failure, error, stopped proxy, or malformed response, it prints one `Kiln Building locally.`
+  line, strips `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL` from the environment, and executes
+  local `cargo`.
 
 `kiln worker join SERVER` does steps 2 and 3 for a worker, and more: it accepts either a plain server URL or a team
 address (`SERVER` with `#<team-public-key>` stripped before any request or log), first makes the build image with

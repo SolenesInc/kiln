@@ -1,0 +1,170 @@
+namespace kiln.worker
+
+fn empty_state() -> State {
+    State {
+        permits: Map.new()
+        jobs: Map.new()
+        warm_jobs: Map.new()
+        cancelled: Map.new()
+        refs_seen: []
+        checking_refs: Set.new()
+        ended: []
+        dropped: []
+        send_results: false
+        closed: ""
+        hard_closed: ""
+        pruning: false
+        peers: []
+        peer_permits: Map.new()
+        tunnel_connected: false
+    }
+}
+
+fn reader_grant(key: str) -> kiln.wire.Grant {
+    kiln.wire.Grant {
+        build: 0
+        address: kiln.wire.Address { zone: "own", image: "ubuntu-24.04-0123456789abcdef", key: key.clone() }
+        home: kiln.wire.sum(std.bytes.of_str("reader"))
+        may_build: false
+        priority: "github"
+        own_machine: false
+    }
+}
+
+test "P2-1: read-only permit expires at fixed absolute time without sliding on repeated use" {
+    let st = empty_state()
+    let t0: i64 = 1_000_000
+    let ticket_id = kiln.wire.sum(std.bytes.of_str("reader-ticket-1"))
+    let grant = reader_grant(kiln.wire.sum(std.bytes.of_str("result-a")))
+    st.permits.insert(ticket_id.clone(), Permit { grant: grant.clone(), used_at: t0, expires_at: t0 + KEEP_MS })
+
+    // Repeated uses right up to the fixed deadline succeed without extending expires_at.
+    assert lookup_cached_permit(mut st, ticket_id, FETCH, t0 + 100_000) == .Some(grant.clone())
+    assert lookup_cached_permit(mut st, ticket_id, FETCH, t0 + 250_000) == .Some(grant.clone())
+    assert lookup_cached_permit(mut st, ticket_id, FETCH, t0 + KEEP_MS - 1) == .Some(grant.clone())
+
+    // At the fixed deadline (1 ms after last use), the cached permit is rejected and evicted.
+    assert lookup_cached_permit(mut st, ticket_id, FETCH, t0 + KEEP_MS) is .None
+    assert !st.permits.contains(ticket_id)
+
+    // Sweep also evicts a repeatedly-used read-only permit once its fixed expires_at arrives.
+    st.permits.insert(ticket_id.clone(), Permit { grant: grant.clone(), used_at: t0, expires_at: t0 + KEEP_MS })
+    assert lookup_cached_permit(mut st, ticket_id, RESULT, t0 + KEEP_MS - 10) == .Some(grant)
+    let _ = sweep(mut st, t0 + KEEP_MS - 1)
+    assert st.permits.contains(ticket_id)
+    let _ = sweep(mut st, t0 + KEEP_MS)
+    assert !st.permits.contains(ticket_id)
+}
+
+test "P2-1: build permit still slides while active" {
+    let st = empty_state()
+    let t0: i64 = 1_000_000
+    let ticket_id = kiln.wire.sum(std.bytes.of_str("build-ticket-1"))
+    let grant = kiln.wire.Grant {
+        build: 7
+        address: kiln.wire.Address { zone: "own", image: "ubuntu-24.04-0123456789abcdef", key: kiln.wire.sum(std.bytes.of_str("build-k")) }
+        home: kiln.wire.sum(std.bytes.of_str("home-k"))
+        may_build: true
+    }
+    st.permits.insert(ticket_id.clone(), Permit { grant: grant.clone(), used_at: t0, expires_at: t0 + KEEP_MS })
+
+    // Use at t0 + 200s slides used_at forward, so it remains valid at t0 + KEEP_MS + 100s.
+    assert lookup_cached_permit(mut st, ticket_id, PROGRESS, t0 + 200_000) == .Some(grant.clone())
+    assert lookup_cached_permit(mut st, ticket_id, PROGRESS, t0 + KEEP_MS + 100_000) == .Some(grant)
+}
+
+test "P2-1: read-only ticket fetch enforces per-result piece allowlist on worker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kiln-worker-p2-1-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = Setup {
+            folder: tmp.path()
+            image: "${tmp.path()}/image"
+            image_id: "ubuntu-24.04-0123456789abcdef"
+            jobs: 1
+            places: 1
+            least_cores: 0.0
+            results_limit: 1_000_000_000
+            homes_limit: 1_000_000_000
+        }
+        let store = store_of(s, "own")
+        let pieces_a = kiln.pieces.add_bytes(store, std.bytes.of_str("binary-a-contents"))?
+        let out_a = kiln.pieces.add_bytes(store, std.bytes.of_str("output-a"))?
+        let pieces_b = kiln.pieces.add_bytes(store, std.bytes.of_str("secret-binary-b-contents"))?
+        let out_b = kiln.pieces.add_bytes(store, std.bytes.of_str("output-b"))?
+
+        let key_a = kiln.wire.sum(std.bytes.of_str("req-a"))
+        let key_b = kiln.wire.sum(std.bytes.of_str("req-b"))
+        let addr_a = kiln.wire.Address { zone: "own", image: s.image_id.clone(), key: key_a.clone() }
+        let addr_b = kiln.wire.Address { zone: "own", image: s.image_id.clone(), key: key_b.clone() }
+
+        let res_a = kiln.wire.Result {
+            output: out_a.clone()
+            programs: [
+                kiln.wire.Program {
+                    path: "debug/a"
+                    size: 17
+                    pieces: pieces_a.clone()
+                    package: "a 0.1.0"
+                    package_dir: "/src"
+                    kind: "bin"
+                    name: "a"
+                    source: "/src/src/main.rs"
+                    is_test: false
+                    executable: true
+                }
+            ]
+            target: "x86_64-unknown-linux-gnu"
+        }
+        let res_b = kiln.wire.Result {
+            output: out_b.clone()
+            programs: [
+                kiln.wire.Program {
+                    path: "debug/b"
+                    size: 24
+                    pieces: pieces_b.clone()
+                    package: "b 0.1.0"
+                    package_dir: "/src"
+                    kind: "bin"
+                    name: "b"
+                    source: "/src/src/main.rs"
+                    is_test: false
+                    executable: true
+                }
+            ]
+            target: "x86_64-unknown-linux-gnu"
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(result_path(s, addr_a)) ?? "")?
+        std.sys.Fs.write_atomic(result_path(s, addr_a), std.bytes.of_str(std.json.encode(res_a)))?
+        std.sys.Fs.write_atomic(result_path(s, addr_b), std.bytes.of_str(std.json.encode(res_b)))?
+
+        let grant_a = reader_grant(key_a)
+        let client_id = kiln.wire.sum(std.bytes.of_str("reader-ticket-a"))
+        let state = std.sync.Shared.new_mutex(empty_state())
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.permits.insert(client_id.clone(), Permit { grant: grant_a.clone(), used_at: 0, expires_at: KEEP_MS })
+        })
+
+        // Own pieces of result A succeed.
+        let body_a = std.bytes.of_str(std.json.encode(kiln.wire.Missing { pieces: [pieces_a[0].clone(), out_a[0].clone()] }))
+        let framed = fetch_pieces(state, s, client_id, grant_a, body_a)?
+        assert !framed.is_empty()
+
+        // Piece of result B requested with result A's ticket is refused with 403.
+        let body_b = std.bytes.of_str(std.json.encode(kiln.wire.Missing { pieces: [pieces_b[0].clone()] }))
+        let status_b: u16 = try { let _ = fetch_pieces(state, s, client_id, grant_a, body_b)?; 200 } catch {
+            Refusal { status, .. } => status
+            _ => 500
+        }
+        assert status_b == 403
+
+        // Mixed batch containing one piece of A and one piece of B is refused with 403.
+        let body_mix = std.bytes.of_str(std.json.encode(kiln.wire.Missing { pieces: [pieces_a[0].clone(), pieces_b[0].clone()] }))
+        let status_mix: u16 = try { let _ = fetch_pieces(state, s, client_id, grant_a, body_mix)?; 200 } catch {
+            Refusal { status, .. } => status
+            _ => 500
+        }
+        assert status_mix == 403
+    }
+}

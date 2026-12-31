@@ -1,0 +1,130 @@
+namespace kiln.sign
+
+fn sample_result() -> kiln.wire.Result {
+    let p_sum = kiln.wire.sum(std.bytes.of_str("binary-bytes"))
+    let o_sum = kiln.wire.sum(std.bytes.of_str("output-bytes"))
+    kiln.wire.Result {
+        output: [o_sum]
+        messages: []
+        programs: [
+            kiln.wire.Program {
+                path: "debug/demo"
+                size: 1234
+                pieces: [p_sum]
+                package: "demo 0.1.0"
+                package_dir: "/src"
+                kind: "bin"
+                kinds: ["bin"]
+                name: "demo"
+                source: "/src/src/main.rs"
+                is_test: false
+                executable: true
+            }
+        ]
+        target: "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// Simulates a 7e74d5d / 0.2.0 client's `Result` struct (without `signer` or `signature` fields)
+/// to verify signed results remain wire-compatible with older non-CI clients.
+@derive(std.Json, Eq, Show)
+struct LegacyResult {
+    output: Vec<str>
+    messages: Vec<str> = []
+    programs: Vec<kiln.wire.Program>
+    target: str = ""
+}
+
+test "worker signs result and CI verification fails closed on tampering, unpinned key, or wrong context" {
+    let seed_a: [u8; 32] = [1; 32]
+    let seed_b: [u8; 32] = [2; 32]
+    let sk_a = SigningKey.from_seed(seed_a)
+    let sk_b = SigningKey.from_seed(seed_b)
+    let image = "ubuntu-24.04-0123456789abcdef"
+    let key = kiln.wire.sum(std.bytes.of_str("request-a"))
+    let target = "x86_64-unknown-linux-gnu"
+
+    let signed = sk_a.sign_result(image, key, sample_result())
+    assert signed.signer == sk_a.public_key
+    assert signed.signature.len() == 128
+
+    // Round-trip through JSON (worker -> proxy -> client) keeps signature valid.
+    let decoded = kiln.wire.parse_result(std.bytes.of_str(std.json.encode(signed)))?
+    verify_result(image, key, target, decoded, [sk_a.public_key.clone()])?
+    verify_result(image, key, target, decoded, [sk_b.public_key.clone(), sk_a.public_key.clone()])?
+
+    // Backward compatibility: older non-CI clients without signer/signature fields decode cleanly.
+    let legacy = std.json.decode<LegacyResult>(std.json.encode(signed))?
+    assert legacy.target == target
+    assert legacy.programs.len() == 1
+
+    // Missing pinned keys -> refused.
+    assert (try verify_result(image, key, target, decoded, [])).is_err()
+
+    // Unpinned signer key -> refused.
+    assert (try verify_result(image, key, target, decoded, [sk_b.public_key.clone()])).is_err()
+
+    // Unsigned result -> refused.
+    let unsigned = sample_result()
+    assert (try verify_result(image, key, target, unsigned, [sk_a.public_key.clone()])).is_err()
+
+    // Tampered piece hash (trojan proxy) -> refused.
+    let trojan = decoded.clone()
+    trojan.programs[0].pieces = [kiln.wire.sum(std.bytes.of_str("trojan-bytes"))]
+    assert (try verify_result(image, key, target, trojan, [sk_a.public_key.clone()])).is_err()
+
+    // Wrong build key -> refused.
+    let other_key = kiln.wire.sum(std.bytes.of_str("request-b"))
+    assert (try verify_result(image, other_key, target, decoded, [sk_a.public_key.clone()])).is_err()
+
+    // Wrong image -> refused.
+    assert (try verify_result("ubuntu-24.04-fedcba9876543210", key, target, decoded, [sk_a.public_key.clone()])).is_err()
+
+    // Wrong target -> refused.
+    assert (try verify_result(image, key, "aarch64-apple-darwin", decoded, [sk_a.public_key.clone()])).is_err()
+
+    // Corrupted signature byte -> refused.
+    let bad_sig = decoded.clone()
+    let flipped = if bad_sig.signature.starts_with("a") { "b" } else { "a" }
+    bad_sig.signature = "$flipped${bad_sig.signature[1..128]}"
+    assert (try verify_result(image, key, target, bad_sig, [sk_a.public_key.clone()])).is_err()
+}
+
+test "parse_verify_keys trims, deduplicates, and rejects malformed entries" {
+    let k1 = SigningKey.from_seed([3; 32]).public_key
+    let k2 = SigningKey.from_seed([4; 32]).public_key
+    assert parse_verify_keys("")? == []
+    assert parse_verify_keys("   ")? == []
+    assert parse_verify_keys(" $k1 , $k2 , $k1 ")? == [k1.clone(), k2.clone()]
+    assert (try parse_verify_keys("not-a-hex-key")).is_err()
+    assert (try parse_verify_keys("$k1,too-short")).is_err()
+}
+
+test "SigningKey.load_or_create creates mode 0600 key once and reloads identically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kiln-sign-test-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = "${tmp.path()}/signing.key"
+        let first = SigningKey.load_or_create(path)?
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 511) == 384
+        let second = SigningKey.load_or_create(path)?
+        assert first.public_key == second.public_key
+        assert first == second
+    }
+}
+
+test "validate_result rejects malformed signer or signature and legacy JSON decodes cleanly" {
+    let bad_signer = sample_result()
+    bad_signer.signer = "not-64-hex"
+    assert (try kiln.wire.validate_result(bad_signer)).is_err()
+
+    let bad_sig = sample_result()
+    bad_sig.signature = "not-128-hex"
+    assert (try kiln.wire.validate_result(bad_sig)).is_err()
+
+    // Legacy CiResult JSON without `image` defaults cleanly to "".
+    let ci_legacy = std.json.decode<kiln.wire.CiResult>("{\"state\":\"none\"}")?
+    assert ci_legacy.image == ""
+    assert ci_legacy.state == "none"
+}

@@ -4,6 +4,8 @@ namespace kiln.machine
 pub shareable extern service Native {
     fn become(args: [u8]) -> i32 = "kiln_become"
     fn become_env(args: [u8], env: [u8]) -> i32 = "kiln_become_env"
+    fn become_unset(args: [u8], unset: [u8]) -> i32 = "kiln_become_unset"
+    fn become_env_mod(args: [u8], env: [u8], unset: [u8]) -> i32 = "kiln_become_env_mod"
     fn load() -> f64 = "kiln_load"
     fn cores() -> u32 = "kiln_cores"
     fn tailnet_ipv4_bits() -> u32 = "kiln_tailnet_ipv4"
@@ -37,6 +39,22 @@ pub fn become(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
 /// inherited environment without mutating this process's environment or exposing values in argv.
 pub fn become_with_env(args: Vec<str>, env: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
     let _ = Native.become_env(pack_nul_strings(args), pack_nul_strings(env))
+    std.sys.Stdio.eprintln("kiln: could not start ${args[0]}")
+    127
+}
+
+/// Turns this process into another program while omitting the named environment variables from
+/// the inherited environment (for example stripping OIDC request tokens before local Cargo).
+pub fn become_without_env(args: Vec<str>, unset: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+    let _ = Native.become_unset(pack_nul_strings(args), pack_nul_strings(unset))
+    std.sys.Stdio.eprintln("kiln: could not start ${args[0]}")
+    127
+}
+
+/// Turns this process into another program with `env` overlaid and `unset` omitted from the
+/// inherited environment.
+pub fn become_with_env_without(args: Vec<str>, env: Vec<str>, unset: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+    let _ = Native.become_env_mod(pack_nul_strings(args), pack_nul_strings(env), pack_nul_strings(unset))
     std.sys.Stdio.eprintln("kiln: could not start ${args[0]}")
     127
 }

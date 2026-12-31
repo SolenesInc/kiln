@@ -29,6 +29,8 @@ pub struct Setup {
     pub mbx_proxy: str = ""
     /// Priority used for remote and warm builds (own-machine builds always run at `Normal`).
     pub idle_priority: SandboxPriority = .Nice
+    /// Persistent Ed25519 keypair used to sign finished build results for CI verification.
+    pub signing_key: Option<kiln.sign.SigningKey> = .None
 }
 
 /// One accepted build.
@@ -341,9 +343,13 @@ fn build_steps(
         programs
         target: w.request.target.clone()
     }
+    let final_result = match s.signing_key {
+        .Some(sk) => sk.sign_result(w.address.image, w.address.key, result)
+        .None => result
+    }
     let path = result_path(s, w.address)
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(result)))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(final_result)))?
     .Done
 }
 

@@ -132,11 +132,14 @@ pub fn runtime_env(dir: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Env, s
 }
 
 /// Builds a child process's full environment by overlaying `overrides` (`KEY=VALUE`) onto the
-/// current process's environment in order, without mutating this process's environment.
+/// current process's environment in order, omitting GitHub Actions OIDC minting variables so child
+/// processes (local metadata, tests, or build scripts) cannot mint workflow OIDC tokens.
 fn merge_child_env(overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let entries: Map<str, str> = Map.new()
     for e in std.sys.Env.vars_bytes() {
-        entries.insert(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value))
+        let k = std.text.from_utf8_lossy(e.key)
+        if k == "ACTIONS_ID_TOKEN_REQUEST_TOKEN" || k == "ACTIONS_ID_TOKEN_REQUEST_URL" { continue }
+        entries.insert(k, std.text.from_utf8_lossy(e.value))
     }
     for ov in overrides {
         if (try ov.find("=")).ok() is .Some(eq) {
@@ -185,7 +188,7 @@ pub fn run_program(m: Metadata, target_dir: str, c: kiln.cargo.Command, programs
         let words: Vec<str> = [at.clone()]
         for a in c.program { words.push(a.clone()) }
         out.status("Running", "`${std.text.join([shown(dir, at)], "")}${if c.program.is_empty() { "" } else { " " }}${std.text.join(c.program, " ")}`")
-        return kiln.machine.become_with_env(words, variables)
+        return kiln.machine.become_with_env_without(words, variables, oidc_env_vars())
     }
     fail local("Worker result contained no runnable binary")
 }

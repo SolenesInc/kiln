@@ -92,10 +92,14 @@ static int exec_with_envp(char *const *argv, char *const *envp) {
     return saved_eacces ? EACCES : ENOENT;
 }
 
-// Turns this process into another program with additional KEY=VALUE environment entries overlaid onto
-// the inherited environment without mutating global environ or exposing values in argv.
-// args and env each hold strings terminated by a zero byte (env_len may be 0). Returns only on failure.
-int kiln_become_env(const unsigned char *args, size_t args_len, const unsigned char *env, size_t env_len) {
+// Turns this process into another program with optional KEY=VALUE overlays (`env`) and optional
+// variable names to remove (`unset`), without mutating global environ or exposing values in argv.
+// Each buffer holds strings terminated by a zero byte (env_len / unset_len may be 0). Returns only on failure.
+int kiln_become_env_mod(
+    const unsigned char *args, size_t args_len,
+    const unsigned char *env, size_t env_len,
+    const unsigned char *unset, size_t unset_len
+) {
     if (args_len == 0 || args[args_len - 1] != 0) return EINVAL;
     size_t arg_count = 0;
     for (size_t i = 0; i < args_len; i++) arg_count += args[i] == 0;
@@ -111,6 +115,19 @@ int kiln_become_env(const unsigned char *args, size_t args_len, const unsigned c
             const char *eq = memchr(entry, '=', slen);
             if (!eq || eq == entry) return EINVAL;
             env_count++;
+            at += slen + 1;
+        }
+    }
+
+    size_t unset_count = 0;
+    if (unset_len > 0) {
+        if (unset[unset_len - 1] != 0) return EINVAL;
+        size_t at = 0;
+        while (at < unset_len) {
+            const char *name = (const char *)unset + at;
+            size_t slen = strlen(name);
+            if (slen == 0 || memchr(name, '=', slen) != NULL) return EINVAL;
+            unset_count++;
             at += slen + 1;
         }
     }
@@ -143,7 +160,20 @@ int kiln_become_env(const unsigned char *args, size_t args_len, const unsigned c
         return ENOMEM;
     }
     size_t envp_len = 0;
-    for (size_t i = 0; i < base_count; i++) envp[envp_len++] = base[i];
+    for (size_t i = 0; i < base_count; i++) {
+        int drop = 0;
+        size_t uat = 0;
+        for (size_t u = 0; u < unset_count; u++) {
+            const char *name = (const char *)unset + uat;
+            size_t nlen = strlen(name);
+            if (strncmp(base[i], name, nlen) == 0 && base[i][nlen] == '=') {
+                drop = 1;
+                break;
+            }
+            uat += nlen + 1;
+        }
+        if (!drop) envp[envp_len++] = base[i];
+    }
 
     at = 0;
     for (size_t i = 0; i < env_count; i++) {
@@ -184,6 +214,14 @@ int kiln_become_env(const unsigned char *args, size_t args_len, const unsigned c
     for (size_t i = 0; i < arg_count; i++) free(argv[i]);
     free(argv);
     return err;
+}
+
+int kiln_become_env(const unsigned char *args, size_t args_len, const unsigned char *env, size_t env_len) {
+    return kiln_become_env_mod(args, args_len, env, env_len, NULL, 0);
+}
+
+int kiln_become_unset(const unsigned char *args, size_t args_len, const unsigned char *unset, size_t unset_len) {
+    return kiln_become_env_mod(args, args_len, NULL, 0, unset, unset_len);
 }
 
 // How many processes wanted a core over the last minute, and how many cores there are.

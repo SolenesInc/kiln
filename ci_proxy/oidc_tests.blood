@@ -102,13 +102,50 @@ test "check_linux_result refuses macOS target, link kits, and macOS paths" {
     assert (try check_linux_result(mac_path)).is_err()
 }
 
-test "resolve_worker_url requires private IPv4 unless explicitly mapped" {
+test "P2-3: workflow ref and event filters reject tokens missing configured claims" {
+    let keys = parse_jwks(std.bytes.of_str(TEST_JWKS))?
+    let wf_policy = test_policy()
+    wf_policy.allowed_workflow_refs = ["org/repo/.github/workflows/ci.yml@refs/heads/main"]
+    assert (try verify_token(TOK_GOOD, keys, wf_policy, TEST_NOW)) is .Err(.ForbiddenRepo(_))
+
+    let ev_policy = test_policy()
+    ev_policy.allowed_events = ["push"]
+    assert (try verify_token(TOK_GOOD, keys, ev_policy, TEST_NOW)) is .Err(.ForbiddenRepo(_))
+}
+
+test "P2-4: stale JWKS cache refuses keys older than 24 hours" {
+    let keys = parse_jwks(std.bytes.of_str(TEST_JWKS))?
+    let t0: i64 = 1_800_000_000_000
+    let c = JwksCache {
+        jwks_url: "https://jwks.example.test/.well-known/jwks"
+        keys
+        fetched_at_ms: t0
+        last_attempt_ms: t0
+    }
+    assert lookup_stale_key(c, "test-kid-1", t0 + JWKS_TTL_MS).is_some()
+    assert lookup_stale_key(c, "test-kid-1", t0 + JWKS_MAX_STALE_MS).is_some()
+    assert lookup_stale_key(c, "test-kid-1", t0 + JWKS_MAX_STALE_MS + 1).is_none()
+    assert lookup_stale_key(c, "test-kid-1", t0 - 1).is_none()
+    // Backward clock jump recovers cleanly by allowing a refresh instead of wedging for 60 s.
+    assert !can_attempt_refresh(c, t0 + 5_000)
+    assert can_attempt_refresh(c, t0 + JWKS_MIN_REFRESH_MS)
+    assert can_attempt_refresh(c, t0 - 5_000)
+}
+
+test "P2-6 & P2-8: resolve_worker_url enforces strict allowlist when non-empty and hides worker names in public errors" {
+    // When overrides are empty, only private IPv4 worker URLs are accepted.
+    let empty: Map<str, str> = Map.new()
+    assert resolve_worker_url("den", "http://127.0.0.1:4380", empty)? == "http://127.0.0.1:4380"
+    assert resolve_worker_url("den", "http://100.64.0.20:4380", empty)? == "http://100.64.0.20:4380"
+    let bad_err = (try resolve_worker_url("secret-worker", "http://169.254.169.254:80", empty)).err()
+    assert bad_err is .Some(Refusal { status: 502, why, detail }) && !why.contains("secret-worker") && detail.contains("secret-worker")
+    assert (try resolve_worker_url("den", "https://evil.example.com", empty)).is_err()
+    assert (try resolve_worker_url("den", "", empty)).is_err()
+
+    // When overrides are non-empty, unmapped workers are refused (502) even with private IPv4 URLs.
     let overrides: Map<str, str> = Map.new()
     overrides.insert("box", "http://box:4380")
     assert resolve_worker_url("box", "http://100.64.0.10:4380", overrides)? == "http://box:4380"
-    assert resolve_worker_url("den", "http://127.0.0.1:4380", overrides)? == "http://127.0.0.1:4380"
-    assert resolve_worker_url("den", "http://100.64.0.20:4380", overrides)? == "http://100.64.0.20:4380"
-    assert (try resolve_worker_url("den", "http://169.254.169.254:80", overrides)).is_err()
-    assert (try resolve_worker_url("den", "https://evil.example.com", overrides)).is_err()
-    assert (try resolve_worker_url("den", "", overrides)).is_err()
+    let unmapped = (try resolve_worker_url("unlisted-worker", "http://127.0.0.1:4380", overrides)).err()
+    assert unmapped is .Some(Refusal { status: 502, why, detail }) && !why.contains("unlisted-worker") && detail.contains("unlisted-worker")
 }

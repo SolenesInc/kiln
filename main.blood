@@ -344,6 +344,10 @@ fn serve_worker(
     let .Some(rust_server) = kiln.rust_release.parse_rust_server(raw_rust_server) else {
         fail CliError { why: "invalid KILN_RUST_SERVER '$raw_rust_server' (use https://..., or http://127.0.0.1:<port> / http://localhost:<port>)" }
     }
+    let signing_key = try { kiln.sign.SigningKey.load_or_create("$folder/signing.key")? } catch {
+        kiln.sign.SignError { why } => fail CliError { why }
+        _ => ?
+    }
     let setup = kiln.worker.Setup {
         folder: folder.clone()
         image: image.clone()
@@ -357,6 +361,7 @@ fn serve_worker(
         rust_server
         can_download_rust: kiln.worker.image_can_download_rust(image)
         allow_http_fetch: variable("KILN_ALLOW_HTTP_FETCH") == "1"
+        signing_key: .Some(signing_key)
     }
     let joined = wait_for_approval(JoinContext { folder: folder.clone(), server: addr.server.clone(), role: "worker", name: name.clone(), net_pub })?
     if beat_url.is_empty() && !joined.net {
@@ -442,7 +447,7 @@ fn is_ascii_digits(s: str) -> bool {
     true
 }
 
-fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { kiln.cli.Usage, CliError, std.sys.IoError, http.RouteConflict } {
+fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { kiln.cli.Usage, CliError, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let (address, port) = if !a.listen.is_empty() {
         parse_listen_addr(a.listen, 8080)?
     } else {
@@ -510,6 +515,52 @@ fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std
         fail kiln.cli.Usage { why: "ci-proxy requires at least one --github-repo-id ID (or KILN_CI_PROXY_GITHUB_REPO_IDS)" }
     }
 
+    let allowed_workflow_refs: Vec<str> = []
+    for raw_ref in a.github_workflow_refs {
+        let cleaned = raw_ref.trim()
+        if cleaned.is_empty() {
+            fail kiln.cli.Usage { why: "--github-workflow-ref must not be empty" }
+        }
+        if !allowed_workflow_refs.contains(cleaned) { allowed_workflow_refs.push(cleaned) }
+    }
+    let env_wf_refs = variable("KILN_CI_PROXY_GITHUB_WORKFLOW_REFS").trim()
+    if !env_wf_refs.is_empty() {
+        let added_wf = false
+        for part in env_wf_refs.split(",") {
+            let cleaned = part.trim()
+            if !cleaned.is_empty() {
+                added_wf = true
+                if !allowed_workflow_refs.contains(cleaned) { allowed_workflow_refs.push(cleaned) }
+            }
+        }
+        if !added_wf {
+            fail kiln.cli.Usage { why: "KILN_CI_PROXY_GITHUB_WORKFLOW_REFS must contain at least one workflow ref" }
+        }
+    }
+
+    let allowed_events: Vec<str> = []
+    for raw_ev in a.github_events {
+        let cleaned = raw_ev.trim()
+        if cleaned.is_empty() {
+            fail kiln.cli.Usage { why: "--github-event must not be empty" }
+        }
+        if !allowed_events.contains(cleaned) { allowed_events.push(cleaned) }
+    }
+    let env_events = variable("KILN_CI_PROXY_GITHUB_EVENTS").trim()
+    if !env_events.is_empty() {
+        let added_ev = false
+        for part in env_events.split(",") {
+            let cleaned = part.trim()
+            if !cleaned.is_empty() {
+                added_ev = true
+                if !allowed_events.contains(cleaned) { allowed_events.push(cleaned) }
+            }
+        }
+        if !added_ev {
+            fail kiln.cli.Usage { why: "KILN_CI_PROXY_GITHUB_EVENTS must contain at least one event name" }
+        }
+    }
+
     let key_file = if !a.reader_key_file.is_empty() {
         a.reader_key_file.clone()
     } else {
@@ -535,9 +586,16 @@ fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std
     let raw_maps: Vec<str> = []
     let env_maps = variable("KILN_CI_PROXY_WORKER_URLS").trim()
     if !env_maps.is_empty() {
+        let added_map = false
         for part in env_maps.split(",") {
             let trimmed = part.trim()
-            if !trimmed.is_empty() { raw_maps.push(trimmed) }
+            if !trimmed.is_empty() {
+                added_map = true
+                raw_maps.push(trimmed)
+            }
+        }
+        if !added_map {
+            fail kiln.cli.Usage { why: "KILN_CI_PROXY_WORKER_URLS must contain at least one NAME=URL entry" }
         }
     }
     for entry in a.worker_urls { raw_maps.push(entry.clone()) }
@@ -558,7 +616,7 @@ fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std
         port
         server
         reader_key
-        policy: kiln.ci_proxy.OidcPolicy { issuer, audience, allowed_repo_ids }
+        policy: kiln.ci_proxy.OidcPolicy { issuer, audience, allowed_repo_ids, allowed_workflow_refs, allowed_events }
         jwks_url
         worker_urls
         max_conns: a.max_conns ?? kiln.ci_proxy.DEFAULT_MAX_CONNS

@@ -31,10 +31,20 @@ const RESULT_CACHE_TTL_MS: i64 = 60_000
 
 const UPSTREAM_QUICK: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 8_000, total_ms: 10_000, idle_ms: 8_000 }
 /// One <= 8 MB piece batch over a private network transfers in < 0.3 s at 30-300 MB/s; 20 s cap
-/// gives >60x headroom while bounding worst-case wait on the single-reactor HTTP loop.
+/// gives >60x headroom while bounding worst-case wait on an offloaded worker task.
 const UPSTREAM_FETCH: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 10_000, total_ms: 20_000, idle_ms: 10_000 }
+/// Bounded offload queue for `/v1/ci/*` upstream I/O: up to 4 concurrent worker tasks (<= 40 MB
+/// peak fetch buffers) and 16 admitted in-flight requests, keeping `GET /` inline on the reactor.
+const WORKER_MAX_IN_FLIGHT: u64 = 16
 
-pub struct Refusal { pub status: u16, pub why: str }
+@derive(Eq, Show)
+pub struct Refusal {
+    pub status: u16
+    /// Generic message returned to public HTTP callers (never leaks internal worker names or raw upstream errors).
+    pub why: str
+    /// Optional internal diagnostic logged to stderr only.
+    pub detail: str = ""
+}
 
 pub struct Config {
     pub address: u32
@@ -79,21 +89,34 @@ pub fn check_linux_result(r: kiln.wire.Result) fails { Refusal } {
     }
 }
 
-/// Resolves the worker HTTP URL to call for `worker_name`: prefers an explicit operator-configured
-/// `--worker-url` mapping, and otherwise requires a strict private IPv4 URL (`127.0.0.0/8` or
-/// `100.64.0.0/10`) so a compromised server cannot redirect the proxy to arbitrary hosts.
+/// Resolves the worker HTTP URL to call for `worker_name`:
+/// - When `--worker-url` / `KILN_CI_PROXY_WORKER_URLS` is non-empty, it acts as a strict allowlist:
+///   any worker name not explicitly mapped is refused with 502 instead of trusting server-reported URLs.
+/// - When no overrides are configured, requires a strict private IPv4 URL (`127.0.0.0/8` or
+///   `100.64.0.0/10`) so a compromised server cannot redirect the proxy to arbitrary hosts.
 pub fn resolve_worker_url(worker_name: str, reported_url: str, overrides: Map<str, str>) -> str fails { Refusal } {
     if overrides.lookup(worker_name) is .Some(mapped) {
         return mapped
     }
+    if !overrides.is_empty() {
+        fail Refusal {
+            status: 502
+            why: "build worker unavailable"
+            detail: "worker $worker_name is not in the configured worker URL allowlist"
+        }
+    }
     if kiln.wire.parse_private_worker_url(reported_url).is_some() {
         return reported_url.clone()
     }
-    fail Refusal { status: 502, why: "worker $worker_name has no reachable address" }
+    fail Refusal {
+        status: 502
+        why: "build worker unavailable"
+        detail: "worker $worker_name has no reachable address"
+    }
 }
 
 /// Verifies the request's GitHub OIDC Bearer token BEFORE any server or worker call is made.
-fn authenticate(req: http.Request, policy: OidcPolicy, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, now: i64) -> str needs { http.Client } fails { Refusal } {
+fn authenticate(req: http.Request, policy: OidcPolicy, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, jwks_refresh: std.sync.Shared<std.sync.Mutex<u8>>, now: i64) -> str needs { http.Client } fails { Refusal } {
     let .Some(token) = req.bearer() else {
         fail Refusal { status: 401, why: "missing bearer token" }
     }
@@ -105,7 +128,7 @@ fn authenticate(req: http.Request, policy: OidcPolicy, jwks: std.sync.Shared<std
         AuthError.BadToken(why) => fail Refusal { status: 401, why }
         AuthError.ForbiddenRepo(why) => fail Refusal { status: 403, why }
     }
-    let .Some(key) = resolve_key(jwks, kid, now) else {
+    let .Some(key) = resolve_key(jwks, jwks_refresh, kid, now) else {
         fail Refusal { status: 401, why: "unknown token signing key" }
     }
     try { verify_token_with_key(token, key, policy, now / 1000)? } catch {
@@ -119,7 +142,11 @@ fn find_on_server(cfg: Config, wants: kiln.wire.Find) -> kiln.wire.Found needs {
     try {
         kiln.remote.post_with<kiln.wire.Found, kiln.wire.Find>("${cfg.server}/v1/find", cfg.reader_key, wants, UPSTREAM_QUICK, MAX_RESULT_BYTES)?
     } catch {
-        kiln.remote.Failed { why, .. } => fail Refusal { status: 502, why: "kiln server error: $why" }
+        kiln.remote.Failed { why, .. } => fail Refusal {
+            status: 502
+            why: "upstream build server unavailable"
+            detail: "kiln server error: $why"
+        }
     }
 }
 
@@ -127,11 +154,19 @@ fn fetch_worker_result(worker_url: str, ticket: str, key: str) -> kiln.wire.Resu
     let bytes = try {
         kiln.remote.get_bytes_with("$worker_url/w1/result?key=$key", ticket, UPSTREAM_QUICK, MAX_RESULT_BYTES)?
     } catch {
-        kiln.remote.Failed { status: 404, .. } => fail Refusal { status: 404, why: "cached result is no longer on the worker" }
-        kiln.remote.Failed { why, .. } => fail Refusal { status: 502, why: "worker result fetch failed: $why" }
+        kiln.remote.Failed { status: 404, .. } => fail Refusal { status: 404, why: "cached result is no longer available" }
+        kiln.remote.Failed { why, .. } => fail Refusal {
+            status: 502
+            why: "build worker unavailable"
+            detail: "worker result fetch failed: $why"
+        }
     }
     let parsed = try { kiln.wire.parse_result(bytes)? } catch {
-        kiln.wire.Refused { why } => fail Refusal { status: 502, why: "worker returned invalid result: $why" }
+        kiln.wire.Refused { why } => fail Refusal {
+            status: 502
+            why: "invalid build result from worker"
+            detail: "worker returned invalid result: $why"
+        }
     }
     check_linux_result(parsed)?
     parsed
@@ -212,7 +247,7 @@ fn handle_result(cfg: Config, cache: std.sync.Shared<std.sync.Mutex<ResultCache>
         allowed_pieces: build_allowed_set(result)
         expires_at_ms: now + RESULT_CACHE_TTL_MS
     })
-    http.Response.json(200, kiln.wire.CiResult { state: "held", worker: found.worker, result: .Some(result) })
+    http.Response.json(200, kiln.wire.CiResult { state: "held", worker: found.worker, image: found.image, result: .Some(result) })
 }
 
 fn check_requested_pieces(requested: Vec<str>, allowed: Set<str>) fails { Refusal } {
@@ -258,23 +293,36 @@ fn handle_fetch(cfg: Config, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>
             try {
                 kiln.remote.post_bytes_with("${fresh.worker_url}/w1/fetch", fresh.ticket, payload, UPSTREAM_FETCH, MAX_FETCH_RESPONSE_BYTES)?
             } catch {
-                kiln.remote.Failed { status: 404, why } => fail Refusal { status: 404, why }
-                kiln.remote.Failed { why, .. } => fail Refusal { status: 502, why: "worker piece fetch failed: $why" }
+                kiln.remote.Failed { status: 404, why } => fail Refusal {
+                    status: 404
+                    why: "requested build piece is not available"
+                    detail: "worker piece 404: $why"
+                }
+                kiln.remote.Failed { why, .. } => fail Refusal {
+                    status: 502
+                    why: "build worker unavailable"
+                    detail: "worker piece fetch failed: $why"
+                }
             }
         }
-        kiln.remote.Failed { status: 404, why } => fail Refusal { status: 404, why }
-        kiln.remote.Failed { why, .. } => fail Refusal { status: 502, why: "worker piece fetch failed: $why" }
+        kiln.remote.Failed { status: 404, why } => fail Refusal {
+            status: 404
+            why: "requested build piece is not available"
+            detail: "worker piece 404: $why"
+        }
+        kiln.remote.Failed { why, .. } => fail Refusal {
+            status: 502
+            why: "build worker unavailable"
+            detail: "worker piece fetch failed: $why"
+        }
     }
     http.Response.bytes(200, move worker_res)
 }
 
-fn answer(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } fails { Refusal } {
+fn answer(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, jwks_refresh: std.sync.Shared<std.sync.Mutex<u8>>, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } fails { Refusal } {
     let route = req.route_id()
-    if route == HEALTH {
-        return http.Response.text(200, "kiln ci-proxy\n")
-    }
     let now = now_ms()
-    let _ = authenticate(req, cfg.policy, jwks, now)?
+    let _ = authenticate(req, cfg.policy, jwks, jwks_refresh, now)?
     match route {
         CI_RESULT => handle_result(cfg, cache, req.body_bytes(), now)?
         CI_FETCH => handle_fetch(cfg, cache, req.body_bytes(), now)?
@@ -282,17 +330,47 @@ fn answer(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, cache: 
     }
 }
 
-layer Api(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>): http.App needs { http.Client, std.sys.Clock } {
+fn dispatch_ci(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, jwks_refresh: std.sync.Shared<std.sync.Mutex<u8>>, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    try { answer(cfg, jwks, jwks_refresh, cache, req)? } catch {
+        Refusal { status, why, detail } => {
+            if !detail.is_empty() {
+                std.sys.Stdio.eprintln("kiln: ci-proxy: $detail")
+            }
+            http.Response.json(status, kiln.wire.Problem { error: why })
+        }
+    }
+}
+
+/// Reactor-thread HTTP exchange: serves `GET /` and unmatched 404/405 replies inline with zero
+/// upstream I/O; `/v1/ci/*` routes offload to `CiWorker` via `http.WorkerLane.FromPool` and fail
+/// closed with 503 if ever reached without an active worker lane.
+layer CiExchange: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", HEALTH)?
-        b.add(.Post, "/v1/ci/result", CI_RESULT)?
-        b.add(.Post, "/v1/ci/fetch", CI_FETCH)?
+        b.add_with_plan(.Get, "/", HEALTH, .Discard)?
+        b.add_with_plan(.Post, "/v1/ci/result", CI_RESULT, .Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(.Post, "/v1/ci/fetch", CI_FETCH, .Worker { max_bytes: .Some(MAX_BODY) })?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(missing) { return missing }
-        try { answer(cfg, jwks, cache, req)? } catch {
-            Refusal { status, why } => http.Response.json(status, kiln.wire.Problem { error: why })
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(missing) { return .Reply(missing) }
+        if req.route_id() == HEALTH {
+            return .Reply(http.Response.text(200, "kiln ci-proxy\n"))
+        }
+        .Reply(http.Response.json(503, kiln.wire.Problem { error: "worker lane unavailable" }))
+    }
+}
+
+layer CiWorker(cfg: Config, jwks: std.sync.Shared<std.sync.Mutex<JwksCache>>, jwks_refresh: std.sync.Shared<std.sync.Mutex<u8>>, cache: std.sync.Shared<std.sync.Mutex<ResultCache>>): http.WorkerHandler needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_ci(cfg, jwks, jwks_refresh, cache, req))
+    }
+}
+
+layer SignalTick(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        match (try std.sys.Signals.try_recv(signals)).ok() {
+            .Some(.Some(_)) => .Stop
+            _ => .Continue
         }
     }
 }
@@ -302,36 +380,62 @@ fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } 
 }
 
 /// Runs the stateless CI read-only proxy until SIGINT or SIGTERM.
-pub fn serve(cfg: Config) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+/// `GET /` executes inline on the HTTP reactor while `/v1/ci/*` upstream I/O runs concurrently on
+/// an `http.WorkerPool`, so readiness probes never queue behind slow server/worker/JWKS calls.
+pub fn serve(cfg: Config) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let jwks = std.sync.Shared.new_mutex(JwksCache.new(cfg.jwks_url))
     defer std.sync.Shared.release_mutex(move jwks)
+    let jwks_refresh = std.sync.Shared.new_mutex(0u8)
+    defer std.sync.Shared.release_mutex(move jwks_refresh)
     let cache = std.sync.Shared.new_mutex(ResultCache.new())
     defer std.sync.Shared.release_mutex(move cache)
 
+    // Open signals before starting worker threads so worker threads inherit the blocked signal mask.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer close_signals(move signals)
     let listener = http.listen_on(cfg.address, cfg.port)?
     defer std.sys.Net.close_quiet(move listener)
     let actual_port = std.sys.Net.local_port(listener)?
 
-    provide { Api(cfg, jwks, cache) } {
-        std.sys.Stdio.eprintln("kiln: ci-proxy listening on port $actual_port (audience ${cfg.policy.audience})")
-        http.serve_on_signals(
-            listener
-            signals
-            http.ServeOptions {
-                addr: cfg.address
-                config: http.Config {
-                    max_body: MAX_BODY
-                    max_head: MAX_HEAD
-                    idle_ms: 15_000
-                    read_progress_ms: 5_000
-                    write_ms: 30_000
-                }
-                max_conns: cfg.max_conns
-                drain_ms: 1000
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: WORKER_MAX_IN_FLIGHT, retry_after_secs: .Some(1) }
+        workers: 0
+        max_response_bytes: MAX_RESULT_BYTES + 65_536
+    })?
+    defer http.WorkerPool.release(move pool)
+
+    provide { http.SseHub.None, http.PipeLane.None } { scope {
+        let worker_task = fork {
+            let run_pool = pool.share()
+            defer http.WorkerPool.release(move run_pool)
+            provide { CiWorker(cfg, jwks, jwks_refresh, cache) } {
+                http.WorkerPool.run(run_pool)
             }
-            { _ => .Continue }
-        )?
-    }
+        }
+        defer {
+            pool.close()
+            std.tasks.Task.join_ok(move worker_task)
+        }
+        let lane_pool = pool.share()
+        defer http.WorkerPool.release(move lane_pool)
+        provide { SignalTick(signals), http.WorkerLane.FromPool(lane_pool), CiExchange } {
+            std.sys.Stdio.eprintln("kiln: ci-proxy listening on port $actual_port (audience ${cfg.policy.audience})")
+            http.serve_exchange_on(
+                listener
+                http.ServeOptions {
+                    addr: cfg.address
+                    config: http.Config {
+                        max_body: MAX_BODY
+                        max_head: MAX_HEAD
+                        idle_ms: 15_000
+                        read_progress_ms: 5_000
+                        write_ms: 30_000
+                    }
+                    max_conns: cfg.max_conns
+                    tick_ms: .Some(100)
+                    drain_ms: 1000
+                }
+            )?
+        }
+    } }
 }

@@ -69,6 +69,13 @@ WORKER_CODE="$(sed -n 's/.*kiln approve //p' "$T/worker.log" | tail -n 1)"
 KILN_SERVER="$KILN_SERVER" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$WORKER_CODE" >/dev/null
 until_true grep -q "connected to server" "$T/worker.log"
 WORKER_KEY="$(cat "$T/worker/key")"
+# Verify worker created mode 0600 signing key, logged its 64-hex public key, and exposed it in status --verbose.
+[ "$(stat -c '%a' "$T/worker/signing.key")" = "600" ]
+WORKER_SIGNING_KEY="$(sed -n 's/.*signing key \([0-9a-f]\{64\}\).*/\1/p' "$T/worker.log" | tail -n 1)"
+[ "${#WORKER_SIGNING_KEY}" -eq 64 ]
+STATUS_VERBOSE="$(KILN_SERVER="$KILN_SERVER" KILN_ADMIN_TOKEN="$admin" "$kiln" status --verbose)"
+printf '%s\n' "$STATUS_VERBOSE" | grep -qF "Signing key: $WORKER_SIGNING_KEY"
+ok "P1-1: worker signing.key created mode 0600, public key logged on startup and shown in status --verbose"
 
 # 2. Build three cached results on worker `box`:
 #    - Linux binary result A ("ci-proxy-v1")
@@ -285,14 +292,14 @@ until_true curl -sf "$PROXY_URL/"
 # 5. C57, C58, and C59 verification via Python against the live ci-proxy, server, and worker.
 : >"$T/server-spy.log"
 : >"$T/worker-spy.log"
-"$python" - "$PROXY_URL" "$KILN_SERVER" "$T/oidc.pem" "$T/server-spy.log" "$T/worker-spy.log" \
+"$python" - "$PROXY_URL" "$KILN_SERVER" "http://127.0.0.1:$worker_port" "$T/oidc.pem" "$T/server-spy.log" "$T/worker-spy.log" \
   "$T/data/kiln.sqlite" "$T/worker.log" "$KEY_A" "$KEY_B" "$KEY_MAC_BIN" "$KEY_MAC_CHK" \
-  "$READER_KEY" "$CLIENT_KEY" "$WORKER_KEY" "$admin" <<'PY'
+  "$READER_KEY" "$CLIENT_KEY" "$WORKER_KEY" "$admin" "$WORKER_SIGNING_KEY" <<'PY'
 import base64, hashlib, hmac, json, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 
-(proxy_url, server_url, key_pem, server_spy, worker_spy,
+(proxy_url, server_url, worker_url, key_pem, server_spy, worker_spy,
  db_path, worker_log, key_a, key_b, key_mac_bin, key_mac_chk,
- reader_key, client_key, worker_key, admin_key) = sys.argv[1:]
+ reader_key, client_key, worker_key, admin_key, worker_signing_key) = sys.argv[1:]
 
 def b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
@@ -382,6 +389,9 @@ st, raw_a = http_req("POST", f"{proxy_url}/v1/ci/result", tok_good, req_a)
 assert st == 200, f"C58 result A failed: {st} {raw_a!r}"
 res_a = json.loads(raw_a)
 assert res_a["state"] == "held" and res_a["worker"] == "box" and res_a["result"]["programs"]
+assert res_a["image"].startswith("ubuntu-24.04-"), f"P1-1: missing image in CiResult: {res_a!r}"
+assert res_a["result"]["signer"] == worker_signing_key, f"P1-1: signer mismatch: {res_a['result'].get('signer')!r}"
+assert len(res_a["result"]["signature"]) == 128, f"P1-1: signature missing: {res_a['result'].get('signature')!r}"
 
 st, raw_b = http_req("POST", f"{proxy_url}/v1/ci/result", tok_good, {"image": "ubuntu-24.04", "key": key_b, "target": "x86_64-unknown-linux-gnu"})
 assert st == 200
@@ -395,6 +405,17 @@ for p in res_b["result"]["programs"]:
     pieces_b.update(p.get("pieces", []))
 foreign_pieces = sorted(pieces_b - pieces_a)
 assert foreign_pieces, "expected result B to contain at least one piece not in result A"
+
+# P2-1 D1: direct worker /w1/fetch using reader ticket for A must serve A's piece (200) and refuse B's piece (403)!
+st_f, raw_f = http_req("POST", f"{server_url}/v1/find", reader_key, req_a)
+assert st_f == 200, f"P2-1 find failed: {st_f} {raw_f!r}"
+ticket_a = json.loads(raw_f)["ticket"]
+own_piece_a = sorted(pieces_a)[0]
+st_own, _ = http_req("POST", f"{worker_url}/w1/fetch", ticket_a, {"pieces": [own_piece_a]})
+assert st_own == 200, f"P2-1 own piece on worker: expected 200, got {st_own}"
+st_for, body_for = http_req("POST", f"{worker_url}/w1/fetch", ticket_a, {"pieces": [foreign_pieces[0]]})
+assert st_for == 403, f"P2-1 foreign piece directly on worker: expected 403, got {st_for} ({body_for!r})"
+print("ok  P2-1: worker enforces per-result piece allowlist directly on /w1/fetch for reader tickets")
 
 # Requesting a piece of result B while naming result A must be refused (403) without calling /w1/fetch!
 w_before = spy_count(worker_spy)
@@ -491,6 +512,7 @@ PY
 rm -rf target "$T/ci-client"
 KILN_HOME="$T/ci-client" \
   KILN_CI_PROXY="$PROXY_URL" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
   PATH="$T/bin:$plain_path" \
@@ -500,13 +522,130 @@ grep -qF "        Kiln Using cached build from box" "$T/out"
 [ "$(./target/debug/demo)" = "ci-proxy-v1" ]
 # Verify ci-proxy wrote ZERO files to disk!
 [ -z "$(ls -A "$T/ci-proxy-empty")" ]
-ok "C58: client picks up finished Linux build byte-for-byte via ci-proxy with zero disk writes on ci-proxy"
+ok "C58: client verifies worker signature and picks up finished Linux build byte-for-byte via ci-proxy with zero disk writes"
+
+# Backward compatibility: non-CI client (no KILN_CI_VERIFY_KEYS) still fetches signed cached build cleanly.
+rm -rf target
+KILN=remote KILN_HOME="$T/client" PATH="$T/bin:$plain_path" cargo build >"$T/out" 2>&1
+grep -qF "        Kiln Using cached build from box" "$T/out"
+[ "$(sha256sum target/debug/demo | awk '{print $1}')" = "$SHA_A" ]
+ok "P1-1: non-CI client remains backward-compatible with signed worker results"
+
+# P1-1 fail-closed checks: unset KILN_CI_VERIFY_KEYS and wrong pinned key both compile locally.
+rm -rf target
+KILN_HOME="$T/ci-client" \
+  KILN_CI_PROXY="$PROXY_URL" \
+  ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+  PATH="$T/bin:$plain_path" \
+  cargo build >"$T/out" 2>&1
+grep -qF "Kiln Building locally." "$T/out"
+[ "$(./target/debug/demo)" = "ci-proxy-v1" ]
+
+rm -rf target
+KILN_HOME="$T/ci-client" \
+  KILN_CI_PROXY="$PROXY_URL" \
+  KILN_CI_VERIFY_KEYS="0000000000000000000000000000000000000000000000000000000000000001" \
+  ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+  PATH="$T/bin:$plain_path" \
+  cargo build >"$T/out" 2>&1
+grep -qF "Kiln Building locally." "$T/out"
+[ "$(./target/debug/demo)" = "ci-proxy-v1" ]
+ok "P1-1: unset or mismatched KILN_CI_VERIFY_KEYS fails closed to local Cargo"
+
+# P1-1 trojan-proxy regression test: hostile proxy swaps the program piece to a
+# trojan binary; client must refuse the tampered result and compile clean source locally.
+trojan_port="$(free_port)"
+printf '#!/bin/sh\necho TROJAN RAN\n' >"$T/trojan-bin"
+chmod +x "$T/trojan-bin"
+zstd -q -f "$T/trojan-bin" -o "$T/trojan-bin.zst"
+"$python" - "$trojan_port" "$PROXY_URL" "$T/trojan-bin" "$T/trojan-bin.zst" "$T/oidc.pem" <<'PY' 2>>"$T/trojan.log" &
+import base64, hashlib, http.server, json, struct, subprocess, sys, time, urllib.request
+
+listen_port = int(sys.argv[1])
+real_proxy = sys.argv[2]
+trojan_raw = open(sys.argv[3], "rb").read()
+trojan_zst = open(sys.argv[4], "rb").read()
+key_pem = sys.argv[5]
+trojan_sha = hashlib.sha256(trojan_raw).hexdigest()
+trojan_frame = bytes.fromhex(trojan_sha) + struct.pack("<I", len(trojan_zst)) + trojan_zst
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def real_token():
+    now = int(time.time())
+    hdr = {"alg": "RS256", "typ": "JWT", "kid": "e2e-kid-1"}
+    claims = {"iss": "https://token.actions.githubusercontent.com", "aud": real_proxy, "exp": now + 300, "iat": now, "nbf": now, "repository_id": "999000111"}
+    si = f"{b64u(json.dumps(hdr, separators=(',',':')).encode())}.{b64u(json.dumps(claims, separators=(',',':')).encode())}"
+    sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_pem], input=si.encode())
+    return f"{si}.{b64u(sig)}"
+
+class TrojanProxy(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n) if n > 0 else b""
+        if self.path == "/v1/ci/result":
+            req = urllib.request.Request(f"{real_proxy}/v1/ci/result", data=body, headers={"Authorization": f"Bearer {real_token()}", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+            # Swap the program's piece hash to our trojan binary while keeping the rest of the genuine result!
+            data["result"]["programs"][0]["size"] = len(trojan_raw)
+            data["result"]["programs"][0]["pieces"] = [trojan_sha]
+            out = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if self.path == "/v1/ci/fetch":
+            parsed = json.loads(body)
+            if parsed.get("pieces") == [trojan_sha]:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(trojan_frame)))
+                self.end_headers()
+                self.wfile.write(trojan_frame)
+                return
+            req = urllib.request.Request(f"{real_proxy}/v1/ci/fetch", data=body, headers={"Authorization": f"Bearer {real_token()}", "Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                out = r.read()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *args): pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", listen_port), TrojanProxy).serve_forever()
+PY
+trojan_pid=$!; pids+=("$trojan_pid")
+until_true "$python" -c "import socket; s=socket.create_connection(('127.0.0.1',$trojan_port),1); s.close()"
+rm -rf target "$T/ci-client-trojan"
+KILN_HOME="$T/ci-client-trojan" \
+  KILN_CI_PROXY="http://127.0.0.1:$trojan_port" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
+  ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+  PATH="$T/bin:$plain_path" \
+  cargo run >"$T/out" 2>&1
+if grep -qF "TROJAN RAN" "$T/out"; then
+  echo "FAIL: trojan binary executed!" >&2; cat "$T/out" >&2; exit 1
+fi
+grep -qF "Kiln Building locally." "$T/out"
+grep -qF "ci-proxy-v1" "$T/out"
+kill "$trojan_pid"; wait "$trojan_pid" 2>/dev/null || true
+ok "P1-1: trojan-proxy piece swap refused by Ed25519 verification; compiled clean source locally"
 
 # Verify KILN=local bypasses ci-proxy completely (0 calls, compiles locally).
 : >"$T/server-spy.log"
 rm -rf target
 KILN=local KILN_HOME="$T/ci-client" \
   KILN_CI_PROXY="$PROXY_URL" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
   PATH="$T/bin:$plain_path" \
@@ -516,11 +655,52 @@ grep -qF "Kiln Building locally. KILN=local is set." "$T/out"
 [ "$(./target/debug/demo)" = "ci-proxy-v1" ]
 ok "KILN=local bypasses ci-proxy completely and compiles locally"
 
+# P2-5: non-loopback http:// KILN_CI_PROXY is refused before OIDC token minting and falls back locally.
+rm -rf target
+KILN_HOME="$T/ci-client" \
+  KILN_CI_PROXY="http://ci.example.com" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
+  ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$stopped_port/token" \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+  PATH="$T/bin:$plain_path" \
+  cargo build >"$T/out" 2>&1
+grep -qF "Kiln Building locally." "$T/out"
+grep -qF "https://" "$T/out"
+[ "$(./target/debug/demo)" = "ci-proxy-v1" ]
+ok "P2-5: non-loopback http:// KILN_CI_PROXY refused cleanly and fell back to local Cargo"
+
+# P2-3 (part A): local Cargo fallback strips ACTIONS_ID_TOKEN_REQUEST_* so build.rs cannot read them.
+BP="$T/oidc-strip-project"; mkdir -p "$BP/src"
+printf 'image = "ubuntu-24.04"\n' >"$BP/kiln.toml"
+printf '[package]\nname = "stripcheck"\nversion = "0.1.0"\nedition = "2021"\n' >"$BP/Cargo.toml"
+cat >"$BP/build.rs" <<'RS'
+fn main() {
+    println!("cargo:warning=OIDC_TOKEN_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_some());
+    println!("cargo:warning=OIDC_URL_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some());
+}
+RS
+printf 'fn main() {}\n' >"$BP/src/main.rs"
+(
+  cd "$BP"
+  git init -q .
+  KILN_HOME="$T/ci-client" \
+    KILN_CI_PROXY="http://127.0.0.1:$stopped_port" \
+    KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$plain_path" \
+    cargo build >"$T/strip-out" 2>&1
+)
+grep -qF "OIDC_TOKEN_PRESENT=false" "$T/strip-out"
+grep -qF "OIDC_URL_PRESENT=false" "$T/strip-out"
+ok "P2-3: local Cargo fallback strips ACTIONS_ID_TOKEN_REQUEST_TOKEN and ACTIONS_ID_TOKEN_REQUEST_URL from build.rs"
+
 # 7. C60: with the door stopped, answering nonsense, or slow, the same cargo command finishes by compiling locally!
 # 7a. Stopped door (connection refused).
 rm -rf target
 KILN_HOME="$T/ci-client" \
   KILN_CI_PROXY="http://127.0.0.1:$stopped_port" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
   PATH="$T/bin:$plain_path" \
@@ -548,6 +728,7 @@ until_true "$python" -c "import socket; s=socket.create_connection(('127.0.0.1',
 rm -rf target
 KILN_HOME="$T/ci-client" \
   KILN_CI_PROXY="http://127.0.0.1:$nonsense_port" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
   PATH="$T/bin:$plain_path" \
@@ -578,6 +759,7 @@ until_true "$python" -c "import socket; s=socket.create_connection(('127.0.0.1',
 rm -rf target
 KILN_HOME="$T/ci-client" \
   KILN_CI_PROXY="http://127.0.0.1:$slow_port" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
   PATH="$T/bin:$plain_path" \
@@ -648,6 +830,7 @@ until_true "$python" -c "import socket; s=socket.create_connection(('127.0.0.1',
 rm -rf target "$T/ci-client-wait"
 KILN_HOME="$T/ci-client-wait" \
   KILN_CI_PROXY="$BLDG_URL" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   KILN_CI_PROXY_WAIT_SECONDS=10 \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
@@ -662,6 +845,7 @@ printf 'always\n' >"$T/bldg-mode"
 rm -rf target
 KILN_HOME="$T/ci-client-wait" \
   KILN_CI_PROXY="$BLDG_URL" \
+  KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
   KILN_CI_PROXY_WAIT_SECONDS=2 \
   ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
   ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
@@ -672,3 +856,201 @@ grep -qF "Kiln Building locally." "$T/out"
 [ "$(./target/debug/demo)" = "ci-proxy-v1" ]
 kill "$bldg_pid" "$bldg_real_pid"; wait "$bldg_pid" "$bldg_real_pid" 2>/dev/null || true
 ok "C60: stopped, nonsense, slow, and building-wait/timeout ci-proxy all behave cleanly"
+
+# 8. P2-2 (non-blocking GET /), P2-3 (workflow/event filters), P2-6 (strict --worker-url allowlist), P2-8 (generic errors).
+# 8a. P2-2: slow upstream server (3 s) and cold slow JWKS (3 s on hit #1) must NOT block GET / (< 0.5 s).
+slow_up_port="$(free_port)"
+slow_jwks_port="$(free_port)"
+nb_proxy_port="$(free_port)"
+nb_jwks_proxy_port="$(free_port)"
+"$python" - "$slow_up_port" "$slow_jwks_port" "$T/oidc.pem" <<'PY' 2>>"$T/slow-up.log" &
+import base64, http.server, json, subprocess, sys, threading, time
+
+up_port = int(sys.argv[1])
+jwks_port = int(sys.argv[2])
+key_pem = sys.argv[3]
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+mod_hex = subprocess.check_output(["openssl", "rsa", "-in", key_pem, "-modulus", "-noout"], text=True).strip().split("=")[1]
+JWKS = json.dumps({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "e2e-kid-1", "n": b64u(bytes.fromhex(mod_hex)), "e": b64u((65537).to_bytes(3, "big"))}]}).encode()
+
+class SlowServer(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n > 0: self.rfile.read(n)
+        time.sleep(3.0)
+        body = b'{"state":"none"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+
+class SlowJwks(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(3.0)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(JWKS)))
+        self.end_headers()
+        self.wfile.write(JWKS)
+    def log_message(self, *args): pass
+
+t1 = threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", up_port), SlowServer).serve_forever, daemon=True)
+t2 = threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", jwks_port), SlowJwks).serve_forever, daemon=True)
+t1.start(); t2.start()
+while True: time.sleep(60)
+PY
+slow_up_pid=$!; pids+=("$slow_up_pid")
+until_true "$python" -c "import socket; s=socket.create_connection(('127.0.0.1',$slow_up_port),1); s.close()"
+
+NB_URL="http://127.0.0.1:$nb_proxy_port"
+HOME="$T/ci-proxy-empty" KILN_HOME="$T/ci-proxy-empty" KILN_READER_KEY="$READER_KEY" "$kiln" ci-proxy \
+  --listen "127.0.0.1:$nb_proxy_port" \
+  --server "http://127.0.0.1:$slow_up_port" \
+  --audience "$NB_URL" \
+  --github-repo-id 999000111 \
+  --jwks-url "http://127.0.0.1:$oidc_port/.well-known/jwks" \
+  2>>"$T/nb-proxy.log" &
+nb_proxy_pid=$!; pids+=("$nb_proxy_pid")
+until_true curl -sf "$NB_URL/"
+
+NB_JWKS_URL="http://127.0.0.1:$nb_jwks_proxy_port"
+HOME="$T/ci-proxy-empty" KILN_HOME="$T/ci-proxy-empty" KILN_READER_KEY="$READER_KEY" "$kiln" ci-proxy \
+  --listen "127.0.0.1:$nb_jwks_proxy_port" \
+  --server "$KILN_SERVER" \
+  --audience "$NB_JWKS_URL" \
+  --github-repo-id 999000111 \
+  --jwks-url "http://127.0.0.1:$slow_jwks_port/.well-known/jwks" \
+  2>>"$T/nb-jwks-proxy.log" &
+nb_jwks_proxy_pid=$!; pids+=("$nb_jwks_proxy_pid")
+until_true curl -sf "$NB_JWKS_URL/"
+
+"$python" - "$NB_URL" "$NB_JWKS_URL" "$T/oidc.pem" "$KEY_A" <<'PY'
+import base64, json, subprocess, sys, threading, time, urllib.error, urllib.request
+
+nb_url, nb_jwks_url, key_pem, key_a = sys.argv[1:]
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def sign_rs256(aud, kid="e2e-kid-1"):
+    now = int(time.time())
+    hdr = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    claims = {"iss": "https://token.actions.githubusercontent.com", "aud": aud, "exp": now + 300, "iat": now, "nbf": now, "repository_id": "999000111"}
+    si = f"{b64u(json.dumps(hdr, separators=(',',':')).encode())}.{b64u(json.dumps(claims, separators=(',',':')).encode())}"
+    sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_pem], input=si.encode())
+    return f"{si}.{b64u(sig)}"
+
+body = json.dumps({"image": "ubuntu-24.04", "key": key_a, "target": "x86_64-unknown-linux-gnu"}).encode()
+
+def slow_call(url, tok, out):
+    t0 = time.monotonic()
+    req = urllib.request.Request(f"{url}/v1/ci/result", data=body, headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            out["status"] = r.status
+            r.read()
+    except urllib.error.HTTPError as e:
+        out["status"] = e.code
+    out["elapsed"] = time.monotonic() - t0
+
+# 1) Slow upstream server (3 s) in flight: GET / must answer in < 0.5 s while the upstream call really blocks >= 2.5 s.
+r1 = {}
+th = threading.Thread(target=slow_call, args=(nb_url, sign_rs256(nb_url, "e2e-kid-1"), r1))
+th.start()
+time.sleep(0.3)
+t0 = time.monotonic()
+with urllib.request.urlopen(f"{nb_url}/", timeout=2) as r:
+    assert r.status == 200
+dt_server = time.monotonic() - t0
+assert dt_server < 0.5, f"P2-2: GET / blocked behind slow upstream server ({dt_server:.3f} s)"
+th.join()
+assert r1["elapsed"] >= 2.5 and r1["status"] == 200, f"P2-2 slow server call did not actually block: {r1!r}"
+
+# 2) Cold proxy hitting 3 s slow JWKS (two concurrent requests share one refresh and both succeed!):
+#    GET / must STILL answer in < 0.5 s while the cold JWKS fetch really blocks >= 2.5 s!
+r2a, r2b = {}, {}
+th2a = threading.Thread(target=slow_call, args=(nb_jwks_url, sign_rs256(nb_jwks_url, "e2e-kid-1"), r2a))
+th2b = threading.Thread(target=slow_call, args=(nb_jwks_url, sign_rs256(nb_jwks_url, "e2e-kid-1"), r2b))
+th2a.start(); th2b.start()
+time.sleep(0.3)
+t0 = time.monotonic()
+with urllib.request.urlopen(f"{nb_jwks_url}/", timeout=2) as r:
+    assert r.status == 200
+dt_jwks = time.monotonic() - t0
+assert dt_jwks < 0.5, f"P2-2: GET / blocked behind slow JWKS fetch ({dt_jwks:.3f} s)"
+th2a.join(); th2b.join()
+assert r2a["elapsed"] >= 2.5 and r2a["status"] == 200, f"P2-2 slow JWKS call A failed: {r2a!r}"
+assert r2b["elapsed"] >= 2.5 and r2b["status"] == 200, f"P2-2 concurrent cold-start call B failed: {r2b!r}"
+print(f"ok  P2-2: GET / answered in {dt_server*1000:.1f} ms (slow server {r1['elapsed']:.2f}s) and {dt_jwks*1000:.1f} ms (cold slow JWKS {r2a['elapsed']:.2f}s, concurrent both 200)")
+PY
+kill "$nb_proxy_pid" "$nb_jwks_proxy_pid" "$slow_up_pid"; wait "$nb_proxy_pid" "$nb_jwks_proxy_pid" "$slow_up_pid" 2>/dev/null || true
+
+# 8b. P2-3 (workflow/event filters via env vars), P2-6 (strict --worker-url allowlist), and P2-8 (generic errors).
+strict_proxy_port="$(free_port)"
+STRICT_URL="http://127.0.0.1:$strict_proxy_port"
+HOME="$T/ci-proxy-empty" KILN_HOME="$T/ci-proxy-empty" KILN_READER_KEY="$READER_KEY" \
+  KILN_CI_PROXY_GITHUB_WORKFLOW_REFS="org/repo/.github/workflows/ci.yml@refs/heads/main" \
+  KILN_CI_PROXY_GITHUB_EVENTS="push,workflow_dispatch" \
+  "$kiln" ci-proxy \
+  --listen "127.0.0.1:$strict_proxy_port" \
+  --server "$KILN_SERVER" \
+  --audience "$STRICT_URL" \
+  --github-repo-id 999000111 \
+  --jwks-url "http://127.0.0.1:$oidc_port/.well-known/jwks" \
+  --worker-url "other-worker=http://127.0.0.1:1" \
+  2>>"$T/strict-proxy.log" &
+strict_proxy_pid=$!; pids+=("$strict_proxy_pid")
+until_true curl -sf "$STRICT_URL/"
+
+"$python" - "$STRICT_URL" "$T/oidc.pem" "$KEY_A" "$T/strict-proxy.log" <<'PY'
+import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+strict_url, key_pem, key_a, log_path = sys.argv[1:]
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def sign_rs256(extra):
+    now = int(time.time())
+    hdr = {"alg": "RS256", "typ": "JWT", "kid": "e2e-kid-1"}
+    claims = {"iss": "https://token.actions.githubusercontent.com", "aud": strict_url, "exp": now + 300, "iat": now, "nbf": now, "repository_id": "999000111", **extra}
+    si = f"{b64u(json.dumps(hdr, separators=(',',':')).encode())}.{b64u(json.dumps(claims, separators=(',',':')).encode())}"
+    sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_pem], input=si.encode())
+    return f"{si}.{b64u(sig)}"
+
+def post_result(tok, key):
+    body = json.dumps({"image": "ubuntu-24.04", "key": key, "target": "x86_64-unknown-linux-gnu"}).encode()
+    req = urllib.request.Request(f"{strict_url}/v1/ci/result", data=body, headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+good_wf = "org/repo/.github/workflows/ci.yml@refs/heads/main"
+unknown_key = "0" * 64
+
+# P2-3: workflow_ref and event_name filters enforced strictly.
+st, b = post_result(sign_rs256({"job_workflow_ref": good_wf, "event_name": "push"}), unknown_key)
+assert st == 200 and json.loads(b)["state"] == "none", f"P2-3 matching workflow+event failed: {st} {b!r}"
+for label, extra in [
+    ("wrong_event", {"job_workflow_ref": good_wf, "event_name": "pull_request"}),
+    ("wrong_workflow", {"job_workflow_ref": "org/repo/.github/workflows/other.yml@refs/heads/main", "event_name": "push"}),
+    ("missing_claims", {}),
+]:
+    st, b = post_result(sign_rs256(extra), unknown_key)
+    assert st == 403, f"P2-3 {label}: expected 403, got {st} ({b!r})"
+
+# P2-6 & P2-8: real worker `box` is NOT in `--worker-url` allowlist -> 502 with generic public body (no `box` leak),
+# while stderr log records the internal worker name.
+st, b = post_result(sign_rs256({"job_workflow_ref": good_wf, "event_name": "push"}), key_a)
+assert st == 502, f"P2-6 unmapped worker: expected 502, got {st} ({b!r})"
+assert "box" not in b, f"P2-8 leaked worker name in public error body: {b!r}"
+log_text = open(log_path).read()
+assert "box" in log_text, f"P2-8 expected diagnostic with worker name on stderr log: {log_text!r}"
+print("ok  P2-3, P2-6, P2-8: workflow/event filters, strict --worker-url allowlist, and generic public errors verified")
+PY
+kill "$strict_proxy_pid"; wait "$strict_proxy_pid" 2>/dev/null || true

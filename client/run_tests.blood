@@ -247,3 +247,12 @@ test "become_with_env returns 127 on missing executable without mutating process
         }
     }
 }
+
+test "become_without_env returns 127 on missing executable without mutating process env" {
+    provide { std.sys.Host } {
+        provide { kiln.machine.Native } {
+            let code = kiln.machine.become_without_env(["/nonexistent/kiln-missing-binary-check"], ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"])
+            assert code == 127
+        }
+    }
+}
