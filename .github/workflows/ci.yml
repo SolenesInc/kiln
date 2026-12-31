@@ -44,6 +44,13 @@ jobs:
           blood check
           blood test
 
+      - name: Build and test kiln-net helper
+        run: |
+          rustc --version
+          cargo --version
+          cargo test --manifest-path net/Cargo.toml --locked
+          scripts/kiln-net-notices.py --check
+
       - name: Verify packaging contract and native Linux archive
         run: |
           bash tests/release-contract.sh
@@ -84,6 +91,13 @@ jobs:
           blood pkg fetch
           blood check
           blood test
+
+      - name: Build and test kiln-net helper
+        run: |
+          rustc --version
+          cargo --version
+          cargo test --manifest-path net/Cargo.toml --locked
+          scripts/kiln-net-notices.py --check
 
       - name: Verify packaging contract and native macOS archive
         run: |

@@ -243,10 +243,17 @@ const WORKER_FRESH_NS: i64 = 2_000_000_000
 /// has < 2,000 compiled `.rlib`s (29 Dec 2026), so 10,000 holds several projects without unbounded growth.
 const KIT_CACHE_LIMIT: u64 = 10_000
 
-/// In-worker stat-to-content cache for plain kit inputs and binaries across builds. Every cache
-/// hit is still verified against the zone's piece store via `kiln.pieces.has`.
+/// Cached worker-side content for one kit input or binary inode: either whole-file pieces
+/// or the expanded single-member `.a` archives of an `.rlib`.
+enum CachedInput {
+    Whole(kiln.pieces.Content)
+    Members(Vec<kiln.pieces.Content>)
+}
+
+/// In-worker stat-to-content cache for plain kit inputs, expanded `.rlib`s, and binaries across builds.
+/// Every cache hit is still verified against the zone's piece store via `kiln.pieces.has`.
 pub struct KitCache {
-    entries: Map<str, kiln.pieces.Content>
+    entries: Map<str, CachedInput>
 }
 
 pub fn KitCache.new() -> KitCache { KitCache { entries: Map.new() } }
@@ -332,6 +339,7 @@ fn build_steps(
         output: kiln.pieces.add(store, log)?.pieces
         messages: kiln.pieces.add(store, messages)?.pieces
         programs
+        target: w.request.target.clone()
     }
     let path = result_path(s, w.address)
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
@@ -398,6 +406,12 @@ fn is_worker_stat_stable(cutoff_ns: i64, at: std.sys.Stat) -> bool {
     at.modified.ns < cutoff_ns
 }
 
+/// Namespaced stat-cache keys keep whole-file entries (`"w:"`) separate from `.rlib` member
+/// expansion entries (`"m:"`) so a pooled `.rlib` used under `-force_load`/`-all_load` in one kit
+/// and positionally in another never collide or disable `.rlib` splitting.
+fn whole_cache_key(zone: str, at: std.sys.Stat) -> str { "w:${stat_cache_key(zone, at)}" }
+fn members_cache_key(zone: str, at: std.sys.Stat) -> str { "m:${stat_cache_key(zone, at)}" }
+
 fn store_has_all(store: kiln.pieces.Store, pieces: Vec<str>, mut touched: Set<str>) -> bool needs { std.sys.Fs } {
     for sum in pieces {
         if touched.contains(sum) { continue }
@@ -407,40 +421,121 @@ fn store_has_all(store: kiln.pieces.Store, pieces: Vec<str>, mut touched: Set<st
     true
 }
 
+fn lookup_whole_cached(
+    store: kiln.pieces.Store
+    zone: str
+    at: std.sys.Stat
+    cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, CachedInput>
+    mut touched: Set<str>
+    cutoff_ns: i64
+) -> Option<kiln.pieces.Content> needs { std.sys.Fs } {
+    let key = whole_cache_key(zone, at)
+    // Per-build deduplication (lock-free): the sandbox is dead, so an inode hashed in kit 1 is immutable for kits 2..N.
+    if seen.lookup(key) is .Some(.Whole(c)) { return .Some(c) }
+    if is_worker_stat_stable(cutoff_ns, at) {
+        let found = std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.lookup(key) })
+        if found is .Some(.Whole(c)) && store_has_all(store, c.pieces, mut touched) {
+            seen.insert(key, .Whole(c.clone()))
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+fn record_whole_result(
+    zone: str
+    at: std.sys.Stat
+    content: kiln.pieces.Content
+    cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, CachedInput>
+    mut touched: Set<str>
+    cutoff_ns: i64
+) {
+    for sum in content.pieces { let _ = touched.insert(sum.clone()) }
+    let key = whole_cache_key(zone, at)
+    seen.insert(key.clone(), .Whole(content.clone()))
+    if is_worker_stat_stable(cutoff_ns, at) {
+        std.sync.Shared.with_mutex(cache, { mut kc =>
+            if kc.entries.len() >= KIT_CACHE_LIMIT { kc.entries.clear() }
+            kc.entries.insert(key.clone(), .Whole(content.clone()))
+        })
+    }
+}
+
 fn add_cached(
     store: kiln.pieces.Store
     zone: str
     path: str
     at: std.sys.Stat
     cache: std.sync.Shared<std.sync.Mutex<KitCache>>
-    mut seen: Map<str, kiln.pieces.Content>
+    mut seen: Map<str, CachedInput>
     mut touched: Set<str>
     cutoff_ns: i64
     piece_workers: u64
 ) -> kiln.pieces.Content needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let key = stat_cache_key(zone, at)
-    // Per-build deduplication (lock-free): the sandbox is dead, so an inode hashed in kit 1 is immutable for kits 2..N.
-    if seen.lookup(key) is .Some(c) { return c }
-    let stable = is_worker_stat_stable(cutoff_ns, at)
-    if stable {
+    if lookup_whole_cached(store, zone, at, cache, mut seen, mut touched, cutoff_ns) is .Some(c) { return c }
+    let content = kiln.pieces.add_parallel(store, path, piece_workers)?
+    record_whole_result(zone, at, content.clone(), cache, mut seen, mut touched, cutoff_ns)
+    content
+}
+
+fn store_has_all_members(store: kiln.pieces.Store, members: Vec<kiln.pieces.Content>, mut touched: Set<str>) -> bool needs { std.sys.Fs } {
+    for m in members {
+        if !store_has_all(store, m.pieces, mut touched) { return false }
+    }
+    true
+}
+
+/// Checks `seen` and `KitCache` for an expandable `.rlib` without opening the file.
+fn lookup_rlib_cached(
+    store: kiln.pieces.Store
+    zone: str
+    at: std.sys.Stat
+    cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, CachedInput>
+    mut touched: Set<str>
+    cutoff_ns: i64
+) -> Option<CachedInput> needs { std.sys.Fs } {
+    let key = members_cache_key(zone, at)
+    if seen.lookup(key) is .Some(entry) { return .Some(entry) }
+    if is_worker_stat_stable(cutoff_ns, at) {
         let found = std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.lookup(key) })
-        if found is .Some(c) {
-            if store_has_all(store, c.pieces, mut touched) {
-                seen.insert(key, c.clone())
-                return c
+        if found is .Some(entry) {
+            let ok = match entry {
+                .Whole(c) => store_has_all(store, c.pieces, mut touched)
+                .Members(ms) => store_has_all_members(store, ms, mut touched)
+            }
+            if ok {
+                seen.insert(key, entry.clone())
+                return .Some(entry)
             }
         }
     }
-    let content = kiln.pieces.add_parallel(store, path, piece_workers)?
-    for sum in content.pieces { let _ = touched.insert(sum.clone()) }
-    seen.insert(key.clone(), content.clone())
-    if stable {
+    .None
+}
+
+fn record_rlib_result(
+    zone: str
+    at: std.sys.Stat
+    result: CachedInput
+    cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    mut seen: Map<str, CachedInput>
+    mut touched: Set<str>
+    cutoff_ns: i64
+) {
+    match result {
+        .Members(ms) => for m in ms { for sum in m.pieces { let _ = touched.insert(sum.clone()) } }
+        .Whole(c) => for sum in c.pieces { let _ = touched.insert(sum.clone()) }
+    }
+    let key = members_cache_key(zone, at)
+    seen.insert(key.clone(), result.clone())
+    if is_worker_stat_stable(cutoff_ns, at) {
         std.sync.Shared.with_mutex(cache, { mut kc =>
             if kc.entries.len() >= KIT_CACHE_LIMIT { kc.entries.clear() }
-            kc.entries.insert(key.clone(), content.clone())
+            kc.entries.insert(key.clone(), result.clone())
         })
     }
-    content
 }
 
 /// Reads from cargo's messages which programs the build made, and stores them.
@@ -456,7 +551,7 @@ fn collect(
     let target_real = std.sys.Fs.resolve(w.target)?
     let kits_real = std.sys.Fs.resolve(w.kits)?
     let cutoff_ns = std.sys.Clock.wall().ns - WORKER_FRESH_NS
-    let seen: Map<str, kiln.pieces.Content> = Map.new()
+    let seen: Map<str, CachedInput> = Map.new()
     let touched: Set<str> = Set.new()
     let out: Vec<kiln.wire.Program> = []
     for line in messages.lines() {
@@ -521,6 +616,42 @@ fn kit_of(file: str, at: std.sys.Stat) -> Option<str> needs { std.sys.Fs } fails
     if std.enc.is_lower_hex(id) { .Some(id.clone()) } else { .None }
 }
 
+fn member_content_key(c: kiln.pieces.Content) -> str {
+    if c.pieces.len() == 1 { "${c.size}:${c.pieces[0]}" } else { "${c.size}:${std.text.join(c.pieces, ",")}" }
+}
+
+fn next_free_name(mut seq: u64, used: Set<str>, suffix: str) -> str {
+    loop {
+        seq += 1
+        let cand = "$seq-$suffix"
+        if !used.contains(cand) { return cand }
+    }
+}
+
+fn flush_rlib_members(
+    store: kiln.pieces.Store
+    mut pending: Vec<str>
+    mut args: Vec<str>
+    mut inputs: Vec<kiln.wire.File>
+    mut seq: u64
+    mut used: Set<str>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if pending.is_empty() { return }
+    if pending.len() == 1 {
+        args.push("IN/${pending[0]}")
+        pending.clear()
+        return
+    }
+    let body = "${std.text.join(pending, "\n")}\n"
+    let bytes = std.bytes.of_str(body)
+    let pieces = kiln.pieces.add_bytes(store, bytes)?
+    let fl_name = next_free_name(mut seq, used, "rlibs.filelist")
+    let _ = used.insert(fl_name.clone())
+    inputs.push(kiln.wire.File { path: fl_name.clone(), size: bytes.len(), pieces })
+    args.push("FILELIST/$fl_name")
+    pending.clear()
+}
+
 fn read_kit(
     store: kiln.pieces.Store
     zone: str
@@ -528,7 +659,7 @@ fn read_kit(
     kits: str
     id: str
     kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
-    mut seen: Map<str, kiln.pieces.Content>
+    mut seen: Map<str, CachedInput>
     mut touched: Set<str>
     cutoff_ns: i64
     piece_workers: u64
@@ -536,7 +667,7 @@ fn read_kit(
     let dir = "$kits/$id"
     let _ = check_plain_stat(kits_real, kits, "$id/args")?
     let text = try { std.sys.Fs.read_text("$dir/args")? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => fail kiln.wire.Refused { why: "could not read link kit args" } }
-    let kit = kiln.wire.Kit { args: text.lines(), inputs: [] }
+    let raw_args = text.lines()
     // Verify `$id/in` itself is a real directory under `kits_real` (not a symlink).
     let in_dir = "$dir/in"
     let in_st = try { std.sys.Fs.lstat(in_dir)? } catch {
@@ -546,10 +677,184 @@ fn read_kit(
     if in_st.kind != .Dir || std.sys.Fs.resolve(in_dir)? != "$kits_real/$id/in" {
         fail kiln.wire.Refused { why: "$id/in is not a plain file" }
     }
-    for f in std.sys.Fs.list(in_dir)? {
+    // Validate every file in `$id/in` upfront so planted symlinks are always refused even if unreferenced.
+    let entries = std.sys.Fs.list(in_dir)?
+    let stats: Map<str, std.sys.Stat> = Map.new()
+    let used_names: Set<str> = Set.new()
+    for f in entries {
         let at = check_plain_stat(kits_real, kits, "$id/in/${f.name}")?
-        let content = add_cached(store, zone, "$in_dir/${f.name}", at, kit_cache, mut seen, mut touched, cutoff_ns, piece_workers)?
-        kit.inputs.push(kiln.wire.File { path: f.name.clone(), size: content.size, pieces: content.pieces })
+        stats.insert(f.name.clone(), at)
+        let _ = used_names.insert(f.name.clone())
+    }
+
+    // Parse `args` structurally so option values (such as `-install_name`) are never mistaken for
+    // positional `.rlib` inputs. Never expand inputs referenced by `-force_load`,
+    // `-exported_symbols_list`, `-order_file`, `-sectcreate`, an existing `FILELIST/`, or when
+    // `-all_load` is active.
+    let parsed_opt = (try kiln.mac_link.parse_args(raw_args)).ok()
+    let expandable: Set<str> = Set.new()
+    if parsed_opt is .Some(parsed) {
+        let has_all_load = false
+        let pinned: Set<str> = Set.new()
+        for item in parsed {
+            match item {
+                .Literal(tok) | .LinkerLiteral(tok) => if tok == "-all_load" { has_all_load = true }
+                .LinkerInput(leaf) => { let _ = pinned.insert(leaf.clone()) }
+                .Filelist(leaf) => {
+                    let _ = pinned.insert(leaf.clone())
+                    if (try std.sys.Fs.read_text("$in_dir/$leaf")).ok() is .Some(fl_text) {
+                        for line in fl_text.lines() {
+                            if !line.is_empty() { let _ = pinned.insert(line.clone()) }
+                        }
+                    }
+                }
+                .Input(_) => {}
+            }
+        }
+        if !has_all_load {
+            for item in parsed {
+                if item is .Input(leaf) {
+                    if leaf.ends_with(".rlib") && !pinned.contains(leaf) && stats.contains(leaf) {
+                        let _ = expandable.insert(leaf.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve all expandable `.rlib`s first: cache hits stay lock-free, and uncached `.rlib`s
+    // are hashed across a single flat worker pool bounded by `MAX_PIECE_WORKERS`.
+    let resolved_rlibs: Map<str, CachedInput> = Map.new()
+    let missed_leaves: Vec<str> = []
+    let missed_paths: Vec<str> = []
+    let missed_stats: Vec<std.sys.Stat> = []
+    let missed_seen: Set<str> = Set.new()
+    if parsed_opt is .Some(parsed) {
+        for item in parsed {
+            let .Input(leaf) = item else { continue }
+            if !expandable.contains(leaf) || resolved_rlibs.contains(leaf) || !missed_seen.insert(leaf.clone()) { continue }
+            if stats.lookup(leaf) is .Some(at) {
+                if lookup_rlib_cached(store, zone, at, kit_cache, mut seen, mut touched, cutoff_ns) is .Some(hit) {
+                    resolved_rlibs.insert(leaf.clone(), hit)
+                } else {
+                    missed_leaves.push(leaf.clone())
+                    missed_paths.push("$in_dir/$leaf")
+                    missed_stats.push(at)
+                }
+            }
+        }
+    }
+    if !missed_leaves.is_empty() {
+        let batch_res = kiln.ar.add_rlib_batch_parallel(store, missed_paths, piece_workers)?
+        for i in 0..missed_leaves.len() {
+            let leaf = missed_leaves[i]
+            let at = missed_stats[i]
+            let entry = match batch_res[i] {
+                .Some(ms) => CachedInput.Members(ms.clone())
+                .None => {
+                    let content = match lookup_whole_cached(store, zone, at, kit_cache, mut seen, mut touched, cutoff_ns) {
+                        .Some(c) => c
+                        .None => kiln.pieces.add_parallel(store, "$in_dir/$leaf", piece_workers)?
+                    }
+                    CachedInput.Whole(content)
+                }
+            }
+            record_rlib_result(zone, at, entry.clone(), kit_cache, mut seen, mut touched, cutoff_ns)
+            resolved_rlibs.insert(leaf.clone(), entry)
+        }
+    }
+
+    let kit = kiln.wire.Kit { args: [], inputs: [] }
+    let expanded_leaves: Set<str> = Set.new()
+    let member_names: Map<str, str> = Map.new()
+    let pending_fl: Vec<str> = []
+    let seq: u64 = 0
+
+    if parsed_opt is .Some(parsed) && !resolved_rlibs.is_empty() {
+        for item in parsed {
+            match item {
+                .Input(leaf) => {
+                    if resolved_rlibs.lookup(leaf) is .Some(.Members(ms)) {
+                        let _ = expanded_leaves.insert(leaf.clone())
+                        for m in ms {
+                            let mkey = member_content_key(m)
+                            let mname = if member_names.lookup(mkey) is .Some(existing) {
+                                existing
+                            } else {
+                                let fresh = next_free_name(mut seq, used_names, "m.a")
+                                let _ = used_names.insert(fresh.clone())
+                                member_names.insert(mkey, fresh.clone())
+                                kit.inputs.push(kiln.wire.File { path: fresh.clone(), size: m.size, pieces: m.pieces.clone() })
+                                fresh
+                            }
+                            pending_fl.push(mname)
+                        }
+                    } else {
+                        flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+                        kit.args.push("IN/$leaf")
+                    }
+                }
+                .Literal(tok) => {
+                    flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+                    kit.args.push(tok.clone())
+                }
+                .Filelist(leaf) => {
+                    flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+                    kit.args.push("FILELIST/$leaf")
+                }
+                .LinkerLiteral(tok) => {
+                    flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+                    kit.args.push("-Xlinker")
+                    kit.args.push(tok.clone())
+                }
+                .LinkerInput(leaf) => {
+                    flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+                    kit.args.push("-Xlinker")
+                    kit.args.push("IN/$leaf")
+                }
+            }
+        }
+        flush_rlib_members(store, mut pending_fl, mut kit.args, mut kit.inputs, mut seq, mut used_names)?
+    } else {
+        kit.args = raw_args
+    }
+
+    let plain_misses: Vec<str> = []
+    let plain_stats: Vec<std.sys.Stat> = []
+    for f in entries {
+        if expanded_leaves.contains(f.name) { continue }
+        if resolved_rlibs.lookup(f.name) is .Some(.Whole(c)) {
+            kit.inputs.push(kiln.wire.File { path: f.name.clone(), size: c.size, pieces: c.pieces })
+            continue
+        }
+        if stats.lookup(f.name) is .Some(at) {
+            if lookup_whole_cached(store, zone, at, kit_cache, mut seen, mut touched, cutoff_ns) is .Some(c) {
+                kit.inputs.push(kiln.wire.File { path: f.name.clone(), size: c.size, pieces: c.pieces })
+                continue
+            }
+            plain_misses.push(f.name.clone())
+            plain_stats.push(at)
+        }
+    }
+    if plain_misses.len() == 1 {
+        let name = plain_misses[0]
+        let content = add_cached(store, zone, "$in_dir/$name", plain_stats[0], kit_cache, mut seen, mut touched, cutoff_ns, piece_workers)?
+        kit.inputs.push(kiln.wire.File { path: name.clone(), size: content.size, pieces: content.pieces })
+    } else if plain_misses.len() > 1 {
+        let cap = std.num.min(piece_workers, plain_misses.len())
+        let batch = std.tasks.all_n<kiln.pieces.Content, std.sys.IoError>(plain_misses.len(), cap, { i =>
+            try { .Ok(kiln.pieces.add(store, "$in_dir/${plain_misses[i]}")?) } catch { e => .Err(e) }
+        })
+        match batch {
+            .Ok(contents) => {
+                for i in 0..plain_misses.len() {
+                    let c = contents[i].clone()
+                    record_whole_result(zone, plain_stats[i], c.clone(), kit_cache, mut seen, mut touched, cutoff_ns)
+                    kit.inputs.push(kiln.wire.File { path: plain_misses[i].clone(), size: c.size, pieces: c.pieces })
+                }
+            }
+            .Err(e) => fail e
+        }
     }
     kit
 }

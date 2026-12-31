@@ -1,0 +1,78 @@
+namespace kiln.client
+
+struct PrivateUrlCase {
+    url: str
+    plain_no_tailnet: bool
+    tunnel_no_tailnet: bool
+    with_tailnet: bool
+}
+
+test "private worker URL check accepts only http://<127/8 or 100.64/10>:<port> and rejects hostile forms" {
+    let cases: Vec<PrivateUrlCase> = [
+        // Hostile / spoofed forms must always be refused regardless of tailnet or tunnel capability:
+        PrivateUrlCase { url: "http://203.0.113.5", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://203.0.113.5:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.example.net", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.example.net:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://localhost:x@203.0.113.5", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.0.0.1:4380@203.0.113.5:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        // Trailing paths, missing ports, wrong schemes, DNS names, out-of-range IPs:
+        PrivateUrlCase { url: "http://127.0.0.1:4380/extra", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.0.0.1", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.0.0.1:0", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://127.0.0.1:65536", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "https://127.0.0.1:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://localhost:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://[::1]:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://100.63.255.255:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://100.128.0.0:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "http://0127.0.0.1:4380", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        PrivateUrlCase { url: "", plain_no_tailnet: false, tunnel_no_tailnet: false, with_tailnet: false }
+        // Allowed loopback (127.0.0.0/8) always:
+        PrivateUrlCase { url: "http://127.0.0.1:4380", plain_no_tailnet: true, tunnel_no_tailnet: true, with_tailnet: true }
+        PrivateUrlCase { url: "http://127.255.255.254:65535", plain_no_tailnet: true, tunnel_no_tailnet: true, with_tailnet: true }
+        // Allowed tailnet (100.64.0.0/10) with a tailnet interface or when tunnels are unavailable (routed host):
+        PrivateUrlCase { url: "http://100.64.0.1:4380", plain_no_tailnet: true, tunnel_no_tailnet: false, with_tailnet: true }
+        PrivateUrlCase { url: "http://100.127.255.254:1", plain_no_tailnet: true, tunnel_no_tailnet: false, with_tailnet: true }
+    ]
+    for c in cases {
+        assert kiln.wire.is_private_worker_url_allowed(c.url, false, false) == c.plain_no_tailnet
+        assert kiln.wire.is_private_worker_url_allowed(c.url, false, true) == c.tunnel_no_tailnet
+        assert kiln.wire.is_private_worker_url_allowed(c.url, true, false) == c.with_tailnet
+        assert kiln.wire.is_private_worker_url_allowed(c.url, true, true) == c.with_tailnet
+    }
+}
+
+test "is_loopback_url distinguishes loopback server URLs and rejects spoofed authorities" {
+    assert is_loopback_url("http://127.0.0.1:4380")
+    assert is_loopback_url("http://127.0.0.2:8080/v1")
+    assert is_loopback_url("http://localhost:8080")
+    assert is_loopback_url("https://[::1]:8443")
+    assert !is_loopback_url("http://127.example.net")
+    assert !is_loopback_url("http://127.example.net:8080")
+    assert !is_loopback_url("http://localhost:x@203.0.113.5")
+    assert !is_loopback_url("http://127.0.0.1:4380@203.0.113.5:4380")
+    assert !is_loopback_url("http://100.64.0.10:4380")
+    assert !is_loopback_url("https://kiln.example.com")
+    assert !is_loopback_url("http://localhost.evil.com:4380")
+    assert !is_loopback_url("")
+}
+
+test "failed private path cache remembers failures for 5 minutes and ignores corrupt files" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-priv-cache-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        assert !private_path_failed_recently(dir, "box", 1_000_000)
+        remember_private_path_failed(dir, "box", 1_000_000)
+        assert private_path_failed_recently(dir, "box", 1_000_000)
+        assert private_path_failed_recently(dir, "box", 1_299_999)
+        assert !private_path_failed_recently(dir, "box", 1_300_000)
+        assert !private_path_failed_recently(dir, "den", 1_000_000)
+
+        // Corrupt or unreadable files are ignored cleanly.
+        let _ = try std.sys.write_text("$dir/net/corrupt", "not-a-timestamp\n")
+        assert !private_path_failed_recently(dir, "corrupt", 1_000_000)
+    }
+}

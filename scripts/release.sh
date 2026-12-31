@@ -160,6 +160,7 @@ LICENSE 0644
 THIRD-PARTY-NOTICES.md 0644
 bin/cargo 0755
 bin/kiln 0755
+bin/kiln-net 0755
 release.json 0644
 EOF
   if [ "$os" = "linux" ]; then
@@ -283,19 +284,21 @@ PY
 
 verify_macos_codesign() {
   local bin="$1" require_dev_id="${2:-0}"
+  local bin_name
+  bin_name="$(basename "$bin")"
   need_cmd codesign
   need_cmd python3
 
   codesign --verify --strict --verbose=2 "$bin"
   local sig_out
   sig_out="$(codesign -dvv "$bin" 2>&1)"
-  printf 'Codesign info:\n'
+  printf 'Codesign info (%s):\n' "$bin_name"
   printf '%s\n' "$sig_out" | grep -E '^(Identifier|Format|Authority|Timestamp|Signed Time|TeamIdentifier|Runtime Version|CDHash)=|^(CodeDirectory|Signature)([ =]|$)' || true
 
-  python3 - "$sig_out" "$require_dev_id" <<'PY'
+  python3 - "$sig_out" "$require_dev_id" "$bin_name" <<'PY'
 import re, sys
 
-sig_out, req = sys.argv[1], sys.argv[2] == "1"
+sig_out, req, bin_name = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
 
 signature = ""
 team = ""
@@ -366,21 +369,20 @@ PY
 }
 
 inspect_binary_floor() {
-  local bin="$1" os="$2" arch="$3" require_dev_id="${4:-0}"
-  printf '== Binary inspection (%s/%s) ==\n' "$os" "$arch"
+  local bin="$1" os="$2" arch="$3" require_dev_id="${4:-0}" kind="${5:-kiln}"
+  printf '== Binary inspection (%s, %s/%s) ==\n' "$kind" "$os" "$arch"
   file "$bin"
   if [ "$os" = "linux" ]; then
     need_cmd readelf
-    need_cmd objdump
     local machine
     machine="$(readelf -h "$bin" | awk -F: '/Machine:/ {gsub(/^[[:space:]]+/, "", $2); print $2}')"
-    [ "$machine" = "Advanced Micro Devices X86-64" ] || die "unexpected ELF machine: '$machine'"
+    [ "$machine" = "Advanced Micro Devices X86-64" ] || die "unexpected ELF machine on $kind: '$machine'"
     printf 'ELF Machine: %s\n' "$machine"
 
     local dyn
     dyn="$(readelf -d "$bin")"
     if printf '%s\n' "$dyn" | grep -q '(RELR)'; then
-      die "Linux binary contains DT_RELR packed relative relocations (raises glibc floor unnecessarily)"
+      die "Linux $kind binary contains DT_RELR packed relative relocations (raises glibc floor unnecessarily)"
     fi
     printf 'DT_RELR: absent\n'
 
@@ -389,51 +391,70 @@ inspect_binary_floor() {
     printf 'Dynamic libraries:\n%s\n' "$needed"
     while IFS= read -r lib; do
       [ -n "$lib" ] || continue
-      case "$lib" in
-        libc.so.6|libm.so.6) ;;
-        *) die "unexpected dynamic library dependency on Linux binary: $lib" ;;
-      esac
+      if [ "$kind" = "kiln-net" ]; then
+        case "$lib" in
+          libc.so.6|libm.so.6|libgcc_s.so.1|ld-linux-x86-64.so.2) ;;
+          *) die "unexpected dynamic library dependency on Linux kiln-net binary: $lib" ;;
+        esac
+      else
+        case "$lib" in
+          libc.so.6|libm.so.6) ;;
+          *) die "unexpected dynamic library dependency on Linux binary: $lib" ;;
+        esac
+      fi
     done <<< "$needed"
 
     local glibc_vers max_glibc
     glibc_vers="$(readelf --dyn-syms -W "$bin" | sed -n 's/.*@\(GLIBC_[0-9][0-9.]*\).*/\1/p' | sort -Vu)"
     max_glibc="$(printf '%s\n' "$glibc_vers" | tail -n 1)"
     printf 'Minimum glibc floor: %s\n' "${max_glibc:-unknown}"
+    if [ -n "$max_glibc" ]; then
+      local newest
+      newest="$(printf '%s\nGLIBC_2.38\n' "$max_glibc" | sort -V | tail -n 1)"
+      if [ "$newest" != "GLIBC_2.38" ]; then
+        die "Linux $kind binary requires $max_glibc (exceeds maximum supported floor GLIBC_2.38)"
+      fi
+    fi
 
     local abi
     abi="$(readelf -n "$bin" | awk '/OS: Linux/ {print; exit}')"
     printf 'ELF ABI note: %s\n' "${abi:-none}"
 
-    local non_base
-    non_base="$(objdump -d "$bin" | awk '
-      /^[[:space:]]*[0-9a-f]+:/ {
-        # Extract mnemonic column (after raw hex bytes, separated by tab)
-        n = split($0, cols, "\t")
-        if (n >= 3) {
-          split(cols[3], op, /[[:space:]]+/)
-          m = op[1]
-          if (m ~ /^v[a-z0-9]+$/ || m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx)$/) {
-            count++
-            if (count <= 5) print cols[3]
+    if [ "$kind" = "kiln" ]; then
+      need_cmd objdump
+      local non_base
+      non_base="$(objdump -d "$bin" | awk '
+        /^[[:space:]]*[0-9a-f]+:/ {
+          # Extract mnemonic column (after raw hex bytes, separated by tab)
+          n = split($0, cols, "\t")
+          if (n >= 3) {
+            split(cols[3], op, /[[:space:]]+/)
+            m = op[1]
+            if (m ~ /^v[a-z0-9]+$/ || m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx)$/) {
+              count++
+              if (count <= 5) print cols[3]
+            }
           }
         }
-      }
-      END { print "COUNT=" (count + 0) }
-    ')"
-    local non_base_count
-    non_base_count="$(printf '%s\n' "$non_base" | awk -F= '/^COUNT=/ {print $2}')"
-    if [ "${non_base_count:-0}" -ne 0 ]; then
-      printf '%s\n' "$non_base" >&2
-      die "Linux binary contains $non_base_count AVX/BMI instructions (expected baseline x86-64)"
+        END { print "COUNT=" (count + 0) }
+      ')"
+      local non_base_count
+      non_base_count="$(printf '%s\n' "$non_base" | awk -F= '/^COUNT=/ {print $2}')"
+      if [ "${non_base_count:-0}" -ne 0 ]; then
+        printf '%s\n' "$non_base" >&2
+        die "Linux binary contains $non_base_count AVX/BMI instructions (expected baseline x86-64)"
+      fi
+      printf 'CPU ISA floor: x86-64 baseline (SSE2; 0 AVX/AVX2/BMI instructions)\n'
+    else
+      printf 'CPU ISA floor: x86-64 baseline (Rust target-cpu=x86-64; runtime CPUID dispatch in crypto/SIMD crates)\n'
     fi
-    printf 'CPU ISA floor: x86-64 baseline (SSE2; 0 AVX/AVX2/BMI instructions)\n'
   else
     need_cmd lipo
     need_cmd otool
     need_cmd codesign
     local archs
     archs="$(lipo -archs "$bin")"
-    [ "$archs" = "arm64" ] || die "unexpected Mach-O architectures: '$archs' (expected 'arm64')"
+    [ "$archs" = "arm64" ] || die "unexpected Mach-O architectures on $kind: '$archs' (expected 'arm64')"
     printf 'Mach-O arch: %s\n' "$archs"
 
     local libs
@@ -441,10 +462,17 @@ inspect_binary_floor() {
     printf 'Dynamic libraries:\n%s\n' "$libs"
     while IFS= read -r lib; do
       [ -n "$lib" ] || continue
-      case "$lib" in
-        /usr/lib/libSystem.B.dylib) ;;
-        *) die "unexpected dynamic library dependency on macOS binary: $lib" ;;
-      esac
+      if [ "$kind" = "kiln-net" ]; then
+        case "$lib" in
+          /usr/lib/*|/System/Library/Frameworks/*) ;;
+          *) die "unexpected dynamic library dependency on macOS kiln-net binary: $lib" ;;
+        esac
+      else
+        case "$lib" in
+          /usr/lib/libSystem.B.dylib) ;;
+          *) die "unexpected dynamic library dependency on macOS binary: $lib" ;;
+        esac
+      fi
     done <<< "$libs"
 
     printf 'Mach-O build version:\n'
@@ -508,6 +536,7 @@ cmd_verify_archive() {
   grep -q 'MIT License' "$work/extract/LICENSE" || die "extracted LICENSE missing MIT License header"
   grep -q 'Copyright (c) 2026 Victor Arias' "$work/extract/LICENSE" || die "extracted LICENSE missing copyright holder"
   [ -s "$work/extract/THIRD-PARTY-NOTICES.md" ] || die "extracted THIRD-PARTY-NOTICES.md is empty"
+  [ -s "$work/extract/bin/kiln-net" ] || die "extracted bin/kiln-net is empty"
 
   if [ -n "$repo_root" ]; then
     cmp -s "$work/extract/LICENSE" "$repo_root/LICENSE" || die "extracted LICENSE differs from repository LICENSE"
@@ -531,7 +560,8 @@ cmd_verify_archive() {
     read -r host_os host_arch <<< "$(detect_host_target)"
     [ "$host_os" = "$os" ] && [ "$host_arch" = "$arch" ] || die "--execute target $os/$arch does not match native host $host_os/$host_arch"
 
-    inspect_binary_floor "$work/extract/bin/kiln" "$os" "$arch" "$require_dev_id"
+    inspect_binary_floor "$work/extract/bin/kiln" "$os" "$arch" "$require_dev_id" kiln
+    inspect_binary_floor "$work/extract/bin/kiln-net" "$os" "$arch" "$require_dev_id" kiln-net
 
     # Offline --version check in a clean nonexistent KILN_HOME.
     local clean_home="$work/clean-home"
@@ -540,6 +570,14 @@ cmd_verify_archive() {
     [ "$got_ver" = "kiln $version" ] || die "kiln --version printed '$got_ver', expected 'kiln $version'"
     [ ! -e "$clean_home" ] || die "kiln --version unexpectedly created KILN_HOME"
     printf 'Offline launch: %s (clean KILN_HOME untouched)\n' "$got_ver"
+
+    # Offline helper check in the same clean environment.
+    KILN_HOME="$clean_home" "$work/extract/bin/kiln-net" --help >/dev/null
+    local helper_pub
+    helper_pub="$(KILN_HOME="$clean_home" "$work/extract/bin/kiln-net" key "$work/helper-test.key")"
+    [[ "$helper_pub" =~ ^[0-9a-f]{64}$ ]] || die "kiln-net key printed unexpected public key: '$helper_pub'"
+    [ ! -e "$clean_home" ] || die "kiln-net unexpectedly created KILN_HOME"
+    printf 'Offline helper launch: kiln-net key ok (clean KILN_HOME untouched)\n'
 
     # Verify bin/cargo wrapper passthrough, KILN=local handling, and sibling bin/kiln dispatch.
     mkdir -p "$work/stub-bin" "$work/plain-dir" "$work/kiln-dir"
@@ -634,6 +672,8 @@ cmd_package() {
   fi
   check_compiler "$cc_bin" "$os"
   need_cmd "$blood_bin"
+  need_cmd cargo
+  need_cmd rustc
   need_cmd tar
 
   local pkg="$source_dir/package.blood"
@@ -656,6 +696,9 @@ cmd_package() {
   [ -f "$source_dir/THIRD-PARTY-NOTICES.md" ] || die "missing $source_dir/THIRD-PARTY-NOTICES.md"
   [ -x "$source_dir/bin/cargo" ] || die "missing executable $source_dir/bin/cargo"
   [ -x "$source_dir/scripts/stamp-release.sh" ] || die "missing executable $source_dir/scripts/stamp-release.sh"
+  [ -x "$source_dir/scripts/kiln-net-notices.py" ] || die "missing executable $source_dir/scripts/kiln-net-notices.py"
+  [ -f "$source_dir/net/Cargo.toml" ] || die "missing $source_dir/net/Cargo.toml"
+  [ -f "$source_dir/net/Cargo.lock" ] || die "missing $source_dir/net/Cargo.lock"
 
   # On Linux, ensure every file under image/ is explicitly listed in the archive contract.
   local expected_img_id=""
@@ -680,8 +723,12 @@ cmd_package() {
   mkdir -p "$work/src" "$work/stage" "$work/cc" "$work/db"
   (
     cd "$source_dir"
-    tar --exclude='.git' --exclude='dist' --exclude='target' -cf - .
+    tar --exclude='.git' --exclude='dist' --exclude='target' --exclude='net/target' -cf - .
   ) | tar -xf - -C "$work/src"
+
+  "$work/src/scripts/kiln-net-notices.py" --check \
+    --manifest "$work/src/net/Cargo.toml" \
+    --notices "$work/src/THIRD-PARTY-NOTICES.md"
 
   local stamped_ver
   stamped_ver="$(sh "$work/src/scripts/stamp-release.sh" "$work/src")"
@@ -744,32 +791,65 @@ EOF
     die "blood build emitted the Clang loop-vectorization miscompile warning; refusing to package"
   fi
 
-  chmod 0755 "$work/kiln"
+  local rustc_ver_line
+  rustc_ver_line="$(rustc --version | head -n 1)"
+  (
+    cd "$work/src"
+    if [ "$skip_tests" = 0 ]; then
+      KILN=local CARGO_TARGET_DIR="$work/net-target" cargo test --manifest-path net/Cargo.toml --locked
+    fi
+    if [ "$os" = "linux" ]; then
+      KILN=local \
+      CARGO_TARGET_DIR="$work/net-target" \
+      CC="$cc_resolved" \
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$cc_resolved" \
+      RUSTFLAGS="-C target-cpu=x86-64 -C link-arg=-Wl,-z,nopack-relative-relocs" \
+      cargo build --manifest-path net/Cargo.toml --locked --release
+    else
+      KILN=local \
+      CARGO_TARGET_DIR="$work/net-target" \
+      CC="$cc_resolved" \
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$cc_resolved" \
+      cargo build --manifest-path net/Cargo.toml --locked --release
+    fi
+  )
+  cp "$work/net-target/release/kiln-net" "$work/kiln-net"
+
+  chmod 0755 "$work/kiln" "$work/kiln-net"
   if [ "$os" = "macos" ]; then
     strip -x "$work/kiln"
+    strip -x "$work/kiln-net"
     if [ "$sign_identity_set" = 1 ]; then
       local sign_cmd=(codesign --force --sign "$sign_identity" --options runtime --timestamp)
       if [ -n "$sign_keychain" ]; then
         sign_cmd+=(--keychain "$sign_keychain")
       fi
       "${sign_cmd[@]}" "$work/kiln"
+      "${sign_cmd[@]}" "$work/kiln-net"
       verify_macos_codesign "$work/kiln" 1
+      verify_macos_codesign "$work/kiln-net" 1
     else
       codesign --force --sign - --timestamp=none "$work/kiln"
+      codesign --force --sign - --timestamp=none "$work/kiln-net"
       verify_macos_codesign "$work/kiln" 0
-      printf 'release.sh: signed macOS binary ad hoc (not signed with Developer ID; not notarized)\n' >&2
+      verify_macos_codesign "$work/kiln-net" 0
+      printf 'release.sh: signed macOS binaries ad hoc (not signed with Developer ID; not notarized)\n' >&2
     fi
   else
     strip -x "$work/kiln"
+    strip "$work/kiln-net"
   fi
 
   local built_ver
   built_ver="$(KILN_HOME="$work/ver-home" "$work/kiln" --version)"
   [ "$built_ver" = "kiln $stamped_ver" ] || die "built binary reported '$built_ver', expected 'kiln $stamped_ver'"
+  KILN_HOME="$work/ver-home" "$work/kiln-net" --help >/dev/null
 
   mkdir -p "$work/stage/bin"
   cp "$work/kiln" "$work/stage/bin/kiln"
   chmod 0755 "$work/stage/bin/kiln"
+  cp "$work/kiln-net" "$work/stage/bin/kiln-net"
+  chmod 0755 "$work/stage/bin/kiln-net"
   cp "$source_dir/bin/cargo" "$work/stage/bin/cargo"
   chmod 0755 "$work/stage/bin/cargo"
   cp "$source_dir/LICENSE" "$work/stage/LICENSE"
@@ -825,6 +905,7 @@ EOF
       grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release | sed 's/^/linux_/'
     fi
     printf 'blood: %s\n' "$blood_ver_line"
+    printf 'rustc: %s\n' "$rustc_ver_line"
     printf 'compiler: %s (%s)\n' "$cc_resolved" "$("$cc_resolved" --version 2>&1 | sed -n '1p')"
     printf 'asset: %s\n' "$asset"
     printf 'sha256: %s\n' "$sha"
@@ -902,15 +983,19 @@ cmd_notarize_archive() {
   mktemp_dir work kiln-notarize
 
   mkdir -p "$work/extract" "$work/zip-stage"
-  tar -xzf "$archive" -C "$work/extract" bin/kiln
+  tar -xzf "$archive" -C "$work/extract" bin/kiln bin/kiln-net
   local bin="$work/extract/bin/kiln"
+  local helper="$work/extract/bin/kiln-net"
   [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] || die "notarize-archive: archive missing executable regular file bin/kiln"
+  [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || die "notarize-archive: archive missing executable regular file bin/kiln-net"
 
-  # Refuse to submit an ad-hoc, untimestamped, or non-hardened binary to Apple.
+  # Refuse to submit ad-hoc, untimestamped, or non-hardened binaries to Apple.
   verify_macos_codesign "$bin" 1
+  verify_macos_codesign "$helper" 1
 
   cp "$bin" "$work/zip-stage/kiln"
-  chmod 0755 "$work/zip-stage/kiln"
+  cp "$helper" "$work/zip-stage/kiln-net"
+  chmod 0755 "$work/zip-stage/kiln" "$work/zip-stage/kiln-net"
   local zip_path="$work/kiln-notarize.zip"
   ditto -c -k --norsrc "$work/zip-stage" "$zip_path"
 

@@ -1,0 +1,377 @@
+namespace kiln.team
+
+/// Why a team-address, fingerprint, or helper operation failed.
+@derive(Show, Eq)
+pub struct TeamError { pub why: str }
+
+/// A parsed server address: the plain HTTP(S) server URL (never containing `#`) and an optional
+/// 64-character lowercase hex public team key from after `#`.
+@derive(Show, Eq)
+pub struct Address {
+    pub server: str
+    pub team: str = ""
+}
+
+/// Crockford Base32 alphabet (32 symbols; omits I, L, O, U) used for 80-bit approval codes.
+const CODE_ALPHABET: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// 10 s tripwire for short-lived `kiln-net key` and `kiln-net sign` invocations.
+/// Measured on a Linux worker on 30 December 2026: cold `kiln-net key` create 76.9 ms, read 13.3 ms,
+/// `kiln-net sign` 7.7 ms (>125x headroom).
+const HELPER_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Whether `s` is a valid 32-byte Ed25519 public key in canonical 64-character lowercase hex.
+pub fn is_public_key(s: str) -> bool { kiln.wire.is_sum(s) }
+
+/// Whether `s` is a valid 64-byte Ed25519 signature in canonical 128-character lowercase hex.
+pub fn is_pass(s: str) -> bool { s.len() == 128 && std.enc.is_lower_hex(s) }
+
+fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 1 && url.byte(end - 1) == '/' {
+        if end >= 3 && url.byte(end - 2) == '/' && url.byte(end - 3) == ':' { break }
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+/// Parses a plain server URL (`https://kiln.example.com`) or team address
+/// (`https://kiln.example.com#<64-lower-hex-public-key>`), separating the URL from the fragment so
+/// the part after `#` is never sent to the server or written to logs.
+pub fn parse_address(raw: str) -> Address fails { TeamError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail TeamError { why: "server address must not be empty" }
+    }
+    if (try trimmed.find("#")).ok() is .Some(hash) {
+        let server = trim_trailing_slash(trimmed[0..hash].trim())
+        let team = trimmed[hash + 1..trimmed.len()].trim()
+        if server.is_empty() {
+            fail TeamError { why: "invalid team address: missing server URL before '#'" }
+        }
+        if !is_public_key(team) {
+            fail TeamError { why: "invalid team key in team address (expected 64 lowercase hex characters after '#')" }
+        }
+        return Address { server, team }
+    }
+    Address { server: trim_trailing_slash(trimmed), team: "" }
+}
+
+/// Strips any `#...` fragment and trailing slashes from a URL so a team key is never logged or
+/// displayed in errors, and paths join cleanly.
+pub fn strip_fragment(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (try trimmed.find("#")).ok() is .Some(hash) {
+        return trim_trailing_slash(trimmed[0..hash].trim())
+    }
+    trim_trailing_slash(trimmed)
+}
+
+/// Exact text signed by the team key for a machine's pass, and hashed for its approval code.
+/// Matches `pass_text` in `net/src/auth.rs`: `kiln member 1\n<role>\n<name>\n<net>\n`.
+pub fn pass_text(role: str, name: str, net: str) -> str fails { TeamError } {
+    if role != "client" && role != "worker" {
+        fail TeamError { why: "machine role must be 'client' or 'worker'" }
+    }
+    if !kiln.wire.is_name(name) {
+        fail TeamError { why: "invalid machine name '${kiln.cli.safe_text(name)}'" }
+    }
+    if !is_public_key(net) {
+        fail TeamError { why: "invalid public network key" }
+    }
+    "kiln member 1\n$role\n$name\n$net\n"
+}
+
+fn alphabet_char(idx: u8) -> u8 { CODE_ALPHABET.byte(idx.to_u64()) }
+
+fn is_code_char(b: u8) -> bool {
+    for i in 0..CODE_ALPHABET.len() {
+        if CODE_ALPHABET.byte(i) == b { return true }
+    }
+    false
+}
+
+/// Encodes the first 10 bytes (80 bits) of a SHA-256 digest as 4 groups of 4 Crockford Base32 chars,
+/// such as `K7QF-M2XD-9RTA-B4NW`.
+fn encode_fingerprint_bytes(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(19)
+    let block: u64 = 0
+    while block < 2 {
+        let base = block * 5
+        let b0 = digest[base]
+        let b1 = digest[base + 1]
+        let b2 = digest[base + 2]
+        let b3 = digest[base + 3]
+        let b4 = digest[base + 4]
+        let c0: u8 = (b0 >> 3) & 31
+        let c1: u8 = ((b0 & 7) << 2) | (b1 >> 6)
+        let c2: u8 = (b1 >> 1) & 31
+        let c3: u8 = ((b1 & 1) << 4) | (b2 >> 4)
+        let c4: u8 = ((b2 & 15) << 1) | (b3 >> 7)
+        let c5: u8 = (b3 >> 2) & 31
+        let c6: u8 = ((b3 & 3) << 3) | (b4 >> 5)
+        let c7: u8 = b4 & 31
+        if block == 1 { out.push_byte('-') }
+        out.push_byte(alphabet_char(c0))
+        out.push_byte(alphabet_char(c1))
+        out.push_byte(alphabet_char(c2))
+        out.push_byte(alphabet_char(c3))
+        out.push_byte('-')
+        out.push_byte(alphabet_char(c4))
+        out.push_byte(alphabet_char(c5))
+        out.push_byte(alphabet_char(c6))
+        out.push_byte(alphabet_char(c7))
+        block += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes the 80-bit approval code for `(role, name, net)`: first 80 bits of
+/// `SHA-256("kiln member 1\n<role>\n<name>\n<net>\n")` in Crockford Base32 (`XXXX-XXXX-XXXX-XXXX`).
+pub fn fingerprint(role: str, name: str, net: str) -> str fails { TeamError } {
+    let text = pass_text(role, name, net)?
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    encode_fingerprint_bytes(digest)
+}
+
+/// Whether `code` has the 80-bit fingerprint shape `XXXX-XXXX-XXXX-XXXX` in Crockford Base32.
+pub fn is_fingerprint_code(code: str) -> bool {
+    if code.len() != 19 { return false }
+    if code.byte(4) != '-' || code.byte(9) != '-' || code.byte(14) != '-' { return false }
+    for i in 0..19 {
+        if i == 4 || i == 9 || i == 14 { continue }
+        if !is_code_char(code.byte(i)) { return false }
+    }
+    true
+}
+
+/// Canonicalizes a user-typed approval code: uppercases fingerprint codes (`xxxx-xxxx-xxxx-xxxx` ->
+/// `XXXX-XXXX-XXXX-XXXX`) while leaving legacy 8-character lowercase hex codes untouched.
+pub fn normalize_code(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() == 19 && trimmed.byte(4) == '-' && trimmed.byte(9) == '-' && trimmed.byte(14) == '-' {
+        let up = std.bytes.Bytes.with_capacity(19)
+        for i in 0..19 {
+            let b = trimmed.byte(i)
+            up.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        let cand = up.to_str() ?? trimmed.clone()
+        if is_fingerprint_code(cand) { return cand }
+    }
+    trimmed
+}
+
+/// Whether `code` is safe to interpolate into `/v1/joining/{code}` as a single URL path segment.
+pub fn is_safe_code_segment(code: str) -> bool {
+    if code.is_empty() { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-') { return false }
+    }
+    true
+}
+
+/// Validates the server's `POST /v1/join` reply against this machine's local identity.
+/// Returns an optional user-facing note (for older servers without team-pass support), and refuses
+/// any code mismatch or any server-supplied fingerprint code on a non-verified join.
+pub fn check_join_reply(role: str, name: str, net_pub: str, answer: kiln.wire.Joined) -> str fails { TeamError } {
+    if answer.approved {
+        if !net_pub.is_empty() && !answer.net {
+            return "This server is older and does not support team passes yet; this machine will use the private path only."
+        }
+        return ""
+    }
+    if !net_pub.is_empty() && answer.net {
+        let local_code = fingerprint(role, name, net_pub)?
+        if answer.code != local_code {
+            fail TeamError {
+                why: "the server returned approval code '${kiln.cli.safe_text(answer.code)}' instead of this machine's fingerprint '$local_code'. Refusing to proceed."
+            }
+        }
+        return ""
+    }
+    // Non-verified join (plain URL or older server with net=false): never accept a code that
+    // could be normalized into a fingerprint code or smuggle escapes into terminal output.
+    if !is_safe_code_segment(answer.code) || is_fingerprint_code(normalize_code(answer.code)) {
+        fail TeamError {
+            why: "the server returned an unexpected approval code '${kiln.cli.safe_text(answer.code)}'. Refusing to proceed."
+        }
+    }
+    if !net_pub.is_empty() {
+        return "This server is older and does not support team passes yet; once approved, this machine will use the private path only."
+    }
+    ""
+}
+
+/// Verifies what the server returned from `GET /v1/joining/{code}` against `code`.
+/// Returns `.Some(pass_text)` when the machine has a network key whose recomputed fingerprint matches
+/// `code`, `.None` for a legacy machine without a network key, and fails on any mismatch or downgrade.
+pub fn check_joining(code: str, joining: kiln.wire.Joining) -> Option<str> fails { TeamError } {
+    if joining.net.is_empty() {
+        if is_fingerprint_code(code) {
+            fail TeamError {
+                why: "refused to approve $code: the server returned no network key for this fingerprint code. The server may have altered or downgraded the join request"
+            }
+        }
+        return .None
+    }
+    let text = try { pass_text(joining.role, joining.name, joining.net)? } catch {
+        TeamError { why } => fail TeamError {
+            why: "refused to approve $code: the server returned invalid machine details ($why)"
+        }
+    }
+    let expected = encode_fingerprint_bytes(std.crypto.sha256(std.bytes.of_str(text)))
+    if expected != code {
+        let safe_role = kiln.cli.safe_text(joining.role)
+        let safe_name = kiln.cli.safe_text(joining.name)
+        fail TeamError {
+            why: "refused to approve $code: the server returned $safe_role '$safe_name' whose network key gives code $expected instead of $code. The server may have swapped the machine's key or identity"
+        }
+    }
+    .Some(text)
+}
+
+fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(st) => st.kind == .File
+        .None => false
+    }
+}
+
+/// Locates the `kiln-net` helper sitting beside this `kiln` binary (checking both the invoked binary's
+/// folder and its resolved symlink target's folder, for managed installs like `<prefix>/bin/kiln`).
+pub fn find_helper() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let self_path = (try std.sys.Process.self_path()).ok() ?? ""
+    if self_path.is_empty() { return .None }
+    if (try std.path.parent(self_path)).ok() is .Some(dir) {
+        let cand = std.path.join(dir, "kiln-net")
+        if is_regular_file(cand) { return .Some(cand) }
+    }
+    let real = (try std.sys.Fs.resolve(self_path)).ok() ?? ""
+    if !real.is_empty() && real != self_path {
+        if (try std.path.parent(real)).ok() is .Some(dir) {
+            let cand = std.path.join(dir, "kiln-net")
+            if is_regular_file(cand) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+/// Creates (once, mode 0600) or loads an Ed25519 key file using `kiln-net key FILE` and returns its
+/// 64-character lowercase hex public key.
+pub fn ensure_key(helper: str, path: str) -> str needs { std.sys.Process } fails { TeamError } {
+    let c = std.sys.command(helper)
+    c.args = ["key", path.clone()]
+    c.timeout_ns = HELPER_TIMEOUT_NS
+    let out = try { std.sys.Process.run(c)? } catch {
+        std.sys.Nonzero { output } => {
+            let detail = kiln.cli.safe_text(output.stderr.trim())
+            fail TeamError { why: if detail.is_empty() { "kiln-net key failed" } else { detail } }
+        }
+        std.sys.IoError { kind, .. } => fail TeamError { why: "could not run kiln-net ($kind)" }
+    }
+    let pub_key = out.stdout.trim()
+    if !is_public_key(pub_key) {
+        fail TeamError { why: "kiln-net key returned an invalid public key" }
+    }
+    pub_key
+}
+
+/// Creates a fresh 32-byte Ed25519 key via `kiln-net key` in a sibling temp file and atomically
+/// replaces `path`. Used when a machine explicitly switches to a new team key.
+pub fn rotate_key(helper: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { TeamError, std.sys.IoError } {
+    let tmp = "$path.new"
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    let pub_key = try { ensure_key(helper, tmp)? } catch {
+        TeamError { why } => {
+            if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+            fail TeamError { why }
+        }
+    }
+    std.sys.Fs.rename(tmp, path)?
+    pub_key
+}
+
+/// Signs `text` with `key_path` using `kiln-net sign FILE` and returns the 128-character lowercase
+/// hex Ed25519 signature.
+pub fn sign_text(helper: str, key_path: str, text: str) -> str needs { std.sys.Process } fails { TeamError } {
+    let c = std.sys.command(helper)
+    c.args = ["sign", key_path.clone()]
+    c.timeout_ns = HELPER_TIMEOUT_NS
+    let child = try { std.sys.spawn_stdin(c)? } catch {
+        std.sys.IoError { kind, .. } => fail TeamError { why: "could not start kiln-net ($kind)" }
+    }
+    let write_err = (try child.write_all(std.bytes.of_str(text))).err()
+    let out = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { kind, .. } => fail TeamError { why: "kiln-net sign failed ($kind)" }
+    }
+    if out.timed_out {
+        fail TeamError { why: "kiln-net sign timed out" }
+    }
+    if out.status != (.Code { code: 0 }) {
+        let detail = kiln.cli.safe_text(out.stderr.trim())
+        fail TeamError { why: if detail.is_empty() { "kiln-net sign failed" } else { detail } }
+    }
+    if write_err is .Some(e) {
+        fail TeamError { why: "could not send pass text to kiln-net sign (${e.kind})" }
+    }
+    let sig = out.stdout.trim()
+    if !is_pass(sig) {
+        fail TeamError { why: "kiln-net sign returned an invalid signature" }
+    }
+    sig
+}
+
+/// Result of reading one newline-delimited JSON line from a `kiln-net` child's stdout.
+@derive(Eq, Show)
+pub enum LineRead {
+    Line(str)
+    Timeout
+    Eof
+}
+
+/// Buffers stdout chunks from a `kiln-net` child process into complete lines.
+pub struct LineReader {
+    buf: str = ""
+}
+
+/// Reads the next complete line from `child`'s stdout, waiting at most `timeout_ns` (0 polls once).
+pub fn LineReader.next(mut r: LineReader, mut child: std.sys.IoChild, timeout_ns: u64) -> LineRead needs { std.sys.Clock } {
+    if (try r.buf.find("\n")).ok() is .Some(nl) {
+        let line = r.buf[0..nl].trim()
+        r.buf = r.buf[nl + 1..r.buf.len()].clone()
+        return .Line(line)
+    }
+    let deadline = if timeout_ns == 0 { 0 } else { std.sys.Clock.now() + timeout_ns }
+    loop {
+        let wait_ns: u64 = if timeout_ns == 0 {
+            0
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .Timeout }
+            deadline - now
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stdout_within(mut chunk, wait_ns)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut || kind.is_interrupted() { return .Timeout }
+                return .Eof
+            }
+        }
+        if n == 0 {
+            if !r.buf.trim().is_empty() {
+                let tail = r.buf.trim()
+                r.buf = ""
+                return .Line(tail)
+            }
+            return .Eof
+        }
+        r.buf.push(std.text.from_utf8_lossy(chunk.view_of()))
+        if (try r.buf.find("\n")).ok() is .Some(nl) {
+            let line = r.buf[0..nl].trim()
+            r.buf = r.buf[nl + 1..r.buf.len()].clone()
+            return .Line(line)
+        }
+        if timeout_ns == 0 { return .Timeout }
+    }
+}

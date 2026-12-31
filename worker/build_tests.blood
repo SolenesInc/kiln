@@ -29,3 +29,15 @@ test "classify_build_failure falls back on missing Mac headers and keeps genuine
     assert classify_build_failure(LINUX_TARGET, 1, "bwrap: setting up uid map: Permission denied\n", "")
         == .Broken("sandbox failed to start: bwrap: setting up uid map: Permission denied")
 }
+
+test "check_result_key accepts matching or omitted key and refuses mismatched or empty key" {
+    let good = std.text.repeat("a", 64)
+    let other = std.text.repeat("b", 64)
+    check_result_key(std.bytes.of_str("key=$good"), good)?
+    check_result_key(std.bytes.of_str("foo=1&key=$good&bar=2"), good)?
+    check_result_key(std.bytes.of_str(""), good)?
+    let bad1: Option<()> = try check_result_key(std.bytes.of_str("key=$other"), good)
+    assert bad1.is_none()
+    let bad2: Option<()> = try check_result_key(std.bytes.of_str("key="), good)
+    assert bad2.is_none()
+}

@@ -19,19 +19,40 @@ const WARM_REMOVE: u32 = 16
 const WARM_POLL: u32 = 17
 const WARM_KEY: u32 = 18
 const PEER: u32 = 19
+const JOINING: u32 = 20
+const RELAY: u32 = 21
+const FIND: u32 = 22
 
 /// A worker's first report names all its results, 200 bytes each. 64 MB holds 300,000 of them.
 const MAX_BODY: u64 = 64_000_000
 
+/// 15 s tripwire for `kiln-net relay` startup (binding TCP + optional QAD cert creation takes <100 ms).
+const RELAY_START_TIMEOUT_NS: u64 = 15_000_000_000
+
+pub struct RelayConfig {
+    pub udp_port: u16 = 0
+    pub cert: str = ""
+}
+
+@derive(std.Json)
+struct RelayReadyLine {
+    ready: bool = false
+    listen: str = ""
+    udp_port: u16 = 0
+}
+
 pub struct Settings {
     pub address: u32
     pub port: u16
+    pub folder: str = ""
     pub database: str
     pub scratch: str
     /// The checksum of the token that lets a person approve machines.
     pub admin: str
     /// Optional TOML file with `[[warm]]` entries synced on server startup.
     pub config: str = ""
+    pub relay: kiln.cli.RelayOption = .Auto
+    pub udp_port: u16 = 0
 }
 
 fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -58,7 +79,7 @@ fn with_turn_version(move t: kiln.wire.Turn) -> kiln.wire.Turn {
     t
 }
 
-fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Refusal } {
+fn answer(mut db: bsqlite.Database, req: http.Request, admin: str, relay_cfg: RelayConfig) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Refusal } {
     let now = now_ms()
     let route = req.route_id()
     if route == HEALTH {
@@ -66,9 +87,26 @@ fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Respo
         return http.Response.text(200, "kiln\n")
     }
     let secret = kiln.wire.sum(std.bytes.of_str(req.bearer() ?? ""))
-    if route == APPROVE || route == REVOKE || route == WARM_ADD || route == WARM_REMOVE || route == WARM_POLL {
+    if route == RELAY {
+        let .Some(m) = find_machine(mut db, secret)? else {
+            fail Refusal { status: 403, why: "This machine is not approved" }
+        }
+        if m.role == "reader" {
+            fail Refusal { status: 403, why: "This endpoint requires a client or worker key, not a reader key" }
+        }
+        return http.Response.json(200, kiln.wire.RelayInfo {
+            udp_port: relay_cfg.udp_port
+            cert: relay_cfg.cert.clone()
+            pass: m.pass.clone()
+        })
+    }
+    if route == JOINING || route == APPROVE || route == REVOKE || route == WARM_ADD || route == WARM_REMOVE || route == WARM_POLL {
         if secret != admin { fail Refusal { status: 403, why: "Admin action requires KILN_ADMIN_TOKEN" } }
-        if route == APPROVE { return http.Response.json(200, approve(mut db, body<kiln.wire.Code>(req)?.code)?) }
+        if route == JOINING { return http.Response.json(200, joining(mut db, req.param(0) ?? "", now)?) }
+        if route == APPROVE {
+            let c = body<kiln.wire.Code>(req)?
+            return http.Response.json(200, approve(mut db, c.code, c.pass, now)?)
+        }
         if route == REVOKE { return http.Response.json(200, revoke(mut db, body<kiln.wire.Named>(req)?.name, now)?) }
         if route == WARM_ADD { return http.Response.json(200, upsert_warm_ref(mut db, body<kiln.wire.WarmSpec>(req)?)?) }
         if route == WARM_REMOVE { remove_warm_ref(mut db, id_of(req)?)?; return http.Response.no_content() }
@@ -83,14 +121,29 @@ fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Respo
     if route == LOG && secret == admin { return http.Response.json(200, log(mut db, now)?) }
     if route == WARM_LIST && secret == admin { return http.Response.json(200, kiln.wire.WarmList { refs: list_warm_refs(mut db)? }) }
 
-    let role = if route == BEAT || route == TICKET || route == WARM_KEY || route == PEER { "worker" } else { "client" }
+    let role = if route == BEAT || route == TICKET || route == WARM_KEY || route == PEER {
+        "worker"
+    } else if route == FIND {
+        "reader"
+    } else {
+        "client"
+    }
     let .Some(m) = find_machine(mut db, secret)? else {
         let why = if role == "worker" {
             "This worker is not approved. Run kiln worker join and approve it on the server"
+        } else if role == "reader" {
+            "This reader is not approved. Run kiln join reader and approve it on the server"
         } else {
             "This machine is not approved. Run kiln join client and approve it on the server"
         }
         fail Refusal { status: 403, why }
+    }
+    if route == FIND {
+        if m.role != "reader" { fail Refusal { status: 403, why: "This endpoint requires a reader key, not a ${m.role} key" } }
+        return http.Response.json(200, find(mut db, m, body<kiln.wire.Find>(req)?, random_hex(32)?, now)?)
+    }
+    if m.role == "reader" {
+        fail Refusal { status: 403, why: "A reader key may only call POST /v1/find" }
     }
     if route != STATUS && route != LOG && route != WARM_LIST && m.role != role { fail Refusal { status: 403, why: "This endpoint requires a $role key, not a ${m.role} key" } }
     match route {
@@ -103,7 +156,7 @@ fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Respo
         LOG => http.Response.json(200, log(mut db, now)?)
         WARM_LIST => http.Response.json(200, kiln.wire.WarmList { refs: list_warm_refs(mut db)? })
         BEAT => http.Response.json(200, beat(mut db, m, body<kiln.wire.Beat>(req)?, now)?)
-        TICKET => http.Response.json(200, grant(mut db, m, body<kiln.wire.Ticket>(req)?.ticket)?)
+        TICKET => http.Response.json(200, grant(mut db, m, body<kiln.wire.Ticket>(req)?.ticket, now)?)
         WARM_KEY => http.Response.json(200, report_warm_key(mut db, m, body<kiln.wire.WarmKey>(req)?, now)?)
         PEER => { check_peer(mut db, body<kiln.wire.PeerCheck>(req)?.key)?; http.Response.no_content() }
         _ => http.Response.status(404)
@@ -111,9 +164,9 @@ fn answer(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Respo
 }
 
 /// Answers one request in one transaction, so a request that fails changes nothing.
-fn respond(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn respond(mut db: bsqlite.Database, req: http.Request, admin: str, relay_cfg: RelayConfig) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
-        db.transaction_immediate({ mut tx => answer(mut tx, req, admin)? })?
+        db.transaction_immediate({ mut tx => answer(mut tx, req, admin, relay_cfg)? })?
     } catch {
         Refusal { status, why } => http.Response.json(status, kiln.wire.Problem { error: why })
         e => {
@@ -123,12 +176,14 @@ fn respond(mut db: bsqlite.Database, req: http.Request, admin: str) -> http.Resp
     }
 }
 
-pub layer Api(db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, admin: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Api(db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, admin: str, relay_cfg: RelayConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HEALTH)?
         b.add(.Post, "/v1/join", JOIN)?
+        b.add(.Get, "/v1/joining/{code}", JOINING)?
         b.add(.Post, "/v1/approve", APPROVE)?
         b.add(.Post, "/v1/revoke", REVOKE)?
+        b.add(.Get, "/v1/relay", RELAY)?
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/asks", ASK)?
         b.add(.Get, "/v1/asks/{id}", TURN)?
@@ -144,11 +199,12 @@ pub layer Api(db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, admin: str)
         b.add(.Post, "/v1/worker/ticket", TICKET)?
         b.add(.Post, "/v1/worker/warm-key", WARM_KEY)?
         b.add(.Post, "/v1/worker/peer", PEER)?
+        b.add(.Post, "/v1/find", FIND)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(missing) { return missing }
-        std.sync.Shared.with_mutex(db, { mut d => respond(mut d, req, admin) })
+        std.sync.Shared.with_mutex(db, { mut d => respond(mut d, req, admin, relay_cfg) })
     }
 }
 
@@ -159,16 +215,139 @@ fn close_db(move db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { 
     }
 }
 
+fn start_relay(helper: str, listen_addr: str, internal_port: u16, udp_port: u16, folder: str) -> (std.sys.IoChild, RelayConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let c = std.sys.command(helper)
+    c.args = ["relay", "--listen", listen_addr.clone(), "--server", "http://127.0.0.1:$internal_port"]
+    if udp_port > 0 {
+        c.args.push("--udp-port")
+        c.args.push("$udp_port")
+        c.args.push("--folder")
+        c.args.push(folder.clone())
+    }
+    let child = try {
+        std.sys.spawn_io(c, std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Inherit
+            own_group: false
+            reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { status: 500, why: "could not start kiln-net relay ($kind)" }
+    }
+    let reader = kiln.team.LineReader {}
+    let line = match reader.next(mut child, RELAY_START_TIMEOUT_NS) {
+        .Line(l) => l
+        .Timeout => {
+            std.sys.IoChild.abort(move child)
+            fail Refusal { status: 500, why: "kiln-net relay did not become ready in time" }
+        }
+        .Eof => {
+            std.sys.IoChild.abort(move child)
+            fail Refusal { status: 500, why: "kiln-net relay exited during startup" }
+        }
+    }
+    let ready = try { std.json.decode<RelayReadyLine>(line)? } catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            fail Refusal { status: 500, why: "kiln-net relay printed an unexpected readiness line" }
+        }
+    }
+    if !ready.ready {
+        std.sys.IoChild.abort(move child)
+        fail Refusal { status: 500, why: "kiln-net relay reported ready=false" }
+    }
+    let cert = if udp_port > 0 {
+        try { std.sys.Fs.read_text("$folder/relay-cert.pem")? } catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail Refusal { status: 500, why: "could not read $folder/relay-cert.pem after starting relay" }
+            }
+        }
+    } else {
+        ""
+    }
+    let effective_udp = if ready.udp_port > 0 { ready.udp_port } else { udp_port }
+    (child, RelayConfig { udp_port: effective_udp, cert })
+}
+
+fn stop_relay_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    let _ = try child.wait_within(1_000_000_000)
+    std.sys.IoChild.abort(move child)
+}
+
+fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.SignalWatcher.close(move signals)
+}
+
 /// Runs the server until it is stopped.
-pub fn serve(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, bsqlite.Error, http.RouteConflict, Refusal } {
+pub fn serve(s: Settings) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, bsqlite.Error, http.RouteConflict, Refusal } {
+    let helper_opt: Option<str> = match s.relay {
+        .Off => .None
+        .Auto => kiln.team.find_helper()
+        .On => {
+            let .Some(h) = kiln.team.find_helper() else {
+                fail Refusal { status: 500, why: "kiln-net is not installed beside kiln (--relay on requires kiln-net)" }
+            }
+            .Some(h)
+        }
+    }
+    if s.udp_port > 0 && helper_opt.is_none() {
+        fail Refusal { status: 500, why: "kiln-net is not installed beside kiln (--udp-port requires kiln-net)" }
+    }
     let raw_db = open_store(s.database, s.scratch, now_ms())?
     if !s.config.is_empty() {
         try { raw_db.transaction_immediate({ mut tx => load_warm_config(mut tx, s.config)? })? } catch { e => { raw_db.close(); fail e } }
     }
     let db = std.sync.Shared.new_mutex(move raw_db)
     defer close_db(move db)
-    provide { Api(db, s.admin) } {
-        std.sys.Stdio.eprintln("kiln: server listening on port ${s.port}")
-        http.serve_with(s.port, http.ServeOptions { addr: s.address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
+
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+
+    let .Some(helper) = helper_opt else {
+        let listener = http.listen_on(s.address, s.port)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { Api(db, s.admin, RelayConfig {}) } {
+            std.sys.Stdio.eprintln("kiln: server listening on port ${s.port}")
+            http.serve_on_signals(
+                listener
+                signals
+                http.ServeOptions { addr: s.address, config: http.Config { max_body: MAX_BODY }, drain_ms: 1000 }
+                { _ => .Continue }
+            )?
+        }
+        return
+    }
+
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let internal_port = std.sys.Net.local_port(listener)?
+    let listen_addr = if s.address == http.LOOPBACK { "127.0.0.1:${s.port}" } else { "0.0.0.0:${s.port}" }
+    let relay_folder = if s.folder.is_empty() { (try std.path.parent(s.database)).ok() ?? "." } else { s.folder.clone() }
+    let (relay_child, relay_cfg) = start_relay(helper, listen_addr, internal_port, s.udp_port, relay_folder)?
+    defer stop_relay_child(move relay_child)
+
+    let relay_exited = false
+    provide { Api(db, s.admin, relay_cfg) } {
+        let udp_note = if relay_cfg.udp_port > 0 { ", UDP port ${relay_cfg.udp_port}" } else { "" }
+        std.sys.Stdio.eprintln("kiln: server listening on port ${s.port} (relay enabled$udp_note)")
+        http.serve_on_signals(
+            listener
+            signals
+            http.ServeOptions { addr: http.LOOPBACK, config: http.Config { max_body: MAX_BODY }, tick_ms: .Some(250), drain_ms: 1000 }
+            { _ =>
+                if ((try relay_child.try_wait()).ok() ?? .None).is_some() {
+                    relay_exited = true
+                    .Stop
+                } else {
+                    .Continue
+                }
+            }
+        )?
+    }
+    if relay_exited {
+        fail Refusal { status: 500, why: "kiln-net relay exited unexpectedly" }
     }
 }

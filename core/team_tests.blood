@@ -1,0 +1,105 @@
+namespace kiln.team
+
+test "parse_address splits server URL and team key, rejects malformed fragments, and strips trailing slash" {
+    let pub_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    let plain = parse_address("https://kiln.example.com")?
+    assert plain == Address { server: "https://kiln.example.com", team: "" }
+
+    let with_slash = parse_address("https://kiln.example.com/")?
+    assert with_slash == Address { server: "https://kiln.example.com", team: "" }
+
+    let team = parse_address("https://kiln.example.com#$pub_key")?
+    assert team == Address { server: "https://kiln.example.com", team: pub_key.clone() }
+
+    let team_slash = parse_address("  http://127.0.0.1:8080/#$pub_key  ")?
+    assert team_slash == Address { server: "http://127.0.0.1:8080", team: pub_key.clone() }
+
+    assert strip_fragment("https://kiln.example.com#$pub_key") == "https://kiln.example.com"
+    assert strip_fragment("https://kiln.example.com/#$pub_key") == "https://kiln.example.com"
+    assert strip_fragment("https://kiln.example.com/") == "https://kiln.example.com"
+    assert strip_fragment("https://kiln.example.com") == "https://kiln.example.com"
+
+    // Malformed team addresses fail loudly.
+    for bad in [
+        ""
+        "   "
+        "#$pub_key"
+        "https://kiln.example.com#"
+        "https://kiln.example.com#not-hex"
+        "https://kiln.example.com#0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        "https://kiln.example.com#$pub_key#extra"
+    ] {
+        assert (try parse_address(bad)).is_err()
+    }
+}
+
+test "pass_text, fingerprint, normalize_code, and check_joining enforce exact 80-bit identity binding" {
+    let net_a = "1111111111111111111111111111111111111111111111111111111111111111"
+    let net_b = "2222222222222222222222222222222222222222222222222222222222222222"
+
+    let text = pass_text("worker", "box", net_a)?
+    assert text == "kiln member 1\nworker\nbox\n$net_a\n"
+
+    let code = fingerprint("worker", "box", net_a)?
+    assert is_fingerprint_code(code)
+    assert code.len() == 19
+    // Deterministic and sensitive to role, name, and network key.
+    assert fingerprint("worker", "box", net_a)? == code
+    assert fingerprint("client", "box", net_a)? != code
+    assert fingerprint("worker", "den", net_a)? != code
+    assert fingerprint("worker", "box", net_b)? != code
+
+    // Lowercase fingerprint normalizes to uppercase; legacy 8-hex code stays lowercase.
+    let lower = kiln.wire.ascii_lower(code)
+    assert normalize_code(lower) == code
+    assert normalize_code("84ef67ca") == "84ef67ca"
+    assert !is_fingerprint_code("84ef67ca")
+    assert is_safe_code_segment(code)
+    assert is_safe_code_segment("84ef67ca")
+    assert !is_safe_code_segment("../status")
+    assert !is_safe_code_segment("abc?x=1")
+
+    // Exact match passes and returns pass_text.
+    let ok = check_joining(code, kiln.wire.Joining { role: "worker", name: "box", net: net_a.clone() })?
+    assert ok == .Some(text)
+
+    // Swapped network key, name, or role is refused.
+    assert (try check_joining(code, kiln.wire.Joining { role: "worker", name: "box", net: net_b.clone() })).is_err()
+    assert (try check_joining(code, kiln.wire.Joining { role: "client", name: "box", net: net_a.clone() })).is_err()
+    assert (try check_joining(code, kiln.wire.Joining { role: "worker", name: "den", net: net_a.clone() })).is_err()
+
+    // Hostile downgrade (empty net for a fingerprint code) is refused.
+    assert (try check_joining(code, kiln.wire.Joining { role: "worker", name: "box", net: "" })).is_err()
+
+    // Legacy short code without net is accepted with .None (private path only).
+    assert check_joining("84ef67ca", kiln.wire.Joining { role: "client", name: "laptop", net: "" })? is .None
+}
+
+test "check_join_reply refuses forged fingerprint codes on plain or legacy joins and warns on older servers" {
+    let net_a = "1111111111111111111111111111111111111111111111111111111111111111"
+    let net_evil = "3333333333333333333333333333333333333333333333333333333333333333"
+    let good_code = fingerprint("client", "laptop", net_a)?
+    let evil_code = fingerprint("client", "laptop", net_evil)?
+    let evil_lower = kiln.wire.ascii_lower(evil_code)
+
+    // Matching fingerprint on a team-aware server succeeds cleanly.
+    assert check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: false, code: good_code.clone(), net: true })? == ""
+    // Mismatched fingerprint on a team-aware server is refused.
+    assert (try check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: false, code: evil_code.clone(), net: true })).is_err()
+
+    // Hostile server returning a lowercased or ANSI-wrapped fingerprint code with net=false is refused.
+    assert (try check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: false, code: evil_lower.clone(), net: false })).is_err()
+    assert (try check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: false, code: "\u{1b}[31m$evil_code\u{1b}[0m", net: false })).is_err()
+
+    // Hostile server returning a fingerprint code on a plain (no team address) join is refused.
+    assert (try check_join_reply("client", "laptop", "", kiln.wire.Joined { approved: false, code: evil_code.clone(), net: true })).is_err()
+    assert (try check_join_reply("client", "laptop", "", kiln.wire.Joined { approved: false, code: evil_lower, net: false })).is_err()
+
+    // Genuine legacy short code on a plain join or older server succeeds.
+    assert check_join_reply("client", "laptop", "", kiln.wire.Joined { approved: false, code: "84ef67ca", net: true })? == ""
+    let old_pending = check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: false, code: "84ef67ca", net: false })?
+    assert old_pending.contains("private path only")
+    let old_approved = check_join_reply("client", "laptop", net_a, kiln.wire.Joined { approved: true, code: "", net: false })?
+    assert old_approved.contains("private path only")
+}

@@ -6,15 +6,11 @@ You and your agents still type `cargo`. In projects with a `kiln.toml` file, kil
 
 Builds run in a sandbox on x86-64 Linux workers, which build for both Linux and Apple silicon Macs.
 
-[![Building nushell on a MacBook Air M5. Already built once: cargo 3 minutes, mbx 1 minute 14 seconds, kiln 1.2 seconds, or 3.9 seconds on a teammate's Mac that never built it. The very first build: cargo 3 minutes, mbx 3 minutes 4 seconds, kiln 2 minutes 22 seconds. Changing one line: cargo 3.2 seconds, mbx 3.6 seconds, kiln 8.9 seconds.](docs/benchmark.svg)](docs/benchmarks.md)
-
-[How we measured this](docs/benchmarks.md), with every number and the cases where kiln is slower.
-
 Joining an existing team server? Start with [Set up kiln on your machine](docs/client-setup.md).
 
 ## How it works
 
-![Your computer asks the kiln server where to build. It then sends the changed source files straight to the chosen Linux worker and gets the finished build back. Workers share compiled crates and report their status to the server. If kiln cannot build something, your own Cargo does.](docs/architecture.svg)
+![Your computer asks the kiln server where to build. Source files and finished builds go straight to the chosen Linux worker when the two machines can reach each other, or pass through the server end-to-end encrypted when a direct connection is blocked. Workers report their status to the server. If kiln cannot build something, your own Cargo does.](docs/architecture.svg)
 
 1. The client asks the server where to build. The server picks a worker that already has the result, or else the one that should finish the build first.
 2. If the result is cached, the client downloads it. Otherwise it sends the worker the source files that the worker is missing, and the worker compiles them in a sandbox.
@@ -22,7 +18,7 @@ Joining an existing team server? Start with [Set up kiln on your machine](docs/c
 
 **One set of Linux workers builds for both Linux and Mac.** On an Apple silicon Mac, plain `cargo build` gives you a Mac program: a Linux worker compiles it, and your Mac does only the final link, with its own Apple SDK. Add `--target x86_64-unknown-linux-gnu` and the same Mac gets a finished Linux program. See [Connect a Mac and a Linux host](#connect-a-mac-and-a-linux-host).
 
-**Your computer and the workers must be on the same private network,** such as a Tailscale tailnet, and able to reach each other. Source files and binaries go straight between them, never through the server.
+**No private network is required.** Your computer and the workers only need to reach the kiln server over HTTPS. When both machines can reach each other directly (over encrypted UDP or on a private network), files move straight between them. When firewalls or NATs block a direct connection, files pass through the server encrypted end to end, and the server cannot read them.
 
 If kiln cannot build something, your own Cargo does.
 
@@ -35,7 +31,7 @@ These are the requirements for the released binaries. To build kiln itself, see 
 | **Your computer, Linux** | x86-64, glibc 2.38 or newer (such as Ubuntu 24.04, Debian 13 or Fedora 39) | Rust and Cargo |
 | **Your computer, Mac** | Apple silicon, macOS 15 or newer | Rust and Cargo, Xcode Command Line Tools |
 | **Worker** | x86-64 Linux, glibc 2.38 or newer | `bwrap` with unprivileged user namespaces, cgroup v2 with systemd, `curl`, `tar`, `xz`, access to `static.rust-lang.org` (or a mirror named by `KILN_RUST_SERVER`). `chrt` is recommended. |
-| **Server** | x86-64 Linux, glibc 2.38 or newer (a Mac works for local testing) | A folder that persists, and an admin token of at least 32 characters |
+| **Server** | x86-64 Linux, glibc 2.38 or newer (a Mac works for local testing) | A folder that persists, an admin token of at least 32 characters, and an HTTPS address (plus an optional UDP port for direct connections behind NATs) |
 
 kiln builds with the same Rust version as your computer, so a build never changes compiler behind your back. Any stable Rust release from `1.70.0` onward works. The first build on a worker that lacks that release waits while the worker downloads about 160 MB and verifies it against Rust's release key. Beta, nightly, custom toolchains, and releases before `1.70.0` build locally with your own Cargo. Each downloaded toolchain includes `rustc`, `cargo`, `clippy`, and the Linux and Apple silicon standard libraries. A `rust-toolchain.toml` in the project keeps the whole team on one version.
 
@@ -80,7 +76,7 @@ KILN_ADMIN_TOKEN="$ADMIN_TOKEN" kiln server --local yes --port 18080 --folder /t
 Wait for:
 
 ```text
-kiln: server listening on port 18080
+kiln: server listening on port 18080 (relay enabled)
 ```
 
 Leave terminal 1 running.
@@ -118,6 +114,7 @@ Expected output:
 
 ```text
 Approved access for lab.
+No team pass was signed, so lab gets the private path only (it joined without a team address).
 If lab already had an approved key for that role, the new key replaced it.
 Run kiln status --verbose to see its roles.
 ```
@@ -163,8 +160,8 @@ Expected output:
 No builds in progress. Nothing queued.
 1 worker ready for builds.
 
-Workers  Active builds  Cached builds
-lab      0 of 1         0
+Workers  Active builds  Cached builds  Path
+lab      0 of 1         0              private network
 
 Run kiln status --verbose for client access and worker details.
 ```
@@ -258,12 +255,111 @@ Clean up the demo:
 
 ## Connect a Mac and a Linux host
 
-Loopback (`127.0.0.1`) on one computer cannot reach another computer. Moving from the single-host demo to a team requires a real network between machines:
+Loopback (`127.0.0.1`) only reaches the same computer. To connect two computers, such as a Mac laptop and a Linux build machine, put one small `kiln server` behind HTTPS. Neither machine needs a VPN, a shared private network, or open inbound ports.
 
-- **Server over HTTPS:** run `kiln server` with `--local no` (the default) behind TLS on your private network or tailnet. Clients and workers talk to the server over HTTPS.
-- **Reachable workers:** a worker speaks plain HTTP, so kiln restricts `--listen` to a shared/tailnet IPv4 address (`100.64.0.0/10`, default port `4380`) or loopback (`127.0.0.0/8`). For multi-machine setups, give each Linux worker a `100.64.0.0/10` address (such as Tailscale or another WireGuard overlay using CGNAT space) that every client can reach on port `4380` (or the `--listen` port). Clients open every connection; a worker never connects back to a client.
+### 1. Start the server behind HTTPS
 
-To join a standalone macOS or Linux teammate to an existing server, follow [Set up kiln on your machine](docs/client-setup.md).
+Run `kiln server` on loopback behind an HTTPS reverse proxy:
+
+```sh
+ADMIN_TOKEN="$(openssl rand -hex 32)"
+KILN_ADMIN_TOKEN="$ADMIN_TOKEN" kiln server --local yes --folder /var/lib/kiln --udp-port 7840
+```
+
+Wait for:
+
+```text
+kiln: server listening on port 8080 (relay enabled, UDP port 7840)
+```
+
+With [Caddy](https://caddyserver.com/) on the same host, this `Caddyfile` terminates HTTPS and forwards both regular requests and WebSocket upgrades:
+
+```caddyfile
+kiln.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+If you use another HTTPS proxy, configure it to forward WebSocket upgrades on the same address. If your proxy runs on another host, omit `--local yes`.
+
+The server enables its encrypted relay on `--port` (default `8080`, or `PORT`) automatically, so one HTTPS address connects machines across firewalls and NATs. `--udp-port 7840` is optional: opening that UDP port on the server (it binds all interfaces even with `--local yes`) lets clients and workers behind NATs discover their outside addresses and connect directly over encrypted UDP instead of relaying through the server. Without `--udp-port`, connections across separate networks relay through the server, while two machines on the same LAN still connect directly.
+
+### 2. Create the team key
+
+On the administrator's computer (the machine you will use to approve workers and clients), run `kiln team` once:
+
+```sh
+KILN_SERVER=https://kiln.example.com kiln team
+```
+
+Expected output:
+
+```text
+Created team key in ~/.kiln/team.key.
+Team address:
+  https://kiln.example.com#<team-key>
+
+Keep a backup copy of ~/.kiln/team.key. If you lose it, you will need to create a new team key and have every machine join again.
+Share this team address with machines joining the team (kiln join client or kiln worker join).
+```
+
+- **Keep a backup copy of `~/.kiln/team.key`.** It stays on the administrator's computer and vouches for each approved machine. If you lose it, you must create a new team key and have every worker and client join again.
+- **Share the team address** (`https://kiln.example.com#<team-key>`) with every worker and teammate. The `#<team-key>` fragment stays on each computer and is never sent to the server.
+- **Existing teams upgrading:** teams that joined earlier without a team key keep working on their private network as before. To enable encrypted connections without a private network, run `kiln team`, then have every worker and client join again with the team address and approve each one.
+
+### 3. Join and approve a Linux worker
+
+On the Linux worker (after installing kiln and adding `~/.local/share/kiln/bin` to `PATH`), pass the team address in quotes so the shell does not treat `#` as a comment:
+
+```sh
+KILN_HOME=/var/lib/kiln-worker kiln worker join 'https://kiln.example.com#<team-key>' --name forge
+```
+
+When no private network address is present, the worker listens only on loopback (`127.0.0.1`) and connects out to the server's relay, so it needs no open ports. On first start it builds the Ubuntu 24.04 sandbox image and prints a 16-character approval code (such as `K7QF-M2XD-9RTA-B4NW`).
+
+On the administrator's computer (the one holding `~/.kiln/team.key`), verify the code with the worker and approve it with the admin token from step 1:
+
+```sh
+KILN_SERVER=https://kiln.example.com KILN_ADMIN_TOKEN="$ADMIN_TOKEN" kiln approve <WORKER_CODE>
+```
+
+Once approved, the worker prints `kiln: connected to server https://kiln.example.com` and `kiln: tunnel connected to relay`.
+
+### 4. Join and approve your computer
+
+To connect a standalone macOS or Linux workstation, follow [Set up kiln on your machine](docs/client-setup.md), or join with the team address:
+
+```sh
+kiln join client 'https://kiln.example.com#<team-key>' --name laptop
+```
+
+Verify the 16-character code and approve it from the administrator's computer:
+
+```sh
+KILN_SERVER=https://kiln.example.com KILN_ADMIN_TOKEN="$ADMIN_TOKEN" kiln approve <CLIENT_CODE>
+```
+
+Check `kiln status` on your computer:
+
+```text
+No builds in progress. Nothing queued.
+1 worker ready for builds.
+
+Workers  Active builds  Cached builds  Path
+forge    0 of 4         0              tunnel
+
+Run kiln status --verbose for client access and worker details.
+```
+
+In a Rust project with a `kiln.toml`, run `cargo build` twice (use `KILN=remote cargo build` if kiln picks your own computer for a tiny test project): the first prints `Kiln Building on forge`, and the second prints `Kiln Using cached build from forge`. Run `kiln log` to see which path each build took (`direct`, `relayed`, or `private`). Every encrypted connection starts over the server and moves to a direct UDP path once both sides find each other, so a short build or cached download can finish before that switch and show `relayed` even when direct connections work.
+
+### Choosing a worker and optional private network
+
+- **Distant or modest workers can be slower than local Cargo.** Over an internet link, a fresh build or a small edit on a weak worker can take longer than building on your own computer. Remote connections pay off most for cached builds or when the worker has much more CPU than your computer. kiln measures transfer speed and picks local Cargo when your computer should finish sooner.
+- **Why choose a private network (tailnet).** On a fast link, a tailnet avoids tunnel encryption overhead, starts no extra network process on the client, and lets multiple workers share compiled crates directly.
+- **How kiln uses a tailnet.** If your computers and workers share a `100.64.0.0/10` network (such as Tailscale or another WireGuard overlay), kiln tries that direct plain-HTTP path first on port `4380` (or the `--listen` port).
+- **Mixed teams work on one server.** A worker on a tailnet that also joins with a team address serves both: tailnet clients use the private path, and off-tailnet clients connect over an encrypted tunnel.
+- **Trust difference on a tailnet.** The private path is plain HTTP and trusts the server to name the worker. Whoever controls both the server and a machine on that tailnet can pose as a worker and receive source files. Over an encrypted tunnel, the server cannot do that because both sides check a signature from your team key before sending any files.
 
 ### Requested target versus worker host
 
@@ -347,7 +443,7 @@ On a dedicated remote worker that never runs interactive own-machine builds, you
 
 Worker flags:
 
-- `--listen <addr>:<port>`: tailnet (`100.64.0.0/10`) or loopback (`127.0.0.0/8`) IPv4 address and port (default: tailnet address on port `4380`).
+- `--listen <addr>:<port>`: tailnet (`100.64.0.0/10`) or loopback (`127.0.0.0/8`) IPv4 address and port. When omitted, the worker binds its tailnet address on port `4380` if one exists. Otherwise, when joined with a team address, it binds loopback only and accepts encrypted tunnels.
 - `--places N`: concurrent remote and warm build slots (default: `cores / 4`). Own-machine builds start without waiting for a place, while builds in the same home serialize.
 - `--jobs N`: parallel compiler jobs per build (default: `cores`).
 - `--least-cores N`: free cores required to accept remote and warm builds (default: `cores / 6`; reopens after `2 * least-cores` free cores for 60 s). Own-machine and `landing` builds still run under CPU load and pause only on low memory (< 1 GB free) or low disk (< 5 GB free).
@@ -359,12 +455,21 @@ Downloaded Rust toolchains: a worker downloads missing stable releases (`1.70.0`
 
 Beyond whole-build result hits, workers on the same build image share individually compiled crates through `mbx`. When multiple workers are online, each worker receives its peers' URLs in its heartbeat and serves read-only `/m1/{zone}/v1/` crate-cache endpoints on its existing listener port (`4380` by default).
 
-- **Optional worker-to-worker routes:** if worker-to-worker traffic on port `4380` is open, a worker prefetches compiled crates from peers before running Cargo offline. If peers are unreachable or only one worker is running, prefetch is skipped and builds proceed normally.
+- **Optional worker-to-worker routes:** if worker-to-worker traffic on port `4380` is reachable over a private network, a worker prefetches compiled crates from peers before running Cargo offline. If peers are unreachable (for example, workers behind separate NATs) or only one worker is running, prefetch is skipped and builds proceed normally.
 - **Cached peer permissions:** every `/m1/` request requires an approved worker's bearer key, verified with the server via `POST /v1/worker/peer` and cached on the serving worker for 5 minutes (so revoking a worker takes effect within 5 minutes for peer reads). Clients and unapproved machines are refused, and each zone keeps its own `/m1/{zone}/v1/` store (`own` today).
 
 ### Server, warm builds, and access boundaries
 
-Run `kiln server --folder <dir>` with a generated `KILN_ADMIN_TOKEN` (at least 32 characters). The repository's [Dockerfile](Dockerfile) builds a standalone container image for `kiln server`.
+Run `kiln server --folder <dir>` with a generated `KILN_ADMIN_TOKEN` (at least 32 characters). The repository's [Dockerfile](Dockerfile) builds a standalone container image for `kiln server`. When terminating TLS in front of `kiln server`, allow WebSocket upgrades on the server port so relayed connections work.
+
+Server flags:
+
+- `--folder <dir>`: directory for `kiln.sqlite` and relay TLS keys (default: `/data`).
+- `--port <port>`: TCP port for the server and relay (default: `PORT` env var or `8080`).
+- `--local yes|no`: listen on `127.0.0.1` only when `yes` (default: `no`).
+- `--relay on|off`: run the built-in encrypted relay on `--port` (default: `on` when `kiln-net` is installed beside `kiln`). Pass `--relay off` for an HTTP-only server on a private network.
+- `--udp-port <port>`: optional UDP port for address discovery so machines behind NATs can establish direct encrypted UDP connections. Without it, connections across separate networks relay through the server (two machines on the same LAN still connect directly).
+- `--config <file>`: optional TOML file with `[[warm]]` entries synced at startup.
 
 Keep selected Git branches compiled and cached at lowest priority with warm builds:
 
@@ -376,13 +481,70 @@ kiln warm poll
 kiln warm remove 1
 ```
 
-You can also pass `--config <file>` with `[[warm]]` entries to `kiln server` to sync warm targets at startup.
-
 Access and data boundaries:
 
-- **Explicit approval:** every client and worker generates its own 32-byte key in `KILN_HOME/key` (mode `0600`) and prints a short code that expires after 24 hours. Verify the code directly with the requester before running `kiln approve <CODE>`.
-- **Separate roles and revocation:** approving grants only the requested role (`client` or `worker`) and replaces any older approved key for the same `(name, role)`. `kiln revoke <name>` removes **every** approved role and pending request for that name, plus any worker homes and indexed results.
-- **Zones and server scope:** approved machines share caches within their zone (`own` today). The server stores keys (hashed), queue state, build timings, and result indexes in `kiln.sqlite`. Source files and build artifacts move directly between client and worker and never pass through the server.
+- **Team key and explicit approval:** every client and worker generates its own 32-byte key in `KILN_HOME/key` (mode `0600`) and prints an approval code that expires after 24 hours. Verify the code directly with the requester before running `kiln approve <CODE>`. When a machine joins with a team address, the 16-character code is a fingerprint of its role, name, and network key. `kiln approve` recomputes that code to catch tampering and signs the approval with `~/.kiln/team.key`. Keep a backup copy of `~/.kiln/team.key`. Machines that join with a plain server URL receive an 8-character code and can use the private path only.
+- **Separate roles and revocation:** approving grants only the requested role (`client`, `worker`, or `reader`) and replaces any older approved key for the same `(name, role)`. `kiln revoke <name>` removes **every** approved role and pending request for that name, plus any worker homes, indexed results, and active reader tickets. An honest server blocks a revoked machine immediately. To lock out a revoked machine even if the server itself were compromised, create a new team key and have the remaining machines join again.
+- **What the server stores and sees:** approved machines share caches within their zone (`own` today). The server stores hashed keys, queue state, build timings, and result indexes in `kiln.sqlite`. Over an encrypted tunnel (direct or relayed), TLS 1.3 runs end to end between your computer and the worker:
+  - **The server cannot** read source files, binaries, or build output, pose as a worker or client, substitute another cached result, or get a machine of its own approved.
+  - **The server can** see who builds with whom, when, how much data moves, network addresses, and the crate names used for scheduling. A compromised server can also refuse, delay, or drop connections, or keep admitting a revoked machine until you change the team key.
+  - **On a tailnet,** the private path is plain HTTP and trusts the server to name the worker. Whoever controls both the server and a machine on that tailnet can receive source files.
+
+### Serve finished Linux builds to CI (`kiln ci-proxy`)
+
+If your team builds commits on kiln workers before or after pushing, CI jobs can pick up finished `x86_64-unknown-linux-gnu` builds without exposing `kiln server` or letting CI start remote builds.
+
+1. **Register a read-only reader key** on the private kiln server (a `reader` key can call only `POST /v1/find` and is refused on every other route):
+
+   ```sh
+   KILN_HOME=/etc/kiln-reader kiln join reader https://kiln-server.internal --name ci-proxy
+   KILN_ADMIN_TOKEN="$(cat admin.token)" kiln approve <CODE>
+   ```
+
+2. **Run `kiln ci-proxy`** behind HTTPS (for example with Docker, systemd, or Caddy). It is stateless, writes nothing to disk, verifies GitHub Actions OIDC RS256 tokens in memory against GitHub's JWKS before contacting the kiln server, and serves only `x86_64-unknown-linux-gnu` results and only the pieces each requested result names:
+
+   ```sh
+   # systemd / direct binary
+   KILN_READER_KEY="$(cat /etc/kiln-reader/key)" \
+   kiln ci-proxy \
+     --listen 0.0.0.0:8080 \
+     --server http://kiln-server.internal:8080 \
+     --audience https://ci-cache.example.com \
+     --github-repo-id 123456789
+   ```
+
+   ```sh
+   # Docker (reusing the kiln image with read-only root)
+   docker run --read-only -p 8080:8080 \
+     -e KILN_SERVER=http://kiln-server.internal:8080 \
+     -e KILN_CI_PROXY_AUDIENCE=https://ci-cache.example.com \
+     -e KILN_CI_PROXY_GITHUB_REPO_IDS=123456789 \
+     -e KILN_READER_KEY="$(cat /etc/kiln-reader/key)" \
+     kiln:latest kiln ci-proxy
+   ```
+
+   ```caddyfile
+   # Caddy reverse proxy example
+   ci-cache.example.com {
+     reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   Pass `--worker-url NAME=http://host:port` (repeatable, or comma-separated `KILN_CI_PROXY_WORKER_URLS`) when the proxy reaches workers through container/service hostnames instead of their advertised private IPs.
+
+3. **Enable CI pickup in a GitHub Actions job** by granting `id-token: write` to that job, installing `kiln` and its `cargo` wrapper ahead of Cargo in `PATH`, and setting `KILN_CI_PROXY`:
+
+   ```yaml
+   permissions:
+     contents: read
+     id-token: write
+   env:
+     KILN_CI_PROXY: https://ci-cache.example.com
+   ```
+
+   The wrapper computes the build key locally, never uploads source files or build requests, waits up to 60 s (`KILN_CI_PROXY_WAIT_SECONDS`) if a worker is already compiling that key, and falls back to normal local Cargo in one line whenever the proxy returns `none`, is unreachable, or fails. Set `KILN=local` in public release workflows so releases always compile directly in CI.
+
+   A job checks that each file arrives as the result describes it, but the result itself is not signed yet. Whoever controls the proxy, or the HTTPS endpoint in front of it, can hand the job a different program. Use CI pickup only where you trust both.
 
 ## Inspect, update, roll back, and remove
 
@@ -413,7 +575,7 @@ kiln update --from file:///path/to/kiln-linux-x86_64.tar.gz       # offline or p
 
 - [docs/protocol.md](docs/protocol.md) documents the wire protocol, scheduler, sandbox, Mac linking, and storage invariants.
 - [AGENTS.md](AGENTS.md) describes how to build, test, and land changes (`blood check`, `blood test`, `tests/end-to-end.sh`, `land`).
-- Code layout: `core/` (wire types, Cargo argument parsing, scheduling, archive reader, versioning), `cli/` (CLI parser, help, renderers), `update/` (verified installer and updater), `server/`, `worker/`, `client/`, and `image/`.
+- Code layout: `core/` (wire types, Cargo argument parsing, scheduling, archive reader, versioning), `cli/` (CLI parser, help, renderers), `update/` (verified installer and updater), `net/` (encrypted transport and relay), `ci_proxy/` (stateless OIDC CI read-only proxy), `server/`, `worker/`, `client/`, and `image/`.
 
 ## License
 

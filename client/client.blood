@@ -7,7 +7,7 @@ pub struct Machine { pub folder: str, pub server: str, pub key: str }
 const STORE_LIMIT: u64 = 5_000_000_000
 
 pub fn read_machine(folder: str) -> Machine needs { std.sys.Fs } fails { Local } {
-    let server = try { std.sys.Fs.read_text("$folder/server")?.trim() } catch { _ => fail local("This machine has not joined a kiln server. Run kiln join client") }
+    let server = kiln.team.strip_fragment(try { std.sys.Fs.read_text("$folder/server")? } catch { _ => fail local("This machine has not joined a kiln server. Run kiln join client") })
     if server.is_empty() { fail local("This machine has not joined a kiln server. Run kiln join client") }
     let key = try { std.sys.Fs.read_text("$folder/key")?.trim() } catch { _ => fail local("This machine has no kiln key in $folder/key. Run kiln join client") }
     if key.is_empty() { fail local("This machine has no kiln key in $folder/key. Run kiln join client") }
@@ -54,6 +54,107 @@ fn take_turn(machine: Machine, first: kiln.wire.Turn, mut notice_version: str, o
     turn
 }
 
+/// 1 s TCP connect timeout on the private path when a tunnel is also available: slowest measured
+/// tailnet reply took 26 ms and a 150 ms WAN TCP handshake needs 150 ms.
+const PRIVATE_TRY_CONNECT_MS: u64 = 1_000
+
+/// Result of attempting a build or cached fetch at one worker `Place`.
+enum PlaceOutcome {
+    Finished(u8, Vec<kiln.wire.Program>)
+    PrivateFailed(str)
+    Reassign(bool, str)
+}
+
+/// Runs the build (when `turn.state == "yours"`) and fetches the result at `p`, translating
+/// fatal/local/interrupt failures cleanly and reporting connection failures back to `build_somewhere`.
+fn run_at_place(
+    machine: Machine
+    ask_url: str
+    turn: kiln.wire.Turn
+    p: Place
+    is_private: bool
+    real_root: str
+    target_dir: str
+    host_target: str
+    explicit_target: Option<str>
+    sectcreate: Option<MacSectCreate>
+    body: Vec<u8>
+    request: kiln.wire.Request
+    mut announced_worker: str
+    mut notice_version: str
+    mut took: kiln.wire.Took
+    out: Output
+    signals: std.sys.SignalWatcher
+) -> PlaceOutcome needs { kiln.machine.Native, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    let connected = false
+    try {
+        let deferred: Vec<str> = []
+        if turn.state == "yours" {
+            if announced_worker != p.worker {
+                out.kiln("Building on ${p.worker}")
+                announced_worker = p.worker.clone()
+            }
+            if !notice_version.is_empty() {
+                notice_once(machine, notice_version, out)
+                notice_version = ""
+            }
+            let (code, def) = build(p, real_root, body, request, mut took, out, signals)?
+            connected = true
+            if code != 0 { return .Finished(code, []) }
+            deferred = def
+        }
+        let recv_place = if connected {
+            Place { url: p.url.clone(), ticket: p.ticket.clone(), worker: p.worker.clone(), key: p.key.clone(), first_connect_ms: 0 }
+        } else {
+            p.clone()
+        }
+        let held_notice = if turn.state == "held" { notice_version.clone() } else { "" }
+        notice_version = ""
+        let programs = receive(machine, recv_place, real_root, target_dir, host_target, explicit_target, sectcreate, turn.state == "held", held_notice, deferred, mut took, out, signals)?
+        .Finished(0, programs)
+    } catch {
+        Interrupted {} => {
+            leave(p)
+            let _ = try kiln.remote.delete(ask_url, machine.key)
+            fail Interrupted {}
+        }
+        Local { why } => {
+            let _ = try kiln.remote.delete(ask_url, machine.key)
+            fail Local { why }
+        }
+        Fatal { why } => {
+            let _ = try kiln.remote.delete(ask_url, machine.key)
+            fail Fatal { why }
+        }
+        Gone { why, reached: false, first_call: true } if is_private && !connected => {
+            remember_private_path_failed(machine.folder, turn.worker, std.sys.Clock.wall().ns / 1_000_000)
+            .PrivateFailed(why)
+        }
+        Gone { why, reached, .. } => .Reassign(reached, why)
+    }
+}
+
+/// Reports an unreachable or lost worker to the server and asks for the next turn.
+fn report_lost(
+    machine: Machine
+    ask_url: str
+    worker: str
+    attempt: u64
+    reached: bool
+    why: str
+    out: Output
+) -> kiln.wire.Turn needs { http.Client, std.sys.Stdio } fails { Local } {
+    let detail = if why.is_empty() { "" } else { ": $why" }
+    out.kiln("Leaving $worker$detail. Reassigning.")
+    try {
+        kiln.remote.post<kiln.wire.Turn, kiln.wire.Lost>(
+            "$ask_url/lost"
+            machine.key
+            kiln.wire.Lost { worker: worker.clone(), reached, attempt, why: why.clone() }
+        )?
+    } catch { e => fail local(server_error(e)) }
+}
+
 /// Has a worker do the build, and brings the result here. When a worker cannot go on, the server names another one,
 /// and this client goes there.
 fn build_somewhere(
@@ -67,9 +168,20 @@ fn build_somewhere(
     body: Vec<u8>
     request: kiln.wire.Request
     preparing_ms: u64
+    tunnel_cfg: Option<TunnelConfig>
+    has_tailnet: bool
     out: Output
     signals: std.sys.SignalWatcher
 ) -> (u8, Vec<kiln.wire.Program>) needs { kiln.machine.Native, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    let can_tunnel = tunnel_cfg.is_some()
+    let tunnel = TunnelClient.new(tunnel_cfg)
+    defer TunnelClient.close(move tunnel)
+    // A client without a tailnet talking to a remote server starts `kiln-net connect` before asking,
+    // so relay setup (~240 ms at 30 ms RTT) overlaps with `POST /v1/asks`.
+    // A client on the tailnet starts no helper unless the private path is absent or fails.
+    if can_tunnel && !has_tailnet && !is_loopback_url(machine.server) {
+        tunnel.start_early()
+    }
     let took = kiln.wire.Took { preparing_ms }
     let asked = std.sys.Clock.now()
     let first = try { kiln.remote.post<kiln.wire.Turn, kiln.wire.Ask>("${machine.server}/v1/asks", machine.key, ask)? } catch { e => fail local(server_error(e)) }
@@ -85,46 +197,97 @@ fn build_somewhere(
     loop {
         let turn = take_turn(machine, next, mut notice_version, out, signals)?
         took.waiting_ms = ms_since(asked)
-        let p = Place { url: turn.url, ticket: first.ticket.clone(), worker: turn.worker }
-        try {
-            let deferred: Vec<str> = []
-            if turn.state == "yours" {
-                out.kiln("Building on ${p.worker}")
-                if !notice_version.is_empty() {
-                    notice_once(machine, notice_version, out)
-                    notice_version = ""
+        let tunnel_possible = can_tunnel && !turn.net.is_empty() && !turn.pass.is_empty()
+        let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+        let private_eligible = kiln.wire.is_private_worker_url_allowed(turn.url, has_tailnet, can_tunnel)
+        // Skip a recently failed private path only when a tunnel is available to take over;
+        // without a tunnel, the server's own `unreached` table governs retries and clears on worker restart.
+        let try_private = private_eligible && (!tunnel_possible || !private_path_failed_recently(machine.folder, turn.worker, wall_ms))
+        let announced_worker = ""
+        let private_failed_why = ""
+
+        if try_private {
+            let p = Place {
+                url: turn.url.clone()
+                ticket: first.ticket.clone()
+                worker: turn.worker.clone()
+                key: ask.key.clone()
+                first_connect_ms: if tunnel_possible { PRIVATE_TRY_CONNECT_MS } else { 0 }
+            }
+            match run_at_place(machine, url, turn, p, true, real_root, target_dir, host_target, explicit_target, sectcreate, body, request, mut announced_worker, mut notice_version, mut took, out, signals)? {
+                .Finished(code, programs) => {
+                    if code == 0 {
+                        took.path = "private"
+                        let _ = try kiln.remote.post_bytes("$url/done", machine.key, std.bytes.of_str(std.json.encode(took)))
+                    }
+                    return (code, programs)
                 }
-                let (code, def) = build(p, real_root, body, request, mut took, out, signals)?
-                if code != 0 { return (code, []) }
-                deferred = def
-            }
-            let held_notice = if turn.state == "held" { notice_version.clone() } else { "" }
-            notice_version = ""
-            let programs = receive(machine, p, real_root, target_dir, host_target, explicit_target, sectcreate, turn.state == "held", held_notice, deferred, mut took, out, signals)?
-            let _ = try kiln.remote.post_bytes("$url/done", machine.key, std.bytes.of_str(std.json.encode(took)))
-            return (0, programs)
-        } catch {
-            // Without the delete, the next build waits until the server notices that this client is gone.
-            Interrupted {} => {
-                leave(p)
-                let _ = try kiln.remote.delete(url, machine.key)
-                fail Interrupted {}
-            }
-            Local { why } => {
-                let _ = try kiln.remote.delete(url, machine.key)
-                fail Local { why }
-            }
-            Fatal { why } => {
-                let _ = try kiln.remote.delete(url, machine.key)
-                fail Fatal { why }
-            }
-            Gone { why, reached } => {
-                notice_version = ""
-                let detail = if why.is_empty() { "" } else { ": $why" }
-                out.kiln("Leaving ${p.worker}$detail. Reassigning.")
-                next = try { kiln.remote.post<kiln.wire.Turn, kiln.wire.Lost>("$url/lost", machine.key, kiln.wire.Lost { worker: p.worker.clone(), reached, attempt: turn.attempt })? } catch { e => fail local(server_error(e)) }
+                .PrivateFailed(why) => {
+                    private_failed_why = why.clone()
+                    if !tunnel_possible {
+                        notice_version = ""
+                        next = report_lost(machine, url, turn.worker, turn.attempt, false, why, out)?
+                        continue
+                    }
+                    // Fall through to the tunnel for this same worker.
+                }
+                .Reassign(reached, why) => {
+                    notice_version = ""
+                    next = report_lost(machine, url, turn.worker, turn.attempt, reached, why, out)?
+                    continue
+                }
             }
         }
+
+        if tunnel_possible {
+            let dialed = try { tunnel.dial(turn.worker, turn.net, turn.pass, signals)? } catch {
+                Interrupted {} => {
+                    let _ = try kiln.remote.delete(url, machine.key)
+                    fail Interrupted {}
+                }
+            }
+            let local_url = match dialed {
+                .Ok(u) => u
+                .Err(err) => {
+                    notice_version = ""
+                    next = report_lost(machine, url, turn.worker, turn.attempt, false, err, out)?
+                    continue
+                }
+            }
+            let p = Place { url: local_url, ticket: first.ticket.clone(), worker: turn.worker.clone(), key: ask.key.clone() }
+            match run_at_place(machine, url, turn, p, false, real_root, target_dir, host_target, explicit_target, sectcreate, body, request, mut announced_worker, mut notice_version, mut took, out, signals)? {
+                .Finished(code, programs) => {
+                    if code == 0 {
+                        took.path = tunnel.path_of(p.worker)
+                        let _ = try kiln.remote.post_bytes("$url/done", machine.key, std.bytes.of_str(std.json.encode(took)))
+                    }
+                    return (code, programs)
+                }
+                .PrivateFailed(why) => {
+                    notice_version = ""
+                    next = report_lost(machine, url, turn.worker, turn.attempt, false, why, out)?
+                    continue
+                }
+                .Reassign(reached, why) => {
+                    notice_version = ""
+                    next = report_lost(machine, url, turn.worker, turn.attempt, reached, why, out)?
+                    continue
+                }
+            }
+        }
+
+        // Neither private path nor tunnel is available for this worker.
+        let why = if !private_failed_why.is_empty() {
+            private_failed_why
+        } else if private_eligible {
+            "private path failed recently and no tunnel is available"
+        } else if !can_tunnel {
+            "no private network address and this computer has no team key for tunnels"
+        } else {
+            "no private network address and worker is not accepting tunnels"
+        }
+        notice_version = ""
+        next = report_lost(machine, url, turn.worker, turn.attempt, false, why, out)?
     }
 }
 
@@ -360,8 +523,57 @@ pub fn debug_key(args: Vec<str>, cargo: str, dir: str, show_request: bool) -> u8
 }
 
 fn build_remotely(args: Vec<str>, cargo: str, folder: str, dir: str, signals: std.sys.SignalWatcher) -> Built needs { kiln.machine.Native, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    if std.sys.Env.var("KILN") == .Some("local") {
+        fail local("KILN=local is set")
+    }
     let began = std.sys.Clock.now()
     let proj = prepare_project(args, dir)?
+    let ci_proxy_url = normalize_ci_proxy_url(std.sys.Env.var("KILN_CI_PROXY") ?? "")
+    if !ci_proxy_url.is_empty() {
+        let p = prepare_request(move proj, cargo, .Some("$folder/cache"), dir)?
+        let c = p.command
+        let project = p.project
+        let resolved_manifest = p.resolved_manifest
+        let effective_dir = p.effective_dir
+        let toolchain = p.toolchain
+        let effective_target = p.effective_target
+        let m = p.metadata
+        let client_target_dir = p.client_target_dir
+        let files = p.files
+        let body = p.body
+        let env: Vec<str> = if c.kind == .Run || (c.kind == .Test && !c.no_run) {
+            runtime_env(dir, config_paths(dir))?
+        } else {
+            []
+        }
+        let output_target_dir = if c.target == .Some("x86_64-unknown-linux-gnu") { "$client_target_dir/x86_64-unknown-linux-gnu" } else { client_target_dir.clone() }
+        let out = Output { color: is_colored(c), quiet: c.quiet, interactive: std.sys.Stdio.is_tty(2), format: c.message_format, root: project.root.clone(), target_dir: output_target_dir }
+        let programs = fetch_from_ci_proxy(
+            ci_proxy_url
+            folder
+            project.root
+            client_target_dir
+            c.target
+            project.image
+            kiln.wire.key(body)
+            effective_target
+            out
+            signals
+        )?
+        let done = Built {
+            command: c
+            metadata: m
+            target_dir: client_target_dir
+            manifest_path: resolved_manifest
+            programs
+            env
+            next: .Exit(0)
+            out: out.clone()
+        }
+        if done.command.kind == .Run { done.next = .Run }
+        if done.command.kind == .Test { done.next = .Test(has_doc_tests(project, done.metadata, done.command, effective_dir, files)) }
+        return done
+    }
     let machine = read_machine(folder)?
     let p = prepare_request(move proj, cargo, .Some("${machine.folder}/cache"), dir)?
     let c = p.command
@@ -398,6 +610,8 @@ fn build_remotely(args: Vec<str>, cargo: str, folder: str, dir: str, signals: st
         && sectcreate.is_none()
         && active_fetches.is_empty()
         && std.sys.Env.var("KILN") != .Some("remote")
+    let tunnel_cfg = detect_tunnel_config(machine)
+    let has_tailnet = !kiln.machine.tailnet_ipv4().is_empty()
     let ask = kiln.wire.Ask {
         key: kiln.wire.key(body)
         worktree: kiln.project.manifest_dir(project)
@@ -413,9 +627,10 @@ fn build_remotely(args: Vec<str>, cargo: str, folder: str, dir: str, signals: st
         crates: crates_of(m, chosen_packages(m, c, effective_dir), c.kind == .Test, project.root, files)
         size
         priority: kiln.wire.normalize_priority(std.sys.Env.var("KILN_PRIORITY") ?? "user")
+        tunnels: tunnel_cfg.is_some()
     }
     let (code, programs) = try {
-        build_somewhere(machine, project.root, client_target_dir, toolchain.host, c.target, sectcreate, ask, body, request, ms_since(began), out, signals)?
+        build_somewhere(machine, project.root, client_target_dir, toolchain.host, c.target, sectcreate, ask, body, request, ms_since(began), tunnel_cfg, has_tailnet, out, signals)?
     } catch {
         // When KILN_MAC_LINK_SECTCREATE is active, never silently fall back to local cargo (which ignores it and omits the Mach-O section).
         Local { why } if sectcreate.is_some() => fail Fatal { why: "KILN_MAC_LINK_SECTCREATE is set, but the remote build did not finish ($why). Refusing to run local Cargo without -sectcreate" }
@@ -476,7 +691,7 @@ fn receive(
     took.fetching_ms = ms_since(began)
     took.fetched_bytes = fetched
     let fetched_at = std.sys.Clock.now()
-    let unpacked_any = put_programs_pending(store, unpacked, target_dir, pending, cores, explicit_target, sectcreate)?
+    let unpacked_bytes = put_programs_pending(store, unpacked, target_dir, pending, cores, explicit_target, sectcreate)?
     took.linking_ms = ms_since(fetched_at)
     if kept {
         let kept_outputs: Vec<str> = []
@@ -504,8 +719,8 @@ fn receive(
     } else {
         out.flush_deferred(deferred)
     }
-    if fetched > 0 { let _ = try kiln.pieces.prune(store, STORE_LIMIT) }
-    if unpacked_any { let _ = try prune_unpacked(unpacked, UNPACKED_LIMIT) }
+    if fetched > 0 { let _ = try kiln.pieces.prune_tracked(store, STORE_LIMIT, fetched) }
+    if unpacked_bytes > 0 { let _ = try prune_unpacked_tracked(unpacked, UNPACKED_LIMIT, unpacked_bytes) }
     let rewritten: Vec<kiln.wire.Program> = []
     for prog in result.programs {
         rewritten.push(kiln.wire.rewrite_program(prog, real_root, target_dir))

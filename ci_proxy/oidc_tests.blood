@@ -1,0 +1,114 @@
+namespace kiln.ci_proxy
+
+const TEST_NOW: i64 = 1_800_000_000
+
+const TEST_JWKS: str = "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"test-kid-1\",\"n\":\"zSn8BfJ7vgMPJ6hRpaxG6qPXq7Cf1Wd_ApF-vQgOoJC33cGkruaZ_GnCrThFBNisKTd8vvXlNFF_wOmvsP7WFlYW-nTAzvw323l2Qw7w6PO_MFdynPCobvHQjI0Cs8cLOSg93WRQJMqUE9OJf7Z5ylrA4hONE5FTxd-L59QoWgpLeFSZ7430wHwbhasVeyzh9ZPpVbbFvGfEF7Qr8Az6uzWSjklOo_1cTOHipAULYORikvqsVOpobCiOYPk8QIEsYB43WBUmcJMlai7C0Qxx-ow-rilI7hG9k0k5XcDRQYONdETLoT-kMgW22dhb0_-IABlmCeruQ2fRObKBFBM1oQ\",\"e\":\"AQAB\"}]}"
+
+const TOK_GOOD: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.oQ9JpRtCQmXxyYLEUwrSDkUq0pIYaoab-O09WDX8C-B3BRZ_PQqrJejeNCG_hmRUp5vOO-dwvWQ6n1Wv65OVmxOgRmuXZ1eAOtvf2q7gr0W7ErYp0uq7U5TuBgp3BzGuLRa9trNA9wELIcWNq7UpMbWbD-hMsUYtRNnQwVYo6sFs_CdZbIjOnCmU2Jozb-sAqnFGFZuwmxJCD-JNtIpVow4r1GNwIIfwLmfs-7aJASf9LQ4ePIaccUX1yr55sObgnx_OCej5YABPCMLLH_QaTrVzo9HRXtJH6xv-vOw1Pnj6e9fE9Y53AV30ED9MY59cFTmyza0kDsTh403pJ05Eug"
+const TOK_BAD_SIG: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.oQ9JpRtCQmXxyYLEUwrSDkUq0pIYaoab-O09WDX8C-B3BRZ_PQqrJejeNCG_hmRUp5vOO-dwvWQ6n1Wv65OVmxOgRmuXZ1eAOtvf2q7gr0W7ErYp0uq7U5TuBgp3BzGuLRa9trNA9wELIcWNq7UpMbWbD-hMsUYtRNnQwVYo6sFs_CdZbIjOnCmU2Jozb-sAqnFGFZuwmxJCD-JNtIpVow4r1GNwIIfwLmfs-7aJASf9LQ4ePIaccUX1yr55sObgnx_OCej5YABPCMLLH_QaTrVzo9HRXtJH6xv-vOw1Pnj6e9fE9Y53AV30ED9MY59cFTmyza0kDsTh403pJ05Euw"
+const TOK_HS256: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.NO9rG0gqMOIpo6QA4zYdBJyw2Rvrq05tz8KmrMhwztc"
+const TOK_NONE: str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIiwia2lkIjoidGVzdC1raWQtMSJ9.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.AAAA"
+const TOK_BAD_ISS: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL2V2aWwuZXhhbXBsZS5jb20iLCJhdWQiOiJodHRwczovL2NpLXByb3h5LmV4YW1wbGUuY29tIiwiZXhwIjoxODAwMDAwMzAwLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwicmVwb3NpdG9yeV9pZCI6Ijk5OTAwMDExMSJ9.LHrNSy0hNPfp-FEIcWedJcBTkGbxt7B6qI8n-NTbb3YvOjNpRyuP3BavYMIpHQ6u7eins7vKrSLO6L__7mVnAXUryh8LBuMIeUdlCcfqw0zY-ZRUJUyb7KsCB4srlG1L8yMVSdTOSll8hMBpZppv9KSfVTwRZdkWfAK6g4hg0MJbf6Kk3_oJcZh3aFcbCG4xQdzKulXpqSInryZVhjrfz32GZoB2k-KHWn0DhHcNrLOVov-H19HP4GZVCQai01VkbRlsKLpkrJZZ9ne0yVf3BE7brueAHNdlr242vzqAjC03WMd3L5zwxMR8oN8wZ96pla-dhmXKt4Bp5dPTajPyZA"
+const TOK_BAD_AUD: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9vdGhlci5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.bw8z100Sa-JaX18iUmaZ_BiPr43geJEGsJ6FpB6ihJRhOYOq9GS1Wd2Zfmow7wCKY1G-pxbQNmLBw4hG3G-cU1jNkdwfD-beL5T52UZAS6XBYaSWkv5iMUJ8IGsjdGnybvh3Bn4St92UqqfFHBpf-LxrLrCnmGni_1dEmG27s3I-9Fbtw8G3MbWgUF8PY5k3Uu3CxNB51VZDxChhWDw50siHkcDDIKCQB_OtTYptX5wQGdrG0JpuOTZ43MRHBwBkLtERWJ1dkaADr2hkE1My2Du4D66Rt87HBQ2AhxS70fh2Hx3FpyNs6CUC2mPlAS8ydQpHuNnyPlU7zdY34wBTqQ"
+const TOK_EXPIRED: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTc5OTk5OTk0MCwiaWF0IjoxNzk5OTk5NjQwLCJuYmYiOjE3OTk5OTk2NDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.UOogejE-GDwAdKWTR8qRMJ4JDr9SPQ0HpnwwpOztKtOiv37BTrCcm0XIrLiTHVtgIGNvrRBc3BVyffsFT8rxeTUE_sPPViW2wFNlTfH4W-DEcGLD3Fh9xUq3f50v0wM4HvvZwBOktNqmvJn51ozuyOFiQLoAnleJXIGUD6KB_BRars49QiLMJHW_QTLo-6EGOf2ddoCuv_CjMwYlG65DFJCiCyrTaiSYvCC6jo1evQVFMPXRxtMFaOhoKMDOjnz44__aTtzQjKpIPg57DF9_cAyJjzeow7QJmq2CqSLha5OygAOztgRvUKjWSSg6u2iz97SCKpN6N9-EyiFJigfYjw"
+const TOK_BAD_REPO: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2lkLTEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI0NDQ1NTU2NjYifQ.G2qI1caYNuUBiMa9mIZ4eCfSehnXQI7l7Uew6nIF4VT6w0i_nnQBqXSWZdfVpQzOMGPMW18dPFYxolWGilDh77ok0Gfwt8fNUJeZc5QRzhxQrXvx1A4R3rcBcZOBYXyaAPbLX0pYY7dNXvp-w8ks09YgLQ0T13mxRLBPeCmCc7r2evyhywYAypVuqwi3jJwA3fCSUWsR24dasBfZJw-XPSnGU8kNeZg8vWu9XdGfQXbRFaVSL7zemwut8Zl612M6aSPQQ2E9NnzJiwWkObOm6QqfHKIYOVTtxkXPUA3RE0FrSK1xdF9Xob1hg9fBaPIwqt1aCx42aIGbwQ88q--jzg"
+const TOK_BAD_KID: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InVua25vd24ta2lkIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9jaS1wcm94eS5leGFtcGxlLmNvbSIsImV4cCI6MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJuYmYiOjE4MDAwMDAwMDAsInJlcG9zaXRvcnlfaWQiOiI5OTkwMDAxMTEifQ.mS6gMw-ImGqShVga6YAJWtDjl1E4RpPN2IGHL_I81YlZ6VOBkJQy0F5EApi7i_Efs3OiQFJ9ZBj5XN6a6e4egzVSh80zG4a2-1ZAuB68Xy2yrpNc1sqyZA2CrBKBFX4uOcqbErWDYJVE7OH6e1eYHUQ-DcjoQiqGu8MGCwljImEyAku74-uOwpcLI7iGC-PMXdiCq-yGj2UO8gqfCBWuCOMPHVRkjy9VcbBqwTr6n6mqq54-oDUfUwkYcYLxrMs9gPRcS5FOJz4xls3NRXyyOelbKspI1paRiLqz8VkvApvcM0zI_GNTw_odry00OhiXoWLfWTtImHdzDonhyODInQ"
+
+fn test_policy() -> OidcPolicy {
+    OidcPolicy {
+        issuer: DEFAULT_ISSUER.clone()
+        audience: "https://ci-proxy.example.com"
+        allowed_repo_ids: ["999000111"]
+    }
+}
+
+test "RS256 OIDC verification accepts valid token and refuses every invalid case" {
+    let keys = parse_jwks(std.bytes.of_str(TEST_JWKS))?
+    assert keys.len() == 1
+    let policy = test_policy()
+
+    assert verify_token(TOK_GOOD, keys, policy, TEST_NOW)? == "999000111"
+
+    assert (try verify_token("", keys, policy, TEST_NOW)) == .Err(.MissingToken)
+    assert (try verify_token(TOK_BAD_SIG, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_HS256, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_NONE, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_BAD_ISS, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_BAD_AUD, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_EXPIRED, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+    assert (try verify_token(TOK_BAD_REPO, keys, policy, TEST_NOW)) is .Err(.ForbiddenRepo(_))
+    assert (try verify_token(TOK_BAD_KID, keys, policy, TEST_NOW)) is .Err(.BadToken(_))
+}
+
+test "check_linux_result refuses macOS target, link kits, and macOS paths" {
+    let linux = kiln.wire.Result {
+        output: []
+        messages: []
+        programs: [
+            kiln.wire.Program {
+                path: "debug/app"
+                package: "app"
+                package_dir: "/src/app"
+                kind: "bin"
+                name: "app"
+                source: "/src/app/src/main.rs"
+                is_test: false
+                executable: true
+            }
+        ]
+        target: "x86_64-unknown-linux-gnu"
+    }
+    check_linux_result(linux)?
+
+    let mac_target = kiln.wire.Result { output: [], programs: [], target: "aarch64-apple-darwin" }
+    assert (try check_linux_result(mac_target)).is_err()
+
+    let unlabelled = kiln.wire.Result { output: [], programs: [], target: "" }
+    assert (try check_linux_result(unlabelled)).is_err()
+
+    let mac_kit = kiln.wire.Result {
+        output: []
+        programs: [
+            kiln.wire.Program {
+                path: "debug/app"
+                kit: .Some(kiln.wire.Kit { args: [], inputs: [] })
+                package: "app"
+                package_dir: "/src/app"
+                kind: "bin"
+                name: "app"
+                source: "/src/app/src/main.rs"
+                is_test: false
+                executable: true
+            }
+        ]
+    }
+    assert (try check_linux_result(mac_kit)).is_err()
+
+    let mac_path = kiln.wire.Result {
+        output: []
+        programs: [
+            kiln.wire.Program {
+                path: "aarch64-apple-darwin/debug/app"
+                package: "app"
+                package_dir: "/src/app"
+                kind: "bin"
+                name: "app"
+                source: "/src/app/src/main.rs"
+                is_test: false
+                executable: true
+            }
+        ]
+    }
+    assert (try check_linux_result(mac_path)).is_err()
+}
+
+test "resolve_worker_url requires private IPv4 unless explicitly mapped" {
+    let overrides: Map<str, str> = Map.new()
+    overrides.insert("box", "http://box:4380")
+    assert resolve_worker_url("box", "http://100.64.0.10:4380", overrides)? == "http://box:4380"
+    assert resolve_worker_url("den", "http://127.0.0.1:4380", overrides)? == "http://127.0.0.1:4380"
+    assert resolve_worker_url("den", "http://100.64.0.20:4380", overrides)? == "http://100.64.0.20:4380"
+    assert (try resolve_worker_url("den", "http://169.254.169.254:80", overrides)).is_err()
+    assert (try resolve_worker_url("den", "https://evil.example.com", overrides)).is_err()
+    assert (try resolve_worker_url("den", "", overrides)).is_err()
+}

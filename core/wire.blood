@@ -83,24 +83,37 @@ pub struct Result {
     /// Cargo's JSON message lines from stdout, in pieces.
     pub messages: Vec<str> = []
     pub programs: Vec<Program>
+    /// Target triple this result was compiled for, or "" for older results on disk.
+    pub target: str = ""
 }
 
 // Between a machine and the server.
 
 @derive(std.Json, Eq, Show)
-pub struct Join { pub name: str, pub role: str }
+pub struct Join { pub name: str, pub role: str, pub net: str = "" }
 
 @derive(std.Json, Eq, Show)
-pub struct Joined { pub approved: bool, pub code: str }
+pub struct Joined { pub approved: bool, pub code: str, pub net: bool = false }
+
+@derive(std.Json, Eq, Show)
+pub struct Joining { pub role: str, pub name: str, pub net: str = "" }
 
 @derive(std.Json, Eq, Show)
 pub struct Named { pub name: str }
 
 @derive(std.Json, Eq, Show)
-pub struct Code { pub code: str }
+pub struct Code { pub code: str, pub pass: str = "" }
 
 @derive(std.Json, Eq, Show)
 pub struct Problem { pub error: str }
+
+/// Relay metadata and this machine's signed team pass returned by `GET /v1/relay`.
+@derive(std.Json, Eq, Show)
+pub struct RelayInfo {
+    pub udp_port: u16 = 0
+    pub cert: str = ""
+    pub pass: str = ""
+}
 
 /// A crate that a build needs, with the size of its packed source.
 @derive(std.Json, Eq, Show)
@@ -131,6 +144,8 @@ pub struct Took {
     pub linking_ms: u64 = 0
     pub sent_bytes: u64 = 0
     pub fetched_bytes: u64 = 0
+    /// How the client reached the worker: `"private"`, `"direct"`, `"relayed"`, or `""`.
+    pub path: str = ""
 }
 
 /// What the server expects of one machine for a build, in seconds, and how busy that machine is.
@@ -186,6 +201,8 @@ pub struct Ask {
     pub size: u64 = 0
     /// Priority tier: `landing`, `user`, `github`, or `warm`.
     pub priority: str = "user"
+    /// Whether this client can reach a worker through an encrypted tunnel.
+    pub tunnels: bool = false
 }
 
 /// `held`: the worker has the result. `yours`: the worker waits for this client. `waiting`: `ahead` builds
@@ -204,11 +221,49 @@ pub struct Turn {
     pub attempt: u64 = 0
     /// Optional compiled release version of the server on the initial `POST /v1/asks` reply.
     pub server_version: str = ""
+    /// The worker's public network key and signed team pass when its tunnel is connected.
+    pub net: str = ""
+    pub pass: str = ""
 }
 
 /// A client could not finish its build on a worker. `reached`: the worker answered, and gave the build up.
 @derive(std.Json, Eq, Show)
-pub struct Lost { pub worker: str, pub reached: bool, pub attempt: u64 = 0 }
+pub struct Lost { pub worker: str, pub reached: bool, pub attempt: u64 = 0, pub why: str = "" }
+
+/// A read-only lookup sent by an approved `reader` (`POST /v1/find`). Never queues a build.
+@derive(std.Json, Eq, Show)
+pub struct Find {
+    pub image: str
+    pub key: str
+    pub target: str
+}
+
+/// Answer to `POST /v1/find`: `held` (with worker address and read-only ticket), `building`, or `none`.
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    pub state: str
+    pub worker: str = ""
+    pub url: str = ""
+    pub ticket: str = ""
+    pub image: str = ""
+}
+
+/// Answer to `POST /v1/ci/result` from `kiln ci-proxy`: `held` (with result metadata), `building`, or `none`.
+@derive(std.Json, Eq, Show)
+pub struct CiResult {
+    pub state: str
+    pub worker: str = ""
+    pub result: Option<Result> = .None
+}
+
+/// Request to `POST /v1/ci/fetch` on `kiln ci-proxy`: only pieces named by `(image, key, target)` are served.
+@derive(std.Json, Eq, Show)
+pub struct CiFetch {
+    pub image: str
+    pub key: str
+    pub target: str
+    pub pieces: Vec<str>
+}
 
 /// Where a result lives. The zone keeps builds apart that do not trust each other.
 @derive(std.Json, Eq, Show)
@@ -277,6 +332,8 @@ pub struct Beat {
     pub refs: Vec<RefSeen> = []
     /// Every result on the worker's disk, when the server asked for it.
     pub results: Option<Vec<Address>> = .None
+    /// Whether this worker's tunnel helper (`kiln-net serve`) is currently connected to the relay.
+    pub tunnel: bool = false
 }
 
 /// A running build the server asks a worker to stop. `preempt` is true when displaced by a
@@ -419,6 +476,14 @@ pub struct WorkerLine {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct UnreachedLine {
+    pub machine: str
+    pub worker: str
+    pub why: str = ""
+    pub retry_seconds: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Status {
     pub workers: Vec<WorkerLine>
     pub builds: Vec<BuildLine>
@@ -427,6 +492,8 @@ pub struct Status {
     pub warm: Vec<WarmLine> = []
     /// Optional compiled release version of the server.
     pub server_version: str = ""
+    /// Recent client-to-worker reachability failures still within the 5-minute cooldown.
+    pub unreached: Vec<UnreachedLine> = []
 }
 
 /// Priority tiers: `landing` (0) > `user` (1) > `github` (2) > `warm` (3).
@@ -810,20 +877,25 @@ pub fn parse_request(bytes: [u8], allow_http_fetch: bool = false) -> Request fai
     r
 }
 
-/// Every piece that a result names.
+/// Every distinct piece that a result names, in first-seen order.
 pub fn pieces_of(r: Result) -> Vec<str> {
-    let out = r.output.clone()
-    for p in r.messages { out.push(p.clone()) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for p in r.output { if seen.insert(p.clone()) { out.push(p.clone()) } }
+    for p in r.messages { if seen.insert(p.clone()) { out.push(p.clone()) } }
     for program in r.programs {
-        for p in program.pieces { out.push(p.clone()) }
-        if program.kit is .Some(kit) { for f in kit.inputs { for p in f.pieces { out.push(p.clone()) } } }
+        for p in program.pieces { if seen.insert(p.clone()) { out.push(p.clone()) } }
+        if program.kit is .Some(kit) {
+            for f in kit.inputs {
+                for p in f.pieces { if seen.insert(p.clone()) { out.push(p.clone()) } }
+            }
+        }
     }
     out
 }
 
-/// Checks a result before the client writes any of it.
-pub fn parse_result(bytes: [u8]) -> Result fails { Refused } {
-    let r = try { std.json.decode_bytes<Result>(bytes)? } catch { _ => fail Refused { why: "Malformed build result" } }
+/// Checks a parsed result before the client writes any of it.
+pub fn validate_result(r: Result) fails { Refused } {
     for p in r.output { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
     for p in r.messages { if !is_sum(p) { fail Refused { why: "Build result has an invalid piece checksum" } } }
     for p in r.programs {
@@ -836,5 +908,101 @@ pub fn parse_result(bytes: [u8]) -> Result fails { Refused } {
             }
         }
     }
+}
+
+/// Checks a result before the client writes any of it.
+pub fn parse_result(bytes: [u8]) -> Result fails { Refused } {
+    let r = try { std.json.decode_bytes<Result>(bytes)? } catch { _ => fail Refused { why: "Malformed build result" } }
+    validate_result(r)?
     r
+}
+
+/// Which private IPv4 range a worker address falls into.
+@derive(Eq, Show)
+pub enum PrivateAddressKind {
+    /// 127.0.0.0/8 (this machine only).
+    Loopback
+    /// 100.64.0.0/10 (tailnet).
+    Tailnet
+}
+
+@derive(Eq, Show)
+pub struct PrivateAddress {
+    pub ip: u32
+    pub port: u16
+    pub kind: PrivateAddressKind
+}
+
+@derive(Eq, Show)
+pub enum PrivateAddressError {
+    BadFormat
+    OutsidePrivateRange
+}
+
+fn parse_strict_decimal(text: str, max_digits: u64) -> Option<u64> {
+    let n = text.len()
+    if n == 0 || n > max_digits { return .None }
+    if n > 1 && text.byte(0) == 48 { return .None }
+    let value: u64 = 0
+    for i in 0..n {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// Parses a strict dotted-decimal IPv4 literal (`A.B.C.D`, no leading zeros or whitespace).
+pub fn parse_ipv4_literal(text: str) -> Option<u32> {
+    let octets = text.split(".")
+    if octets.len() != 4 { return .None }
+    let b0 = parse_strict_decimal(octets[0], 3)?
+    let b1 = parse_strict_decimal(octets[1], 3)?
+    let b2 = parse_strict_decimal(octets[2], 3)?
+    let b3 = parse_strict_decimal(octets[3], 3)?
+    if b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255 { return .None }
+    .Some(((b0 << 24) + (b1 << 16) + (b2 << 8) + b3).to_u32())
+}
+
+/// Parses a strict `A.B.C.D:PORT` worker listen address and requires it to lie in
+/// `127.0.0.0/8` (loopback) or `100.64.0.0/10` (tailnet). Shared by `kiln worker join --listen`
+/// and the client's private-path check so both sides accept the exact same addresses.
+pub fn parse_private_host_port(text: str) -> std.Result<PrivateAddress, PrivateAddressError> {
+    let parts = text.split(":")
+    if parts.len() != 2 { return .Err(.BadFormat) }
+    let .Some(ip) = parse_ipv4_literal(parts[0]) else { return .Err(.BadFormat) }
+    let .Some(port) = parse_strict_decimal(parts[1], 5) else { return .Err(.BadFormat) }
+    if port == 0 || port > 65535 { return .Err(.BadFormat) }
+    let first = (ip >> 24) & 0xFF
+    let second = (ip >> 16) & 0xFF
+    if first == 127 {
+        .Ok(PrivateAddress { ip, port: port.to_u16(), kind: .Loopback })
+    } else if first == 100 && second >= 64 && second < 128 {
+        .Ok(PrivateAddress { ip, port: port.to_u16(), kind: .Tailnet })
+    } else {
+        .Err(.OutsidePrivateRange)
+    }
+}
+
+/// Parses a worker's private HTTP URL: `http://`, four decimal octets, `:PORT`, and nothing after it.
+pub fn parse_private_worker_url(url: str) -> Option<PrivateAddress> {
+    if !url.starts_with("http://") { return .None }
+    match parse_private_host_port(url[7..url.len()]) {
+        .Ok(addr) => .Some(addr)
+        .Err(_) => .None
+    }
+}
+
+/// Whether `url` is an allowed plain-HTTP worker address for a client:
+/// `127.0.0.0/8` always, and `100.64.0.0/10` when this machine has a point-to-point tailnet
+/// interface or cannot use tunnels (for example, a container or WSL routing `100.64.0.0/10`
+/// through its host without a team key).
+pub fn is_private_worker_url_allowed(url: str, has_tailnet: bool, can_tunnel: bool) -> bool {
+    match parse_private_worker_url(url) {
+        .Some(addr) => match addr.kind {
+            .Loopback => true
+            .Tailnet => has_tailnet || !can_tunnel
+        }
+        .None => false
+    }
 }

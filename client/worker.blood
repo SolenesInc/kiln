@@ -1,17 +1,28 @@
 namespace kiln.client
 
 /// A build that this client asked for, and where it runs.
-pub struct Place { pub url: str, pub ticket: str, pub worker: str }
+pub struct Place {
+    pub url: str
+    pub ticket: str
+    pub worker: str
+    /// Expected build request key sent on `GET /w1/result?key=...` so the worker refuses a mismatched ticket.
+    pub key: str = ""
+    /// Connect timeout in ms for the very first HTTP call to the worker (0 = default 3 s; 1 s when a tunnel is possible).
+    pub first_connect_ms: u64 = 0
+}
 
 /// The user stopped the command.
 @derive(Show, Eq)
 pub struct Interrupted {}
 
 /// The worker does not finish the build. Another machine can do it. `reached`: the worker answered.
+/// `first_call`: failed on the very first call to the worker (used to fall back from private path to tunnel).
 @derive(Show, Eq)
-pub struct Gone { pub why: str, pub reached: bool }
+pub struct Gone { pub why: str, pub reached: bool, pub first_call: bool = false }
 
-fn gone(e: kiln.remote.Failed) -> Gone { Gone { why: e.why.clone(), reached: e.status != 0 } }
+fn gone(e: kiln.remote.Failed) -> Gone { Gone { why: e.why.clone(), reached: e.status != 0, first_call: false } }
+
+fn gone_first(e: kiln.remote.Failed) -> Gone { Gone { why: e.why.clone(), reached: e.status != 0, first_call: true } }
 
 fn check_signals(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Interrupted } {
     let got = try { std.sys.Signals.try_recv(signals)? } catch { _ => .None }
@@ -61,7 +72,7 @@ fn read_piece(path: str, index: u64) -> std.bytes.Bytes needs { std.sys.Fs } fai
 /// plus any deferred JSON lines (`compiler-artifact`, `build-finished`) to emit once binaries land on disk.
 pub fn build(p: Place, real_root: str, body: Vec<u8>, r: kiln.wire.Request, mut took: kiln.wire.Took, out: Output, signals: std.sys.SignalWatcher) -> (u8, Vec<str>) needs { http.Client, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Local, Gone, Interrupted } {
     let began = std.sys.Clock.now()
-    let answer = try { kiln.remote.post_bytes("${p.url}/w1/build", p.ticket, body.clone())? } catch { e => fail gone(e) }
+    let answer = try { kiln.remote.post_bytes("${p.url}/w1/build", p.ticket, body.clone(), p.first_connect_ms)? } catch { e => fail gone_first(e) }
     let wants = try { std.json.decode_bytes<kiln.wire.Missing>(answer)? } catch { _ => fail local("Worker ${p.worker} returned a malformed piece list") }
     took.sent_bytes = send_pieces(p, real_root, r, wants.pieces, signals)?
     try { let _ = kiln.remote.post_bytes("${p.url}/w1/start", p.ticket, [])? } catch { e => fail gone(e) }
@@ -107,15 +118,18 @@ pub fn build(p: Place, real_root: str, body: Vec<u8>, r: kiln.wire.Request, mut 
 
 struct Wanted { sum: str, size: u64 }
 
-fn want(mut all: Vec<Wanted>, mut seen: Set<str>, store: kiln.pieces.Store, pieces: Vec<str>, size: u64) needs { std.sys.Fs } {
+fn want(mut all: Vec<Wanted>, mut seen: Set<str>, store: kiln.pieces.Store, pieces: Vec<str>, size: u64, touch_before_ns: i64) needs { std.sys.Fs } {
     for i in 0..pieces.len() {
-        if !seen.insert(pieces[i].clone()) || kiln.pieces.has(store, pieces[i]) { continue }
-        all.push(Wanted { sum: pieces[i].clone(), size: std.num.min(kiln.wire.PIECE, size - i * kiln.wire.PIECE) })
+        if !seen.insert(pieces[i].clone()) || kiln.pieces.has_fresh(store, pieces[i], touch_before_ns) { continue }
+        let off = i * kiln.wire.PIECE
+        let rem = if size > off { size - off } else { kiln.wire.PIECE }
+        all.push(Wanted { sum: pieces[i].clone(), size: std.num.min(kiln.wire.PIECE, rem) })
     }
 }
 
 pub fn read_result(p: Place) -> kiln.wire.Result needs { http.Client } fails { Local, Gone } {
-    let bytes = try { kiln.remote.get_bytes("${p.url}/w1/result", p.ticket)? } catch { e => fail gone(e) }
+    let url = if p.key.is_empty() { "${p.url}/w1/result" } else { "${p.url}/w1/result?key=${p.key}" }
+    let bytes = try { kiln.remote.get_bytes(url, p.ticket, p.first_connect_ms)? } catch { e => fail gone_first(e) }
     try { kiln.wire.parse_result(bytes)? } catch { kiln.wire.Refused { why } => fail Local { why } }
 }
 
@@ -139,10 +153,11 @@ fn fetch_batch(p: Place, store: kiln.pieces.Store, message: kiln.wire.Missing) -
 }
 
 /// Fetches the pieces that this machine lacks, checks them, and answers their size.
-pub fn fetch(p: Place, store: kiln.pieces.Store, files: Vec<kiln.wire.File>, signals: std.sys.SignalWatcher) -> u64 needs { http.Client, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { Local, Gone, Interrupted } {
+pub fn fetch(p: Place, store: kiln.pieces.Store, files: Vec<kiln.wire.File>, signals: std.sys.SignalWatcher) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { Local, Gone, Interrupted } {
     let all: Vec<Wanted> = []
     let seen: Set<str> = Set.new()
-    for f in files { want(mut all, mut seen, store, f.pieces, f.size) }
+    let touch_before_ns = std.sys.Clock.wall().ns - kiln.pieces.TOUCH_INTERVAL_NS
+    for f in files { want(mut all, mut seen, store, f.pieces, f.size, touch_before_ns) }
     let batches: Vec<kiln.wire.Missing> = []
     let total: u64 = 0
     let i: u64 = 0

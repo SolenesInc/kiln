@@ -9,6 +9,10 @@ if [ "$(uname)" = Linux ] && [ -z "${KILN_GATE_HOST:-}" ]; then
   images="$HOME/$folder/images"
   [ -d "$images" ] || { echo "gate: run image/build.sh $images first" >&2; exit 1; }
   mkdir -p "$HOME/$folder/tmp"
+  KILN=local CARGO_TARGET_DIR="$HOME/$folder/net-target" nice -n 19 cargo test --manifest-path net/Cargo.toml --locked
+  scripts/kiln-net-notices.py --check
+  install -m 0755 "$HOME/$folder/net-target/debug/kiln-net" "$HOME/$folder/kiln-net.tmp"
+  mv -f "$HOME/$folder/kiln-net.tmp" "$HOME/$folder/kiln-net"
   nice -n 19 blood build -o "$HOME/$folder/kiln"
   KILN_TEST_TMP="$HOME/$folder/tmp" nice -n 19 tests/end-to-end.sh "$HOME/$folder/kiln" "$images"
 else

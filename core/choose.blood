@@ -65,6 +65,8 @@ fn describe_closed(closed: str) -> str {
         "does not answer" => "is offline"
         "gave this build up" => "could not finish this build"
         "cannot be reached from this machine" => "could not be reached from this machine"
+        "requires a tunnel" => "requires a tunnel"
+        "has no reachable path" => "has no reachable path"
         _ => closed.clone()
     }
 }

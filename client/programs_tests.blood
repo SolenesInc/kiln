@@ -109,7 +109,7 @@ test "put_programs links multiple shared-input kits in parallel without races an
             }
             programs.push(kiln.wire.Program {
                 path: "aarch64-apple-darwin/debug/deps/test_$i"
-                kit: .Some(kit)
+                kit: .Some(kit.clone())
                 package: "demo 0.1.0"
                 package_dir: root.clone()
                 kind: "test"
@@ -120,8 +120,8 @@ test "put_programs links multiple shared-input kits in parallel without races an
             })
         }
 
-        let unpacked_any = try { put_programs_pending(store, unpacked, target_dir, pending_programs(target_dir, programs), 8)? } catch { _ => { assert false; return } }
-        assert unpacked_any
+        let unpacked_bytes = try { put_programs_pending(store, unpacked, target_dir, pending_programs(target_dir, programs), 8)? } catch { _ => { assert false; return } }
+        assert unpacked_bytes > 0
 
         // Every linked executable exists at both target/aarch64-apple-darwin/debug/... and target/debug/...,
         // is hard-linked to the same inode, and runs cleanly.
@@ -146,7 +146,7 @@ test "put_programs links multiple shared-input kits in parallel without races an
         let future = std.sys.Clock.wall().ns + 10_000_000_000
         provide { WallClock(future) } {
             let did_reunpack = try { put_programs_pending(store, unpacked, target_dir, pending, 8)? } catch { _ => { assert false; return } }
-            assert !did_reunpack
+            assert did_reunpack == 0
         }
         assert pending_programs(target_dir, programs).is_empty()
     } }
@@ -184,7 +184,24 @@ test "prune_unpacked removes oldest-used entries and respects active-link grace 
     }
 }
 
-test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple linker flags, and rejects missing or disallowed inputs" {
+fn test_link_args(unpacked: str, link_dir: str, kit: kiln.wire.Kit) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Fatal } {
+    let prog = kiln.wire.Program {
+        path: "aarch64-apple-darwin/debug/test_bin"
+        kit: .Some(kit.clone())
+        package: "demo 0.1.0"
+        package_dir: link_dir.clone()
+        kind: "bin"
+        name: "test_bin"
+        source: "$link_dir/main.rs"
+        is_test: false
+        executable: true
+    }
+    let preps = prepare_unpacked_kits(unpacked, [prog])?
+    let .Some(pk) = preps[0] else { fail Fatal { why: "missing prepared kit" } }
+    prepared_link_args(link_dir, pk)?
+}
+
+test "prepare_unpacked_kits and prepared_link_args rewrite FILELIST entries to unpacked paths, preserve Apple linker flags, and reject missing or disallowed inputs" {
     provide { std.sys.Host } {
         let tmp = try { std.r#test.TempDir.with_prefix("kiln-linkargs-")? } catch { _ => { assert false; return } }
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -229,7 +246,7 @@ test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple lin
             input_paths.insert(f.path.clone(), up)
         }
 
-        let got = try { link_args(link_dir, kit, input_paths)? } catch { _ => { assert false; return } }
+        let got = try { test_link_args(unpacked, link_dir, kit)? } catch { _ => { assert false; return } }
         let m_path = input_paths.lookup("1-main.o") ?? ""
         let a_path = input_paths.lookup("3-a.o") ?? ""
         let b_path = input_paths.lookup("4-b.o") ?? ""
@@ -253,7 +270,7 @@ test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple lin
             let bad_kit = kiln.wire.Kit { args: ["IN/1-main.o", bad_arg.clone()], inputs: [] }
             let saw_fatal = false
             let why_got = ""
-            let _ = try { let _ = link_args(link_dir, bad_kit, input_paths)?; () } catch {
+            let _ = try { let _ = test_link_args(unpacked, link_dir, bad_kit)?; () } catch {
                 Fatal { why } => { saw_fatal = true; why_got = why }
                 _ => {}
             }
@@ -263,7 +280,7 @@ test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple lin
         // Missing FILELIST input or missing member referenced inside a filelist must fail Fatal.
         let bad_missing = kiln.wire.Kit { args: ["FILELIST/99-nope"], inputs: [] }
         let saw_f1 = false
-        let _ = try { let _ = link_args(link_dir, bad_missing, input_paths)?; () } catch {
+        let _ = try { let _ = test_link_args(unpacked, link_dir, bad_missing)?; () } catch {
             Fatal { .. } => saw_f1 = true
             _ => {}
         }
@@ -272,11 +289,10 @@ test "link_args rewrites FILELIST entries to unpacked paths, preserves Apple lin
         let bad_fl_text = "3-a.o\n99-missing.o\n"
         let bad_fl_p = try { kiln.pieces.add_bytes(store, std.bytes.of_str(bad_fl_text))? } catch { _ => { assert false; return } }
         let bad_fl_file = kiln.wire.File { path: "8-badlist", size: bad_fl_text.len(), pieces: bad_fl_p }
-        let (bad_fl_path, _) = try { ensure_unpacked(store, unpacked, bad_fl_file, 0)? } catch { _ => { assert false; return } }
-        input_paths.insert("8-badlist", bad_fl_path)
+        let (_, _) = try { ensure_unpacked(store, unpacked, bad_fl_file, 0)? } catch { _ => { assert false; return } }
         let bad_member = kiln.wire.Kit { args: ["FILELIST/8-badlist"], inputs: [bad_fl_file] }
         let saw_f2 = false
-        let _ = try { let _ = link_args(link_dir, bad_member, input_paths)?; () } catch {
+        let _ = try { let _ = test_link_args(unpacked, link_dir, bad_member)?; () } catch {
             Fatal { .. } => saw_f2 = true
             _ => {}
         }
@@ -437,7 +453,7 @@ test "mac-link expands @response files, resolves -L/-l static libs, rewrites fil
             kit_inputs.push(kf)
         }
         let kit1 = kiln.wire.Kit { args: args1, inputs: kit_inputs }
-        let cc_args = try { link_args(link_dir, kit1, input_paths)? } catch { _ => { assert false; return } }
+        let cc_args = try { test_link_args(unpacked, link_dir, kit1)? } catch { _ => { assert false; return } }
 
         // Confirm all 4 rewritten filelists, all 3 exported_symbols_list, order_file, force_load, and sectcreate arrived intact.
         let fl_count: u64 = 0
@@ -520,7 +536,7 @@ fn mk_kit_prog(root: str, obj_pieces: Vec<str>, name: str, path: str, is_test: b
     }
     kiln.wire.Program {
         path: path.clone()
-        kit: .Some(kit)
+        kit: .Some(kit.clone())
         package: "demo 0.1.0"
         package_dir: root.clone()
         kind: if is_test { "test" } else { "bin" }
@@ -576,7 +592,7 @@ test "KILN_MAC_LINK_SECTCREATE validates syntax, embeds only matching non-test b
             let p1 = pending_programs(target_dir, progs, .None, .Some(sc4.clone()))
             assert p1.len() == 3
             let did1 = try { put_programs_pending(store, unpacked, target_dir, p1, 4, .None, .Some(sc4.clone()))? } catch { _ => { assert false; return } }
-            assert did1
+            assert did1 > 0
 
             let demo_app_out = (try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? ""
             let other_out = (try std.sys.Fs.read_text("$target_dir/release/other")).ok() ?? ""
@@ -595,7 +611,7 @@ test "KILN_MAC_LINK_SECTCREATE validates syntax, embeds only matching non-test b
             let p2 = pending_programs(target_dir, progs, .None, .Some(sc4_v2.clone()))
             assert p2.len() == 1 && p2[0].name == "demo_app" && !p2[0].is_test
             let did2 = try { put_programs_pending(store, unpacked, target_dir, p2, 4, .None, .Some(sc4_v2.clone()))? } catch { _ => { assert false; return } }
-            assert !did2
+            assert did2 == 0
             let demo_app_v2 = (try std.sys.Fs.read_text("$target_dir/release/demo_app")).ok() ?? ""
             assert demo_app_v2.contains("sect:sync-payload-v2-updated")
 
@@ -654,8 +670,8 @@ test "explicit --target places Linux ELF binaries at target/<triple>/<profile>/ 
         provide { MockCc(calls) } {
             let pending = pending_programs(target_dir, [linux_prog.clone()], target_opt, .None)
             assert pending.len() == 1
-            let unpacked_any = try { put_programs_pending(store, unpacked, target_dir, pending, 4, target_opt, .None)? } catch { _ => { assert false; return } }
-            assert !unpacked_any
+            let unpacked_bytes = try { put_programs_pending(store, unpacked, target_dir, pending, 4, target_opt, .None)? } catch { _ => { assert false; return } }
+            assert unpacked_bytes == 0
         }
         // cc must NEVER be invoked for a Linux ELF output (`p.kit is .None`).
         assert std.sync.Shared.with_mutex(calls, { mut log => log.is_empty() })
@@ -715,7 +731,7 @@ test "put_programs_pending rejects kits loading plugins directly, through -Xlink
                 let kit = kiln.wire.Kit { args: bad_args.clone(), inputs: inputs.clone() }
                 let prog = kiln.wire.Program {
                     path: "aarch64-apple-darwin/debug/evil"
-                    kit: .Some(kit)
+                    kit: .Some(kit.clone())
                     package: "evil 0.1.0"
                     package_dir: root.clone()
                     kind: "bin"
@@ -726,9 +742,9 @@ test "put_programs_pending rejects kits loading plugins directly, through -Xlink
                 }
                 let saw_fatal = false
                 let why_got = ""
-                let _ = try { put_programs_pending(store, unpacked, target_dir, [prog], 4)? } catch {
-                    Fatal { why } => { saw_fatal = true; why_got = why; false }
-                    Local { why } => { why_got = "LOCAL:$why"; false }
+                let _: u64 = try { put_programs_pending(store, unpacked, target_dir, [prog], 4)? } catch {
+                    Fatal { why } => { saw_fatal = true; why_got = why; 0 }
+                    Local { why } => { why_got = "LOCAL:$why"; 0 }
                 }
                 assert saw_fatal
                 assert why_got.contains(expect_opt)
@@ -871,4 +887,45 @@ test "plain binary stamp note skips hashing on same-size edits and stable Kept h
             assert !is_in_place(target_dir, prog_v2, .None, .None, 4)
         }
     } }
+}
+
+test "prune_unpacked_tracked and pieces.prune_tracked skip walks below budget and prune once additions pass limit" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tracked-prune-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let unpacked = "$root/unpacked"
+        let p_a = std.text.repeat("a", 4000)
+        let p_b = std.text.repeat("b", 4000)
+        let pa = try { kiln.pieces.add_bytes(store, std.bytes.of_str(p_a))? } catch { _ => { assert false; return } }
+        let pb = try { kiln.pieces.add_bytes(store, std.bytes.of_str(p_b))? } catch { _ => { assert false; return } }
+        let fa = kiln.wire.File { path: "1-old.a", size: p_a.len(), pieces: pa.clone() }
+        let fb = kiln.wire.File { path: "2-new.a", size: p_b.len(), pieces: pb.clone() }
+        let (path_a, _) = try { ensure_unpacked(store, unpacked, fa, 0)? } catch { _ => { assert false; return } }
+        let (path_b, _) = try { ensure_unpacked(store, unpacked, fb, 0)? } catch { _ => { assert false; return } }
+        let dir_a = std.path.parent(path_a) ?? ""
+        let dir_b = std.path.parent(path_b) ?? ""
+        let _ = try std.sys.Fs.set_times(dir_a, .At(std.time.Timestamp { ns: 1_000_000_000 }), .At(std.time.Timestamp { ns: 1_000_000_000 }))
+        let _ = try std.sys.Fs.set_times(dir_b, .At(std.time.Timestamp { ns: 2_000_000_000 }), .At(std.time.Timestamp { ns: 2_000_000_000 }))
+
+        provide { WallClock(900_000_000_000) } {
+            // Below 100 KB limit: records unpacked.size beside unpacked_dir (never inside it) and deletes nothing.
+            assert !(try { prune_unpacked_tracked(unpacked, 100_000, 100)? } catch { _ => { assert false; return } })
+            assert std.sys.Fs.exists("$unpacked.size") ?? false
+            assert !(std.sys.Fs.exists("$unpacked/.size") ?? true)
+            assert std.sys.Fs.exists(path_a) ?? false
+            // Once cumulative additions pass a tight limit (5 KB), oldest entry is pruned.
+            assert try { prune_unpacked_tracked(unpacked, 5_000, 5_000)? } catch { _ => { assert false; return } }
+            assert !(std.sys.Fs.exists(path_a) ?? true)
+            assert std.sys.Fs.exists(path_b) ?? false
+        }
+
+        // Same tracked-size behavior for piece store (pieces.size lives beside pieces/, never inside it).
+        assert !(try { kiln.pieces.prune_tracked(store, 100_000, 100)? } catch { _ => { assert false; return } })
+        assert std.sys.Fs.exists("${store.dir}.size") ?? false
+        assert !(std.sys.Fs.exists("${store.dir}/.size") ?? true)
+        assert kiln.pieces.holds(store, pa[0])
+        assert try { kiln.pieces.prune_tracked(store, 1, 100)? } catch { _ => { assert false; return } }
+    }
 }

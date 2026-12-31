@@ -36,6 +36,28 @@ test "help routing handles root and nested commands before side effects" {
     assert parse_command(argv("log -h"))? == .Help(.Log)
     assert parse_command(argv("join --help"))? == .Help(.Join)
     assert parse_command(argv("join client --help"))? == .Help(.Join)
+    assert parse_command(argv("join reader --help"))? == .Help(.Join)
+    assert parse_command(argv("join reader https://kiln.example.com --name ci-proxy"))? == .JoinReader {
+        server: .Some("https://kiln.example.com")
+        name: .Some("ci-proxy")
+    }
+    assert parse_command(argv("ci-proxy --help"))? == .Help(.CiProxy)
+    assert parse_command(argv("help ci-proxy"))? == .Help(.CiProxy)
+    assert parse_command(argv("ci-proxy --listen 127.0.0.1:8080 --server http://127.0.0.1:8081 --audience https://ci.example.com --github-repo-id 12345 --github-repo-id 67890 --worker-url box=http://box:4380 --max-conns 32"))? == .CiProxy(CiProxyArgs {
+        listen: "127.0.0.1:8080"
+        server: "http://127.0.0.1:8081"
+        audience: "https://ci.example.com"
+        github_repo_ids: ["12345", "67890"]
+        worker_urls: ["box=http://box:4380"]
+        max_conns: .Some(32)
+    })
+    assert parse_command(argv("team --help"))? == .Help(.Team)
+    assert parse_command(argv("help team"))? == .Help(.Team)
+    assert parse_command(argv("team"))? == .Team
+    assert parse_command(argv("join client https://kiln.example.com#0123456789abcdef --name laptop"))? == .JoinClient {
+        server: .Some("https://kiln.example.com#0123456789abcdef")
+        name: .Some("laptop")
+    }
     assert parse_command(argv("approve --help"))? == .Help(.Approve)
     assert parse_command(argv("revoke -h"))? == .Help(.Revoke)
     assert parse_command(argv("warm --help"))? == .Help(.Warm)
@@ -63,7 +85,13 @@ test "help routing handles root and nested commands before side effects" {
     assert root.contains("Show the installed version")
     assert root.contains("update")
     assert root.contains("Update kiln and its Cargo wrapper")
+    assert root.contains("team")
+    assert root.contains("Create or show the team address")
     assert !root.contains("Victor")
+
+    let team_h = render_help(.Team)
+    assert team_h.contains("team.key")
+    assert team_h.contains("kiln-net")
 
     // Update help explains rollback, recovery, and removal without deleting keys.
     let upd_h = render_help(.Update)
@@ -163,6 +191,9 @@ test "malformed commands and unknown options fail with Usage" {
         "join worker"
         "join client --name"
         "join client --bogus x"
+        "join client https://a https://b"
+        "team extra"
+        "team --bogus"
         "approve"
         "approve a b"
         "approve --bad"
@@ -183,6 +214,10 @@ test "malformed commands and unknown options fail with Usage" {
         "server --port 0"
         "server --port 70000"
         "server --bogus"
+        "ci-proxy --bogus"
+        "ci-proxy --max-conns 0"
+        "ci-proxy --max-conns 20000"
+        "ci-proxy --server"
         "worker"
         "worker bogus"
         "worker join"
@@ -207,6 +242,8 @@ test "text sanitizer strips terminal escapes and URL credentials" {
     assert redact_url("https://alice:topsecret@example.org/team/demo.git") == "https://example.org/team/demo.git"
     assert redact_url("https://token@example.org/team/demo.git") == "https://example.org/team/demo.git"
     assert redact_url("https://example.org/team/demo.git") == "https://example.org/team/demo.git"
+    assert redact_url("https://kiln.example.com#0123456789abcdef") == "https://kiln.example.com"
+    assert redact_url("https://u:pw@kiln.example.com#secretteam") == "https://kiln.example.com"
     assert redact_url("user:p@ss@example.org:team/demo.git") == "example.org:team/demo.git"
     assert redact_urls_in_text("fetch failed for HTTPS://u:pw@example.org/team/demo.git, retry") == "fetch failed for HTTPS://example.org/team/demo.git, retry"
     assert repo_short_name("https://alice:topsecret@example.org/team/demo.git") == "demo"
@@ -475,6 +512,16 @@ test "access and remote error messages explain lifecycle and protect secrets" {
     let ok_appr = render_approve(kiln.wire.Named { name: "laptop" })
     assert ok_appr.contains("Approved access for laptop.")
     assert ok_appr.contains("kiln status --verbose")
+    assert !ok_appr.contains("private path only")
+
+    let priv_appr = render_approve(kiln.wire.Named { name: "laptop" }, "No team pass was signed, so laptop gets the private path only.")
+    assert priv_appr.contains("Approved access for laptop.")
+    assert priv_appr.contains("private path only")
+
+    let team_out = render_team("https://kiln.example.com#abcd", "/tmp/k/team.key", false)
+    assert team_out.contains("https://kiln.example.com#abcd")
+    assert team_out.contains("backup copy")
+    assert team_out.contains("/tmp/k/team.key")
 
     let ok_rev = render_revoke(kiln.wire.Named { name: "laptop" })
     assert ok_rev.contains("Removed all access and pending requests for laptop.")
@@ -491,4 +538,55 @@ test "access and remote error messages explain lifecycle and protect secrets" {
     let conn = format_remote_error("status", "", 0, "no connection", "https://u:secretpw@kiln.example.com", "/tmp/h")
     assert conn.contains("https://kiln.example.com")
     assert !conn.contains("secretpw")
+}
+
+test "server parses --relay and --udp-port, and status and log display tunnel paths and unreached reasons" {
+    assert parse_command(["server", "--relay", "off", "--port", "9090"])?
+        == .Server { folder: "/data", port: .Some(9090), local: false, config: "", relay: .Off, udp_port: .None }
+    assert parse_command(["server", "--relay", "on", "--udp-port", "7840"])?
+        == .Server { folder: "/data", port: .None, local: false, config: "", relay: .On, udp_port: .Some(7840) }
+    assert (try parse_command(["server", "--relay", "off", "--udp-port", "7840"])).is_err()
+    assert (try parse_command(["server", "--relay", "maybe"])).is_err()
+
+    let both_beat = sample_beat(4, "", "")
+    both_beat.tunnel = true
+    let tun_beat = sample_beat(2, "", "")
+    tun_beat.url = ""
+    tun_beat.tunnel = true
+    let st = kiln.wire.Status {
+        workers: [
+            kiln.wire.WorkerLine { name: "box", answers: true, beat: both_beat, results: 3, speed: 1.0 }
+            kiln.wire.WorkerLine { name: "den", answers: true, beat: tun_beat, results: 0, speed: 0.0 }
+        ]
+        builds: []
+        homes: []
+        machines: []
+        warm: []
+        unreached: [
+            kiln.wire.UnreachedLine { machine: "laptop", worker: "den", why: "the pass does not match this team", retry_seconds: 240 }
+        ]
+    }
+    let out_s = render_status_with(st, false, Options { width: 100, tty: false, color: false })
+    assert out_s.contains("private network, tunnel")
+    assert out_s.contains("tunnel")
+    assert out_s.contains("laptop cannot reach den: the pass does not match this team. Next try in 4 min.")
+    let out_sv = render_status_with(st, true, Options { width: 100, tty: false, color: false })
+    assert out_sv.contains("Path: private network, tunnel")
+    assert out_sv.contains("Path: tunnel")
+    assert out_sv.contains("laptop cannot reach den: the pass does not match this team. Next try in 4 min.")
+
+    let run = kiln.wire.Run {
+        seconds_ago: 12
+        machine: "laptop"
+        command: "cargo build"
+        fresh: false
+        worker: "den"
+        least_busy: "den"
+        machines: []
+        took: .Some(kiln.wire.Took { fetching_ms: 400, fetched_bytes: 14_000_000, path: "relayed" })
+    }
+    let out_l = render_log(kiln.wire.Log { runs: [run.clone()] }, false, Options { width: 100, tty: false, color: false })
+    assert out_l.contains("Path") && out_l.contains("relayed")
+    let out_lv = render_log(kiln.wire.Log { runs: [run] }, true, Options { width: 100, tty: false, color: false })
+    assert out_lv.contains("0.4s · relayed")
 }

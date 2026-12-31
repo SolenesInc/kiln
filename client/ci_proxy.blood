@@ -1,0 +1,246 @@
+namespace kiln.client
+
+/// 60 s default wait budget when the CI proxy answers `"building"`: measured CI compiles take
+/// 165-389 s (8 runs), while an in-flight worker finishes incremental builds in ~5-40 s; 60 s saves
+/// >100 s on warm-up hits while capping worst-case wait well below both the 165 s minimum compile
+/// time and GitHub's 300 s OIDC token lifetime.
+const DEFAULT_CI_WAIT_MS: u64 = 60_000
+const MAX_CI_WAIT_SECONDS: u64 = 300
+const CI_POLL_MS: u64 = 2_000
+
+/// Short timeout for OIDC token fetch and `/v1/ci/result` lookup (warm proxy latency < 30 ms,
+/// cold JWKS ~250 ms; 10 s headers / 15 s total catches a slow or hung proxy promptly).
+const CI_QUICK_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+/// Bounded timeout for one <= 8 MB piece batch over `/v1/ci/fetch` (at 30 MB/s takes ~0.27 s,
+/// at 1 MB/s takes 8 s; 15 s idle / 60 s total catches stalled transfers cleanly).
+const CI_FETCH_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 15_000, total_ms: 60_000, idle_ms: 15_000 }
+
+/// 64 KiB tripwire for GitHub Actions OIDC token replies (`{"value":"<jwt>"}` is ~2-4 KB, >16x headroom).
+const MAX_OIDC_REPLY_BYTES: u64 = 65_536
+const MAX_CI_RESULT_BYTES: u64 = 16_000_000
+const MAX_CI_FETCH_BYTES: u64 = 10_000_000
+
+@derive(std.Json)
+struct OidcTokenReply {
+    value: str = ""
+}
+
+/// Normalizes a `KILN_CI_PROXY` URL (trims whitespace and trailing `/`).
+pub fn normalize_ci_proxy_url(raw: str) -> str {
+    let s = raw.trim()
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+/// Builds the GitHub Actions OIDC token request URL with percent-encoded `audience`.
+pub fn build_oidc_request_url(base_url: str, audience: str) -> str {
+    let enc = ""
+    std.enc.push_percent_bytes(mut enc, std.bytes.of_str(audience), .Component)
+    let sep = if base_url.contains("?") { "&" } else { "?" }
+    "$base_url${sep}audience=$enc"
+}
+
+/// Parses optional `KILN_CI_PROXY_WAIT_SECONDS` override (default 60 s, clamped to 0..=300 s).
+pub fn parse_ci_wait_ms(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() { return DEFAULT_CI_WAIT_MS }
+    let .Some(secs) = (try std.num.parse_u64(t)).ok() else { return DEFAULT_CI_WAIT_MS }
+    std.num.min(secs, MAX_CI_WAIT_SECONDS) * 1000
+}
+
+fn ci_proxy_error(e: kiln.remote.Failed) -> str {
+    if e.status == 0 {
+        if e.why == "malformed reply" {
+            "CI proxy returned a malformed reply"
+        } else {
+            "Could not reach CI proxy: ${e.why}"
+        }
+    } else {
+        "CI proxy refused request: ${e.why}"
+    }
+}
+
+/// Requests a short-lived GitHub Actions OIDC token scoped to `audience`.
+fn request_github_oidc_token(audience: str) -> str needs { http.Client, std.sys.Env } fails { Local } {
+    let req_url = (std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_URL") ?? "").trim()
+    let req_token = (std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_TOKEN") ?? "").trim()
+    if req_url.is_empty() || req_token.is_empty() {
+        fail local("GitHub OIDC token environment is not available")
+    }
+    let url = build_oidc_request_url(req_url, audience)
+    let reply = try {
+        kiln.remote.get_with<OidcTokenReply>(url, req_token, CI_QUICK_TIMEOUT, MAX_OIDC_REPLY_BYTES)?
+    } catch {
+        e => fail local("Could not obtain GitHub OIDC token: ${e.why}")
+    }
+    if reply.value.is_empty() {
+        fail local("GitHub OIDC token endpoint returned an empty token")
+    }
+    reply.value
+}
+
+struct CiBatchContext {
+    proxy_url: str
+    token: str
+    image: str
+    key: str
+    target: str
+}
+
+fn fetch_ci_batch(ctx: CiBatchContext, store: kiln.pieces.Store, pieces: Vec<str>) -> Result<u8, str> needs { http.Client, std.sys.Fs } {
+    let body = std.bytes.of_str(std.json.encode(kiln.wire.CiFetch {
+        image: ctx.image.clone()
+        key: ctx.key.clone()
+        target: ctx.target.clone()
+        pieces: pieces.clone()
+    }))
+    let answer = try {
+        kiln.remote.post_bytes_with("${ctx.proxy_url}/v1/ci/fetch", ctx.token, move body, CI_FETCH_TIMEOUT, MAX_CI_FETCH_BYTES)?
+    } catch {
+        e => return .Err(ci_proxy_error(e))
+    }
+    try { kiln.pieces.receive_all(store, answer)? } catch {
+        kiln.wire.Refused { why } => return .Err("CI proxy sent an invalid piece: $why")
+        std.sys.IoError { path, kind } => return .Err("Could not write piece to $path ($kind)")
+    }
+    .Ok(0)
+}
+
+fn fetch_ci_pieces(ctx: CiBatchContext, store: kiln.pieces.Store, files: Vec<kiln.wire.File>, signals: std.sys.SignalWatcher) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { Local, Interrupted } {
+    let all: Vec<Wanted> = []
+    let seen: Set<str> = Set.new()
+    let touch_before_ns = std.sys.Clock.wall().ns - kiln.pieces.TOUCH_INTERVAL_NS
+    for f in files { want(mut all, mut seen, store, f.pieces, f.size, touch_before_ns) }
+    let batches: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let batch: Vec<str> = []
+        let size: u64 = 0
+        while i < all.len() && batch.len() < 64 && (size == 0 || size + all[i].size <= kiln.wire.PIECE) {
+            batch.push(all[i].sum.clone())
+            size += all[i].size
+            i += 1
+        }
+        batches.push(batch)
+    }
+    let at: u64 = 0
+    while at < batches.len() {
+        check_signals(signals)?
+        let count = std.num.min(FETCH_CONCURRENCY, batches.len() - at)
+        let res = std.tasks.all_n<u8, str>(count, count, { k => fetch_ci_batch(ctx, store, batches[at + k].clone()) })
+        match res {
+            .Ok(_) => {}
+            .Err(why) => fail Local { why }
+        }
+        at += count
+    }
+}
+
+/// Picks up a finished Linux build from `kiln ci-proxy` using GitHub's OIDC token, never sending
+/// source files or the build request. On any miss, error, or timeout, fails `Local` so the wrapper
+/// prints one line and compiles locally with Cargo.
+fn fetch_from_ci_proxy(
+    proxy_url: str
+    folder: str
+    real_root: str
+    target_dir: str
+    explicit_target: Option<str>
+    image: str
+    key: str
+    target: str
+    out: Output
+    signals: std.sys.SignalWatcher
+) -> Vec<kiln.wire.Program> needs { kiln.machine.Native, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Local, Fatal, Interrupted } {
+    if target != "x86_64-unknown-linux-gnu" {
+        fail local("CI proxy serves x86_64-unknown-linux-gnu builds only")
+    }
+    if !proxy_url.starts_with("https://") && !proxy_url.starts_with("http://") {
+        fail local("KILN_CI_PROXY must be an http:// or https:// URL")
+    }
+    let token = request_github_oidc_token(proxy_url)?
+    let req = kiln.wire.Find { image: image.clone(), key: key.clone(), target: target.clone() }
+    let wait_limit_ms = parse_ci_wait_ms(std.sys.Env.var("KILN_CI_PROXY_WAIT_SECONDS") ?? "")
+    let wait_start = std.sys.Clock.now()
+    let announced_wait = false
+    let reply = try {
+        kiln.remote.post_with<kiln.wire.CiResult, kiln.wire.Find>("$proxy_url/v1/ci/result", token, req.clone(), CI_QUICK_TIMEOUT, MAX_CI_RESULT_BYTES)?
+    } catch {
+        e => fail local(ci_proxy_error(e))
+    }
+    while reply.state == "building" {
+        let elapsed = ms_since(wait_start)
+        if elapsed >= wait_limit_ms {
+            let who = if reply.worker.is_empty() { "a worker" } else { reply.worker.clone() }
+            fail local("Build is still running on $who after ${wait_limit_ms / 1000} s")
+        }
+        if !announced_wait {
+            let who = if reply.worker.is_empty() { "CI proxy" } else { reply.worker.clone() }
+            out.kiln("Waiting for finished build from $who.")
+            announced_wait = true
+        }
+        let step = std.num.min(CI_POLL_MS, wait_limit_ms - elapsed)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        check_signals(signals)?
+        reply = try {
+            kiln.remote.post_with<kiln.wire.CiResult, kiln.wire.Find>("$proxy_url/v1/ci/result", token, req.clone(), CI_QUICK_TIMEOUT, MAX_CI_RESULT_BYTES)?
+        } catch {
+            e => fail local(ci_proxy_error(e))
+        }
+    }
+    if reply.state == "none" {
+        fail local("No finished build is held in CI proxy")
+    }
+    if reply.state != "held" {
+        fail local("CI proxy returned an unexpected state '${reply.state}'")
+    }
+    let .Some(result) = reply.result else {
+        fail local("CI proxy returned held without build metadata")
+    }
+    try { kiln.wire.validate_result(result)? } catch {
+        kiln.wire.Refused { why } => fail local("CI proxy returned an invalid build result: $why")
+    }
+    let store = kiln.pieces.Store { dir: "$folder/pieces" }
+    let unpacked = "$folder/unpacked"
+    let cores = kiln.machine.Native.cores().to_u64()
+    let pending = pending_programs(target_dir, result.programs, explicit_target, .None, cores)
+    for prog in pending {
+        if prog.kit.is_some() { fail local("CI proxy returned an unsupported Mac link kit") }
+    }
+    let wants = needed_for(pending)
+    wants.push(kiln.wire.File { path: "output", size: kiln.wire.PIECE * result.output.len(), pieces: result.output.clone() })
+    if !result.messages.is_empty() {
+        wants.push(kiln.wire.File { path: "messages", size: kiln.wire.PIECE * result.messages.len(), pieces: result.messages.clone() })
+    }
+    let ctx = CiBatchContext { proxy_url: proxy_url.clone(), token, image: image.clone(), key: key.clone(), target: target.clone() }
+    fetch_ci_pieces(ctx, store, wants, signals)?
+    let unpacked_bytes = put_programs_pending(store, unpacked, target_dir, pending, cores, explicit_target, .None)?
+    let kept_outputs: Vec<str> = []
+    for piece in result.output {
+        let text = try { kiln.pieces.unpack(piece, kiln.pieces.packed(store, piece)?)? } catch { _ => fail local("Cached build pieces in ${store.dir} are unreadable") }
+        kept_outputs.push(std.text.from_utf8_lossy(text))
+    }
+    let msg_text = ""
+    for piece in result.messages {
+        let text = try { kiln.pieces.unpack(piece, kiln.pieces.packed(store, piece)?)? } catch { _ => fail local("Cached build pieces in ${store.dir} are unreadable") }
+        msg_text.push(std.text.from_utf8_lossy(text))
+    }
+    let from_worker = if reply.worker.is_empty() { "CI proxy" } else { reply.worker.clone() }
+    out.kiln("Using cached build from $from_worker")
+    for chunk in kept_outputs {
+        out.show_kept(chunk)
+    }
+    let seen_rendered: Set<str> = Set.new()
+    let empty_deferred: Vec<str> = []
+    for line in msg_text.lines() {
+        out.handle_message_line(line, mut seen_rendered, mut empty_deferred, true)
+    }
+    let _ = try kiln.pieces.prune(store, STORE_LIMIT)
+    if unpacked_bytes > 0 { let _ = try prune_unpacked_tracked(unpacked, UNPACKED_LIMIT, unpacked_bytes) }
+    let rewritten: Vec<kiln.wire.Program> = []
+    for prog in result.programs {
+        rewritten.push(kiln.wire.rewrite_program(prog, real_root, target_dir))
+    }
+    rewritten
+}

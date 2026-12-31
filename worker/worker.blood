@@ -66,9 +66,25 @@ struct State {
     peers: Vec<str>
     /// Approved peer worker key hashes, cached for `KEEP_MS`.
     peer_permits: Map<str, i64>
+    /// Whether `kiln-net serve` is currently connected to the relay.
+    tunnel_connected: bool
 }
 
 pub struct Server { pub url: str, pub key: str }
+
+/// Settings for supervising `kiln-net serve` beside this worker.
+pub struct TunnelSetup {
+    pub helper: str
+    pub team: str
+    pub name: str
+    pub target_ip: str
+}
+
+@derive(std.Json)
+struct ServeEvent {
+    ready: bool = false
+    relay: str = ""
+}
 
 fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
@@ -208,12 +224,29 @@ fn read_tail(path: str, from: u64, is_running: bool) -> (str, u64) needs { std.s
     (std.text.from_utf8_lossy(raw[from..end]), end)
 }
 
-fn query_u64(query: [u8], key: str) -> u64 {
+fn query_param(query: [u8], key: str) -> Option<str> {
     let text = std.text.from_utf8_lossy(query)
     for part in text.split("&") {
-        if part.starts_with("$key=") { return std.num.parse_u64(part[key.len() + 1..part.len()]) ?? 0 }
+        if part.starts_with("$key=") { return .Some(part[key.len() + 1..part.len()].clone()) }
     }
-    0
+    .None
+}
+
+fn query_u64(query: [u8], key: str) -> u64 {
+    match query_param(query, key) {
+        .Some(v) => std.num.parse_u64(v) ?? 0
+        .None => 0
+    }
+}
+
+/// Checks that an optional client-supplied `key` query parameter matches the ticket's granted result key.
+/// Protects a client against a hostile server issuing a ticket for a different genuine cached result.
+pub fn check_result_key(query: [u8], grant_key: str) fails { Refusal } {
+    if query_param(query, "key") is .Some(wanted) {
+        if wanted != grant_key {
+            fail Refusal { status: 403, why: "ticket is for a different build result" }
+        }
+    }
 }
 
 /// How far a build is, with cargo's stderr from `from` on and JSON stdout from `m_from` on.
@@ -321,6 +354,7 @@ fn answer(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64
         START => { may_build(g)?; start(state, line, s, g)?; http.Response.no_content() }
         PROGRESS => http.Response.json(200, progress(state, s, g, std.num.parse_u64(req.param(0) ?? "") ?? 0, query_u64(req.query(), "m"))?)
         RESULT => {
+            check_result_key(req.query(), g.address.key)?
             let .Some(bytes) = read_result(s, g.address) else {
                 std.sync.Shared.with_mutex(state, { mut st => st.dropped.push(g.address.clone()) })
                 fail Refusal { status: 404, why: "cached result is no longer on the worker" }
@@ -598,6 +632,104 @@ fn check_refs_loop(state: std.sync.Shared<std.sync.Mutex<State>>, refs_ch: std.s
     }
 }
 
+/// Runs `kiln-net serve` beside the worker, toggling `State.tunnel_connected` from its real stdout
+/// readiness/relay events and restarting it if it exits.
+fn supervise_tunnel(
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    wake: std.sync.Channel<u64>
+    folder: str
+    server_url: str
+    ts: TunnelSetup
+    target_port: u16
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let c = std.sys.command(ts.helper)
+        c.args = [
+            "serve"
+            "--relay"
+            server_url.clone()
+            "--team"
+            ts.team.clone()
+            "--folder"
+            folder.clone()
+            "--name"
+            ts.name.clone()
+            "--target"
+            "${ts.target_ip}:$target_port"
+        ]
+        let child_res = try {
+            std.sys.spawn_io(c, std.sys.SpawnOptions {
+                stdin: .Pipe
+                stdout: .Capture
+                stderr: .Inherit
+                own_group: false
+                reset_sigpipe: true
+            })?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                say("could not start kiln-net serve ($kind); retrying")
+                for _ in 0..10 {
+                    if std.tasks.scope_cancelled() { return }
+                    std.sys.Clock.sleep(std.time.millis(200))
+                }
+                continue
+            }
+        }
+        let child = child_res
+        let reader = kiln.team.LineReader {}
+        loop {
+            if std.tasks.scope_cancelled() {
+                std.sys.IoChild.abort(move child)
+                return
+            }
+            match reader.next(mut child, 500_000_000) {
+                .Timeout => continue
+                .Eof => break
+                .Line(line) => {
+                    if line.is_empty() { continue }
+                    if (try std.json.decode<ServeEvent>(line)).ok() is .Some(ev) {
+                        if ev.ready || ev.relay == "connected" {
+                            let changed = std.sync.Shared.with_mutex(state, { mut st =>
+                                let was = st.tunnel_connected
+                                st.tunnel_connected = true
+                                !was
+                            })
+                            if changed {
+                                say("tunnel connected to relay")
+                                let _ = wake.send(0)
+                            }
+                        } else if ev.relay == "disconnected" {
+                            let changed = std.sync.Shared.with_mutex(state, { mut st =>
+                                let was = st.tunnel_connected
+                                st.tunnel_connected = false
+                                was
+                            })
+                            if changed {
+                                say("tunnel disconnected from relay")
+                                let _ = wake.send(0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        let was_up = std.sync.Shared.with_mutex(state, { mut st =>
+            let was = st.tunnel_connected
+            st.tunnel_connected = false
+            was
+        })
+        if was_up { let _ = wake.send(0) }
+        if std.tasks.scope_cancelled() { return }
+        say("tunnel helper exited; restarting")
+        for _ in 0..10 {
+            if std.tasks.scope_cancelled() { return }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+}
+
 /// Tells the server every few seconds, and at once after each build, what this worker does.
 fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, line: std.sync.Sink<u64>, refs_sink: std.sync.Sink<kiln.wire.CheckRef>, wake: std.sync.Channel<u64>, s: Setup, server: Server, url: str, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let answered = false
@@ -627,13 +759,13 @@ fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shar
             say(note)
         }
         said = closed.clone()
-        let (gone, building, ended, dropped, refs_seen, all) = std.sync.Shared.with_mutex(state, { mut st =>
+        let (gone, building, ended, dropped, refs_seen, all, tunnel_up) = std.sync.Shared.with_mutex(state, { mut st =>
             st.closed = said.clone()
             st.hard_closed = hard_closed.clone()
             let gone = sweep(mut st, now)
             let building: Vec<u64> = []
             st.jobs.for_each { id, j => if is_open(j) { building.push(id) } }
-            (gone, building, st.ended.clone(), st.dropped.clone(), st.refs_seen.clone(), st.send_results)
+            (gone, building, st.ended.clone(), st.dropped.clone(), st.refs_seen.clone(), st.send_results, st.tunnel_connected)
         })
         for id in gone { let _ = try std.sys.Fs.remove_tree(build_dir(s, id)) }
         for c in timings.next(s) { timed.push(c.clone()) }
@@ -658,6 +790,7 @@ fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shar
             timed: timed.clone()
             refs: refs_seen.clone()
             results: if all { (try all_results(s)).ok() } else { .None }
+            tunnel: tunnel_up
         }
         try {
             let told = kiln.remote.post<kiln.wire.Beaten, kiln.wire.Beat>("${server.url}/v1/worker/beat", server.key, beat)?
@@ -730,7 +863,7 @@ fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shar
 }
 
 /// Runs a worker until it is stopped.
-pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts: Vec<str>, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused, http.RouteConflict } {
+pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts: Vec<str>, cgroup: str, tunnel: Option<TunnelSetup> = .None) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, kiln.wire.Refused, http.RouteConflict } {
     prepare(s, rusts)?
     // Builds of an earlier run ended with it. Their ids are not known any more.
     std.sys.Fs.remove_tree("${s.folder}/builds")?
@@ -751,8 +884,12 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
         pruning: false
         peers: []
         peer_permits: Map.new()
+        tunnel_connected: false
     })
     defer std.sync.Shared.release_mutex(move state)
+    let worker_fd = http.listen_on(address, port)?
+    defer std.sys.Net.close_quiet(move worker_fd)
+    let actual_port = std.sys.Net.local_port(worker_fd)?
     let proxy_fd = http.listen_on(http.LOOPBACK, 0)?
     defer std.sys.Net.close_quiet(move proxy_fd)
     let proxy_port = std.sys.Net.local_port(proxy_fd)?
@@ -787,6 +924,12 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
             }
         }
         defer std.tasks.Task.cancel(move mbx_proxy)
+        let tunnel_task = fork {
+            if tunnel is .Some(ts) {
+                supervise_tunnel(state, wake, s.folder, server.url, ts, actual_port)
+            }
+        }
+        defer std.tasks.Task.cancel(move tunnel_task)
         let builds = fork { dispatch_builds(state, kit_cache, fetch_locks, tc_state, line, wake, build_setup, server) }
         defer std.tasks.Task.cancel(move builds)
         let ref_checker = fork { check_refs_loop(state, refs_ch, wake, s) }
@@ -794,8 +937,12 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
         let reports = fork { report(state, tc_state, report_sink, refs_sink, wake, s, server, url, cgroup) }
         defer std.tasks.Task.cancel(move reports)
         provide { Api(state, sink, s, server) } {
-            say("worker listening on $url (image ${s.image_id})")
-            http.serve_with(port, http.ServeOptions { addr: address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
+            if url.is_empty() {
+                say("worker listening on 127.0.0.1:$actual_port for tunnels (image ${s.image_id})")
+            } else {
+                say("worker listening on $url (image ${s.image_id})")
+            }
+            http.serve_on(worker_fd, http.ServeOptions { addr: address, config: http.Config { max_body: MAX_BODY } }, { _ => .Continue })?
         }
     }
 }

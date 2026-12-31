@@ -1,5 +1,20 @@
 namespace kiln.server
 
+/// 8 MB/s = 8,000 bytes/ms: default initial transfer speed for a pair that must use a tunnel
+/// before a >= 1 MB transfer has been measured (measured on 30 December 2026: relayed QUIC
+/// at 40 ms / 100 Mbit/s moved 8.0 MB/s). Prevents `expect()` from treating an unmeasured tunnel
+/// link as infinitely fast.
+const TUNNEL_DEFAULT_BYTES_PER_MS: f64 = 8_000.0
+
+fn path_kind_code(path: str) -> f64 {
+    match path {
+        "private" => 1.0
+        "direct" => 2.0
+        "relayed" => 3.0
+        _ => 0.0
+    }
+}
+
 fn real_at(rows: bsqlite.RowSet, row: u64, column: u64) -> f64 {
     if rows.cell(row, column) is .Some(c) { c.as_f64() ?? 0.0 } else { 0.0 }
 }
@@ -118,8 +133,18 @@ fn expect(mut db: bsqlite.Database, client: str, wants: kiln.wire.Ask, home: str
             let cap = if beat.places > 0 { beat.places - 1 } else { 0 }
             let sharing = if is_own { active_count + 1 } else { std.num.min(left.len(), cap) + 1 }
             free = beat.free_cores / sharing.to_f64()
-            if own > 0 { if learned(mut db, "send/$client/$name")? is .Some(speed) { e.sending = wants.size.to_f64() * lacks.to_f64() / own.to_f64() / std.f64.max(speed, 1.0) / 1000.0 } }
-            if learned(mut db, "fetch/$client/$name")? is .Some(speed) { e.fetching = fetches / std.f64.max(speed, 1.0) / 1000.0 }
+            let last_path = learned(mut db, "path/$client/$name")? ?? 0.0
+            let must_tunnel = beat.url.is_empty() || last_path == 2.0 || last_path == 3.0
+            let send_speed: Option<f64> = match learned(mut db, "send/$client/$name")? {
+                .Some(speed) => .Some(speed)
+                .None => if must_tunnel { .Some(TUNNEL_DEFAULT_BYTES_PER_MS) } else { .None }
+            }
+            let fetch_speed: Option<f64> = match learned(mut db, "fetch/$client/$name")? {
+                .Some(speed) => .Some(speed)
+                .None => if must_tunnel { .Some(TUNNEL_DEFAULT_BYTES_PER_MS) } else { .None }
+            }
+            if own > 0 { if send_speed is .Some(speed) { e.sending = wants.size.to_f64() * lacks.to_f64() / own.to_f64() / std.f64.max(speed, 1.0) / 1000.0 } }
+            if fetch_speed is .Some(speed) { e.fetching = fetches / std.f64.max(speed, 1.0) / 1000.0 }
         }
         e.compiling = kiln.estimate.compiling_seconds(crates, free, pace_of(mut db, name, now)?)
         m.wait_seconds = e.waiting
@@ -144,6 +169,14 @@ pub fn done(mut db: bsqlite.Database, m: Machine, ask: i64, took: kiln.wire.Took
     let rows = db.query_params("SELECT b.id, b.worker, b.ask FROM asks a JOIN builds b ON b.id = a.build WHERE a.id = ?1 AND a.machine = ?2", [n(ask), t(m.name)])?
     if !rows.is_empty() {
         let link = "${m.name}/${text_at(rows, 0, 1)}"
+        let path_code = path_kind_code(took.path)
+        if path_code > 0.0 {
+            if learned(mut db, "path/$link")? is .Some(prev) && prev != path_code {
+                // Path kind changed (e.g. private LAN -> relayed): replace old speed instead of blending.
+                let _ = db.exec_params("DELETE FROM learned WHERE name = ?1 OR name = ?2", [t("send/$link"), t("fetch/$link")])?
+            }
+            let _ = db.exec_params("INSERT OR REPLACE INTO learned(name, value, at) VALUES(?1, ?2, ?3)", [t("path/$link"), .Real(path_code), n(now)])?
+        }
         // Small transfers show the way there and back, not the speed.
         if took.sent_bytes >= 1_000_000 && took.sending_ms > 0 { learn(mut db, "send/$link", learned(mut db, "send/$link")?, took.sent_bytes.to_f64() / took.sending_ms.to_f64(), now)? }
         if took.fetched_bytes >= 1_000_000 && took.fetching_ms > 0 { learn(mut db, "fetch/$link", learned(mut db, "fetch/$link")?, took.fetched_bytes.to_f64() / took.fetching_ms.to_f64(), now)? }

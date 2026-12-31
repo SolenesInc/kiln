@@ -1,21 +1,43 @@
 namespace kiln.cli
 
-pub fn render_join_client(name: str, answer: kiln.wire.Joined) -> str {
+pub fn render_join_client(name: str, answer: kiln.wire.Joined, note: str = "") -> str {
     let safe_name = safe_text(name)
+    let extra = if note.is_empty() { "" } else { "${safe_text(note)}\n" }
     if answer.approved {
-        return "This computer ($safe_name) is already approved as a client.\nRun kiln status to check available workers, or keep using cargo in projects with a kiln.toml file.\n"
+        return "This computer ($safe_name) is already approved as a client.\n${extra}Run kiln status to check available workers, or keep using cargo in projects with a kiln.toml file.\n"
     }
     let code = safe_text(answer.code)
-    "Client access requested for $safe_name.\nSend this command to your administrator (they should verify the code with you before approving):\n  kiln approve $code\n\nPending requests expire after 24 hours. Run this command again to check approval status.\n"
+    "Client access requested for $safe_name.\nSend this command to your administrator (they should verify the code with you before approving):\n  kiln approve $code\n\n${extra}Pending requests expire after 24 hours. Run this command again to check approval status.\n"
+}
+
+pub fn render_join_reader(name: str, answer: kiln.wire.Joined) -> str {
+    let safe_name = safe_text(name)
+    if answer.approved {
+        return "This reader ($safe_name) is already approved.\nUse its key in KILN_HOME/key with kiln ci-proxy.\n"
+    }
+    let code = safe_text(answer.code)
+    "Reader access requested for $safe_name.\nSend this command to your administrator (they should verify the code with you before approving):\n  kiln approve $code\n\nPending requests expire after 24 hours. Run this command again to check approval status.\n"
 }
 
 pub fn render_worker_pending(code: str) -> str {
     "kiln: worker access requested. Verify this code with your administrator, then run: kiln approve ${safe_text(code)}"
 }
 
-pub fn render_approve(named: kiln.wire.Named) -> str {
+pub fn render_team(address: str, key_path: str, existed: bool) -> str {
+    let safe_addr = safe_text(address)
+    let safe_path = safe_text(key_path)
+    let intro = if existed {
+        "Using existing team key in $safe_path."
+    } else {
+        "Created team key in $safe_path."
+    }
+    "$intro\nTeam address:\n  $safe_addr\n\nKeep a backup copy of $safe_path. If you lose it, you will need to create a new team key and have every machine join again.\nShare this team address with machines joining the team (kiln join client or kiln worker join).\n"
+}
+
+pub fn render_approve(named: kiln.wire.Named, note: str = "") -> str {
     let name = safe_text(named.name)
-    "Approved access for $name.\nIf $name already had an approved key for that role, the new key replaced it.\nRun kiln status --verbose to see its roles.\n"
+    let extra = if note.is_empty() { "" } else { "${safe_text(note)}\n" }
+    "Approved access for $name.\n${extra}If $name already had an approved key for that role, the new key replaced it.\nRun kiln status --verbose to see its roles.\n"
 }
 
 pub fn render_revoke(named: kiln.wire.Named) -> str {

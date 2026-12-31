@@ -118,9 +118,9 @@ pub fn safe_text(raw: str) -> str {
     out.trim()
 }
 
-/// Removes `user:pass@` or `user@` userinfo from a URL before printing it.
+/// Removes `user:pass@` or `user@` userinfo and any `#...` fragment from a URL before printing it.
 pub fn redact_url(raw: str) -> str {
-    let s = raw.trim()
+    let s = kiln.team.strip_fragment(raw)
     if (try s.find("://")).ok() is .Some(scheme_end) {
         let auth_start = scheme_end + 3
         let auth_end = s.len()
@@ -322,6 +322,8 @@ pub fn friendly_closed_reason(raw: str) -> str {
         "is busy with other work" => "busy with other work"
         "gave this build up" => "stopped this build earlier"
         "cannot be reached from this machine" => "unreachable from this computer"
+        "requires a tunnel" => "requires a tunnel"
+        "has no reachable path" => "no reachable path"
         _ => safe_text(raw)
     }
 }

@@ -42,15 +42,23 @@ fn explain(e: http.RequestError) -> str {
     }
 }
 
-fn run(move req: http.ClientRequest, token: str) -> Vec<u8> needs { http.Client } fails { Failed } {
-    let signed = try { req.with_bearer(token)?.with_max_response_bytes(MAX_ANSWER) } catch { _ => fail Failed { status: 0, why: "invalid authentication key" } }
-    let answer = try { http.Client.execute(signed)? } catch {
+fn run_with(move req: http.ClientRequest, token: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Failed } {
+    let sized = if token.is_empty() {
+        req.with_max_response_bytes(max_bytes)
+    } else {
+        try { req.with_bearer(token)?.with_max_response_bytes(max_bytes) } catch { _ => fail Failed { status: 0, why: "invalid authentication key" } }
+    }
+    let answer = try { http.Client.execute(sized)? } catch {
         http.ClientError.Request { kind, .. } => fail Failed { status: 0, why: explain(kind) }
         http.ClientError.Response { status, .. } => fail Failed { status, why: "unexpected HTTP response (status $status)" }
     }
     if answer.is_ok() { return answer.body }
     let why = try { std.json.decode_bytes<kiln.wire.Problem>(answer.body)?.error } catch { _ => "HTTP status ${answer.status}" }
     fail Failed { status: answer.status, why }
+}
+
+fn run(move req: http.ClientRequest, token: str) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run_with(move req, token, MAX_ANSWER)?
 }
 
 fn read<T: std.Json>(bytes: [u8]) -> T fails { Failed } {
@@ -61,8 +69,20 @@ pub fn get<T: std.Json>(url: str, token: str) -> T needs { http.Client } fails {
     read<T>(run(http.ClientRequest.get(url).with_timeout(QUICK), token)?)?
 }
 
+pub fn get_with<T: std.Json>(url: str, token: str, timeout: http.ClientTimeout, max_bytes: u64) -> T needs { http.Client } fails { Failed } {
+    read<T>(run_with(http.ClientRequest.get(url).with_timeout(timeout), token, max_bytes)?)?
+}
+
+pub fn get_public_bytes(url: str, max_bytes: u64, timeout: http.ClientTimeout = QUICK) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run_with(http.ClientRequest.get(url).with_timeout(timeout), "", max_bytes)?
+}
+
 pub fn post<T: std.Json, B: std.Json>(url: str, token: str, body: B) -> T needs { http.Client } fails { Failed } {
     read<T>(run(http.ClientRequest.post(url).with_json(body).with_timeout(QUICK), token)?)?
+}
+
+pub fn post_with<T: std.Json, B: std.Json>(url: str, token: str, body: B, timeout: http.ClientTimeout, max_bytes: u64) -> T needs { http.Client } fails { Failed } {
+    read<T>(run_with(http.ClientRequest.post(url).with_json(body).with_timeout(timeout), token, max_bytes)?)?
 }
 
 pub fn post_empty<B: std.Json>(url: str, token: str, body: B) needs { http.Client } fails { Failed } {
@@ -73,10 +93,26 @@ pub fn delete(url: str, token: str) needs { http.Client } fails { Failed } {
     let _ = run(http.ClientRequest.delete(url).with_timeout(QUICK), token)?
 }
 
-pub fn get_bytes(url: str, token: str) -> Vec<u8> needs { http.Client } fails { Failed } {
-    run(http.ClientRequest.get(url).with_timeout(BULK), token)?
+fn bulk_timeout(connect_ms: u64) -> http.ClientTimeout {
+    if connect_ms == 0 {
+        BULK
+    } else {
+        http.ClientTimeout { connect_ms, headers_ms: BULK.headers_ms, total_ms: BULK.total_ms, idle_ms: BULK.idle_ms }
+    }
 }
 
-pub fn post_bytes(url: str, token: str, move body: Vec<u8>) -> Vec<u8> needs { http.Client } fails { Failed } {
-    run(http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(BULK), token)?
+pub fn get_bytes(url: str, token: str, connect_ms: u64 = 0) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run(http.ClientRequest.get(url).with_timeout(bulk_timeout(connect_ms)), token)?
+}
+
+pub fn get_bytes_with(url: str, token: str, timeout: http.ClientTimeout, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run_with(http.ClientRequest.get(url).with_timeout(timeout), token, max_bytes)?
+}
+
+pub fn post_bytes(url: str, token: str, move body: Vec<u8>, connect_ms: u64 = 0) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run(http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(bulk_timeout(connect_ms)), token)?
+}
+
+pub fn post_bytes_with(url: str, token: str, move body: Vec<u8>, timeout: http.ClientTimeout, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Failed } {
+    run_with(http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(timeout), token, max_bytes)?
 }

@@ -15,6 +15,17 @@ fn time_cell(took: Option<kiln.wire.Took>, o: Options) -> str {
     }
 }
 
+fn path_text_raw(r: kiln.wire.Run) -> str {
+    if r.took is .Some(k) && !k.path.is_empty() { return safe_text(k.path) }
+    if r.worker.is_empty() { return "local" }
+    "—"
+}
+
+fn path_cell(r: kiln.wire.Run, o: Options) -> str {
+    if r.took is .Some(k) && !k.path.is_empty() { return safe_text(k.path) }
+    style_dim(o, path_text_raw(r))
+}
+
 /// Renders human-readable `kiln log`, showing the newest decisions first while keeping
 /// server order untouched for `kiln log --json`.
 pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
@@ -32,9 +43,10 @@ pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
                 let from = safe_text(r.machine)
                 let sel = selected_label(r.worker, r.machine)
                 let tm = time_cell(r.took, o)
+                let path_note = if r.took is .Some(k) && !k.path.is_empty() { " · ${safe_text(k.path)}" } else { "" }
                 let cmd_budget = if o.width > 6 { o.width - 4 } else { 20 }
                 let cmd = truncate_cols(safe_text(r.command), cmd_budget)
-                out.push("$when · $from -> $sel · $tm\n")
+                out.push("$when · $from -> $sel$path_note · $tm\n")
                 out.push("  $cmd\n")
             }
             out.push("\n${style_dim(o, "Run kiln log --verbose for full commands and timings.")}\n")
@@ -45,19 +57,22 @@ pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
         let when_w: u64 = 4
         let from_w: u64 = 4
         let sel_w: u64 = 8
+        let path_w: u64 = 4
         let time_w: u64 = 4
         for idx in 0..n {
             let r = log.runs[n - 1 - idx]
             let w1 = visible_width(format_ago(r.seconds_ago))
             let w2 = visible_width(safe_text(r.machine))
             let w3 = visible_width(selected_label(r.worker, r.machine))
-            let w4 = visible_width(match r.took { .Some(k) => format_duration_ms(measured_total_ms(k)), .None => "no timing" })
+            let w4 = visible_width(path_text_raw(r))
+            let w5 = visible_width(match r.took { .Some(k) => format_duration_ms(measured_total_ms(k)), .None => "no timing" })
             if w1 > when_w { when_w = w1 }
             if w2 > from_w { from_w = w2 }
             if w3 > sel_w { sel_w = w3 }
-            if w4 > time_w { time_w = w4 }
+            if w4 > path_w { path_w = w4 }
+            if w5 > time_w { time_w = w5 }
         }
-        let fixed = when_w + from_w + sel_w + time_w + 8
+        let fixed = when_w + from_w + sel_w + path_w + time_w + 10
         let cmd_max: u64 = if o.width > fixed + 20 { o.width - fixed } else { 24 }
 
         let rows: Vec<Vec<str>> = []
@@ -67,11 +82,12 @@ pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
                 format_ago(r.seconds_ago)
                 safe_text(r.machine)
                 selected_label(r.worker, r.machine)
+                path_cell(r, o)
                 time_cell(r.took, o)
                 truncate_cols(safe_text(r.command), cmd_max)
             ])
         }
-        let out = render_table(["When", "From", "Selected", "Time", "Command"], rows, o)
+        let out = render_table(["When", "From", "Selected", "Path", "Time", "Command"], rows, o)
         out.push("\n${style_dim(o, "Run kiln log --verbose for full commands, candidate estimates and phase timings.")}\n")
         return out
     }
@@ -129,6 +145,7 @@ pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
         match r.took {
             .Some(k) => {
                 let total = format_duration_ms(measured_total_ms(k))
+                let path_tag = if k.path.is_empty() { "" } else { " · ${safe_text(k.path)}" }
                 let phases = "prepare ${format_duration_ms(k.preparing_ms)}, wait ${format_duration_ms(k.waiting_ms)}, send ${format_duration_ms(k.sending_ms)}, compile ${format_duration_ms(k.compiling_ms)}, fetch ${format_duration_ms(k.fetching_ms)}, link ${format_duration_ms(k.linking_ms)}"
                 let xfer = if k.sent_bytes > 0 || k.fetched_bytes > 0 {
                     " · sent ${format_bytes(k.sent_bytes)}, fetched ${format_bytes(k.fetched_bytes)}"
@@ -136,10 +153,10 @@ pub fn render_log(log: kiln.wire.Log, verbose: bool, o: Options) -> str {
                     ""
                 }
                 if narrow {
-                    out.push("  Measured: $total$xfer\n")
+                    out.push("  Measured: $total$path_tag$xfer\n")
                     out.push("    ($phases)\n")
                 } else {
-                    out.push("  Measured: $total ($phases)$xfer\n")
+                    out.push("  Measured: $total$path_tag ($phases)$xfer\n")
                 }
             }
             .None => {

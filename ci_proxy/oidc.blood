@@ -1,0 +1,218 @@
+namespace kiln.ci_proxy
+
+/// Default OIDC issuer for GitHub Actions workload identity tokens.
+pub const DEFAULT_ISSUER: str = "https://token.actions.githubusercontent.com"
+/// Default JWKS URL for GitHub Actions OIDC signing keys.
+pub const DEFAULT_JWKS_URL: str = "https://token.actions.githubusercontent.com/.well-known/jwks"
+
+/// 256 KiB tripwire for JWKS responses: live GitHub Actions JWKS measured 5,547 bytes on
+/// 31 December 2026 (~46x headroom).
+pub const MAX_JWKS_BYTES: u64 = 256_000
+/// Upper bound on RSA keys kept from one JWKS document (live GitHub JWKS publishes ~5 keys).
+pub const MAX_JWKS_KEYS: u64 = 64
+/// Refresh JWKS from the issuer every hour during normal operation.
+pub const JWKS_TTL_MS: i64 = 3_600_000
+/// Minimum interval between JWKS fetches triggered by an unknown `kid`, preventing outbound
+/// request amplification from forged tokens carrying random key IDs.
+pub const JWKS_MIN_REFRESH_MS: i64 = 60_000
+/// 5 s NTP clock-skew leeway on `exp`/`nbf` (GitHub OIDC tokens live 300 s and set `nbf = iat`).
+pub const CLOCK_LEEWAY_SECONDS: u64 = 5
+
+const JWKS_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 5_000 }
+
+/// Validated RSA public key parsed from a JWK (`tls.rsa_key_ok(n, e)` holds by construction).
+@derive(Eq, Show)
+pub struct RsaKey {
+    pub kid: str
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+}
+
+/// Verification policy for GitHub Actions OIDC tokens.
+@derive(Eq, Show)
+pub struct OidcPolicy {
+    pub issuer: str
+    pub audience: str
+    pub allowed_repo_ids: Vec<str>
+}
+
+/// Why an OIDC token was refused.
+@derive(Eq, Show)
+pub enum AuthError {
+    MissingToken
+    BadToken(str)
+    ForbiddenRepo(str)
+}
+
+@derive(Eq, Show)
+pub struct JwksError { pub why: str }
+
+@derive(std.Json)
+struct JwkEntry {
+    kty: str = ""
+    use: str = ""
+    alg: str = ""
+    kid: str = ""
+    n: str = ""
+    e: str = ""
+}
+
+@derive(std.Json)
+struct JwkSet {
+    keys: Vec<JwkEntry> = []
+}
+
+@derive(std.Json)
+struct GithubClaims {
+    repository_id: str = ""
+}
+
+/// Parses a JWKS document and keeps only valid RS256 RSA signing keys (`tls.rsa_key_ok`).
+pub fn parse_jwks(bytes: [u8]) -> Map<str, RsaKey> fails { JwksError } {
+    if bytes.len() > MAX_JWKS_BYTES {
+        fail JwksError { why: "JWKS response exceeds size limit" }
+    }
+    let set = try { std.json.decode_bytes<JwkSet>(bytes)? } catch {
+        _ => fail JwksError { why: "malformed JWKS JSON" }
+    }
+    let out: Map<str, RsaKey> = Map.new()
+    for entry in set.keys {
+        if out.len() >= MAX_JWKS_KEYS { break }
+        if entry.kty != "RSA" || entry.kid.is_empty() { continue }
+        if !entry.use.is_empty() && entry.use != "sig" { continue }
+        if !entry.alg.is_empty() && entry.alg != "RS256" { continue }
+        let .Some(n) = (try std.enc.base64_decode_vec(std.bytes.of_str(entry.n), .UrlNoPad)).ok() else { continue }
+        let .Some(e) = (try std.enc.base64_decode_vec(std.bytes.of_str(entry.e), .UrlNoPad)).ok() else { continue }
+        if !tls.rsa_key_ok(n, e) { continue }
+        out.insert(entry.kid.clone(), RsaKey { kid: entry.kid.clone(), n, e })
+    }
+    if out.is_empty() {
+        fail JwksError { why: "JWKS contained no usable RS256 RSA signing keys" }
+    }
+    out
+}
+
+/// Inspects an unverified JWT protected header to enforce `alg == "RS256"` and extract `kid`
+/// before any JWKS lookup or cryptographic operation.
+pub fn peek_rs256_kid(token: str) -> str fails { AuthError } {
+    let raw = try { jwt.peek_raw_header_with(token, jwt.Limits.default())? } catch {
+        _ => fail .BadToken("malformed token header")
+    }
+    if raw.alg != "RS256" {
+        fail .BadToken("token algorithm must be RS256")
+    }
+    let .Some(kid) = raw.kid else {
+        fail .BadToken("token header is missing kid")
+    }
+    if kid.is_empty() {
+        fail .BadToken("token header is missing kid")
+    }
+    kid
+}
+
+/// Verifies a GitHub Actions RS256 OIDC token against `key` and `policy` at Unix time `now_sec`.
+/// Uses `jwt.verify_with` (RFC 8725 verify-before-decode, strict base64url, strict JSON, duplicate-key
+/// rejection, `iss`/`aud`/`exp`/`nbf` validation) + `tls.rsa_pkcs1_verify` (RFC 8017 RSASSA-PKCS1-v1_5
+/// SHA-256) and returns the verified `repository_id`.
+pub fn verify_token_with_key(token: str, key: RsaKey, policy: OidcPolicy, now_sec: i64) -> str fails { AuthError } {
+    if policy.issuer.is_empty() || policy.audience.is_empty() || policy.allowed_repo_ids.is_empty() {
+        fail .BadToken("OIDC verification policy is incomplete")
+    }
+    let allowed: [str; 1] = ["RS256"]
+    let validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty()
+        now: now_sec
+        leeway: CLOCK_LEEWAY_SECONDS
+        require_exp: true
+        require_iss: true
+        require_aud: true
+        issuer: .Some(policy.issuer.clone())
+        audience: .Some(policy.audience.clone())
+    }
+    let verified = try {
+        jwt.verify_with(token, allowed, validation, jwt.MAX_EXTERNAL_SIG_BYTES, { hdr, signing_input, sig =>
+            if hdr.alg != "RS256" { return false }
+            let digest = std.crypto.sha256(signing_input)
+            (try tls.rsa_pkcs1_verify(key.n, key.e, .Sha256, digest, sig)).is_ok()
+        })?
+    } catch {
+        jwt.Error.UnsupportedAlgorithm => fail .BadToken("token algorithm must be RS256")
+        jwt.Error.InvalidSignature => fail .BadToken("invalid token signature")
+        jwt.Error.Expired { .. } => fail .BadToken("token has expired")
+        jwt.Error.NotYetValid { .. } => fail .BadToken("token is not yet valid")
+        jwt.Error.InvalidIssuer => fail .BadToken("token issuer mismatch")
+        jwt.Error.InvalidAudience => fail .BadToken("token audience mismatch")
+        jwt.Error.MissingClaim { .. } => fail .BadToken("token is missing a required claim")
+        _ => fail .BadToken("invalid token")
+    }
+    let claims = try { std.json.decode<GithubClaims>(verified.payload_json)? } catch {
+        _ => fail .BadToken("malformed token claims")
+    }
+    if claims.repository_id.is_empty() {
+        fail .ForbiddenRepo("token is missing repository_id")
+    }
+    if !policy.allowed_repo_ids.contains(claims.repository_id) {
+        fail .ForbiddenRepo("repository_id is not allowed")
+    }
+    claims.repository_id
+}
+
+/// Verifies `token` against an already-loaded JWKS key map.
+fn verify_token(token: str, keys: Map<str, RsaKey>, policy: OidcPolicy, now_sec: i64) -> str fails { AuthError } {
+    if token.is_empty() { fail .MissingToken }
+    let kid = peek_rs256_kid(token)?
+    let .Some(key) = keys.lookup(kid) else {
+        fail .BadToken("unknown token signing key")
+    }
+    verify_token_with_key(token, key, policy, now_sec)?
+}
+
+/// In-memory-only JWKS cache (zero disk writes).
+pub struct JwksCache {
+    jwks_url: str
+    keys: Map<str, RsaKey>
+    fetched_at_ms: i64
+    last_attempt_ms: i64
+}
+
+pub fn JwksCache.new(jwks_url: str) -> JwksCache {
+    JwksCache {
+        jwks_url: jwks_url.clone()
+        keys: Map.new()
+        fetched_at_ms: 0
+        last_attempt_ms: 0
+    }
+}
+
+/// Resolves `kid` from the in-memory cache, refreshing from `jwks_url` when empty, expired
+/// (`JWKS_TTL_MS`), or missing `kid` (rate-limited by `JWKS_MIN_REFRESH_MS`).
+pub fn resolve_key(cache: std.sync.Shared<std.sync.Mutex<JwksCache>>, kid: str, now_ms: i64) -> Option<RsaKey> needs { http.Client } {
+    let (cached, url, should_fetch): (Option<RsaKey>, str, bool) = std.sync.Shared.with_mutex(cache, { mut c =>
+        let expired = c.fetched_at_ms == 0 || now_ms - c.fetched_at_ms >= JWKS_TTL_MS
+        if !expired {
+            if c.keys.lookup(kid) is .Some(k) {
+                return (Option.Some(k), "", false)
+            }
+        }
+        let can_try = c.last_attempt_ms == 0 || now_ms - c.last_attempt_ms >= JWKS_MIN_REFRESH_MS
+        let fallback = c.keys.lookup(kid)
+        if can_try {
+            c.last_attempt_ms = now_ms
+            (fallback, c.jwks_url.clone(), true)
+        } else {
+            (fallback, "", false)
+        }
+    })
+    if !should_fetch { return cached }
+    let body = try { kiln.remote.get_public_bytes(url, MAX_JWKS_BYTES, JWKS_TIMEOUT)? } catch {
+        kiln.remote.Failed { .. } => return cached
+    }
+    let parsed = try { parse_jwks(body)? } catch {
+        JwksError { .. } => return cached
+    }
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        c.keys = parsed
+        c.fetched_at_ms = now_ms
+        c.keys.lookup(kid)
+    })
+}

@@ -1,0 +1,324 @@
+namespace kiln.ar
+
+/// A linkable object member inside a BSD/GNU `ar` archive (`data[offset..offset + len]`).
+@derive(Eq, Show)
+pub struct Member {
+    pub name: str
+    pub offset: u64
+    pub len: u64
+}
+
+const MAGIC: str = "!<arch>\n"
+const HEADER_LEN: u64 = 60
+/// Canonical single-member BSD archive header: 8-byte magic + 60-byte header + 4-byte `"m.o\0"` = 72 bytes.
+/// 72 is a multiple of 8, keeping every 64-bit Mach-O payload 8-byte aligned for Apple `ld`.
+pub const SINGLE_HEADER_LEN: u64 = 72
+/// Maximum 10-digit decimal member size representable in a standard `ar` header (including 4-byte `"m.o\0"`).
+const MAX_AR_PAYLOAD: u64 = 9_999_999_995
+
+fn matches_ascii(data: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > data.len() { return false }
+    for i in 0..lit.len() {
+        if data[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn trim_right_spaces(slice: [u8]) -> str {
+    let end = slice.len()
+    while end > 0 && slice[end - 1] == ' ' { end -= 1 }
+    std.text.from_utf8_lossy(slice[0..end])
+}
+
+fn parse_ar_decimal(slice: [u8]) -> Option<u64> {
+    let s = trim_right_spaces(slice).trim()
+    if s.is_empty() { return .None }
+    (try std.num.parse_u64(s)).ok()
+}
+
+fn read_gnu_long_name(strtab: [u8], off: u64) -> Option<str> {
+    if off >= strtab.len() { return .None }
+    let end = off
+    while end < strtab.len() && strtab[end] != '\n' && strtab[end] != 0 { end += 1 }
+    if end > off && strtab[end - 1] == '/' { end -= 1 }
+    .Some(std.text.from_utf8_lossy(strtab[off..end]))
+}
+
+fn is_skipped_member(name: str) -> bool {
+    name == "__.SYMDEF"
+        || name == "__.SYMDEF SORTED"
+        || name == "__.SYMDEF_64"
+        || name == "__.SYMDEF_64 SORTED"
+        || name == "/"
+        || name == "//"
+        || name == "/SYM64/"
+        || name == "lib.rmeta"
+        || name == "lib.rmeta-link"
+}
+
+/// Checks that a member begins with a Mach-O 32/64-bit object or LLVM bitcode magic so unexpected
+/// non-object archive entries fall back cleanly to sending the whole `.rlib` unchanged.
+fn is_linkable_object_magic(data: [u8], off: u64, len: u64) -> bool {
+    if len < 4 || off + 4 > data.len() { return false }
+    let b0 = data[off]
+    let b1 = data[off + 1]
+    let b2 = data[off + 2]
+    let b3 = data[off + 3]
+    // Mach-O 64-bit LE (arm64 / x86_64) and 32-bit LE
+    if (b0 == 0xcf || b0 == 0xce) && b1 == 0xfa && b2 == 0xed && b3 == 0xfe { return true }
+    // Mach-O 64-bit BE and 32-bit BE
+    if b0 == 0xfe && b1 == 0xed && b2 == 0xfa && (b3 == 0xcf || b3 == 0xce) { return true }
+    // LLVM bitcode (raw `BC\xc0\xde` or wrapper `\xde\xc0\x17\x0b`)
+    if b0 == 0x42 && b1 == 0x43 && b2 == 0xc0 && b3 == 0xde { return true }
+    if b0 == 0xde && b1 == 0xc0 && b2 == 0x17 && b3 == 0x0b { return true }
+    false
+}
+
+/// Parses a BSD or GNU `ar` archive (`.rlib`) and returns the linkable object members, omitting
+/// symbol tables (`__.SYMDEF*`, `/`) and Rust metadata (`lib.rmeta`, `lib.rmeta-link`).
+/// Returns `.None` if the archive is malformed, truncated, or contains an unrecognized member so
+/// the caller can safely fall back to sending the original `.rlib` untouched.
+pub fn parse_rlib_members(data: [u8]) -> Option<Vec<Member>> {
+    if !matches_ascii(data, 0, MAGIC) { return .None }
+    let out: Vec<Member> = []
+    let strtab_off: u64 = 0
+    let strtab_len: u64 = 0
+    let pos: u64 = MAGIC.len()
+    while pos < data.len() {
+        if pos + HEADER_LEN > data.len() { return .None }
+        if data[pos + 58] != '`' || data[pos + 59] != '\n' { return .None }
+        let raw_name = trim_right_spaces(data[pos..pos + 16])
+        let size = parse_ar_decimal(data[pos + 48..pos + 58])?
+        let body_start = pos + HEADER_LEN
+        if size > data.len() - body_start { return .None }
+        let body_end = body_start + size
+        let next_pos = if (size & 1) == 1 {
+            if body_end >= data.len() { return .None }
+            body_end + 1
+        } else {
+            body_end
+        }
+
+        let name = ""
+        let payload_off = body_start
+        let payload_len = size
+        if raw_name.starts_with("#1/") {
+            let ext_len = (try std.num.parse_u64(raw_name[3..raw_name.len()])).ok()?
+            if ext_len > size { return .None }
+            let name_end = body_start + ext_len
+            while name_end > body_start && data[name_end - 1] == 0 { name_end -= 1 }
+            name = std.text.from_utf8_lossy(data[body_start..name_end])
+            payload_off = body_start + ext_len
+            payload_len = size - ext_len
+        } else if raw_name == "//" {
+            strtab_off = body_start
+            strtab_len = size
+            pos = next_pos
+            continue
+        } else if raw_name == "/" || raw_name == "/SYM64/" {
+            pos = next_pos
+            continue
+        } else if raw_name.starts_with("/") {
+            let tab_off = (try std.num.parse_u64(raw_name[1..raw_name.len()])).ok()?
+            name = read_gnu_long_name(data[strtab_off..strtab_off + strtab_len], tab_off)?
+        } else {
+            name = if raw_name.ends_with("/") && raw_name.len() > 1 {
+                raw_name[0..raw_name.len() - 1].clone()
+            } else {
+                raw_name
+            }
+        }
+
+        if !is_skipped_member(name) {
+            if payload_len > MAX_AR_PAYLOAD || !is_linkable_object_magic(data, payload_off, payload_len) {
+                return .None
+            }
+            out.push(Member { name, offset: payload_off, len: payload_len })
+        }
+        pos = next_pos
+    }
+    .Some(out)
+}
+
+/// Builds the 72-byte canonical single-member BSD archive header for a payload of `payload_len` bytes.
+/// Uses a fixed member name (`"m.o\0"`) and zeroed timestamps/ids so identical object bytes across
+/// edits (even with different rustc CGU suffixes) produce byte-identical archives and piece hashes.
+pub fn single_member_header(payload_len: u64) -> Option<Vec<u8>> {
+    if payload_len > MAX_AR_PAYLOAD { return .None }
+    let ar_size = payload_len + 4
+    let size_text = "$ar_size"
+    if size_text.len() > 10 { return .None }
+    let out = std.bytes.Bytes.with_capacity(SINGLE_HEADER_LEN)
+    out.push_str(MAGIC)
+    out.push_str("#1/4            0           0     0     100644  ")
+    out.push_str(size_text)
+    for _ in size_text.len()..10 { out.push_byte(' ') }
+    out.push_byte('`')
+    out.push_byte('\n')
+    out.push_str("m.o")
+    out.push_byte(0)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Stores one object payload as a canonical single-member BSD `.a` archive in `store`, chunking at
+/// `kiln.wire.PIECE`. Hashes with streaming SHA-256 so unchanged members already in `store` incur
+/// zero payload copies and zero compression work. Updates piece mtimes via `kiln.pieces.has` so
+/// post-build worker pruning never evicts a piece reused by the build that just finished.
+pub fn add_single_member(s: kiln.pieces.Store, payload: [u8]) -> Option<kiln.pieces.Content> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = single_member_header(payload.len())?
+    let pad: u64 = payload.len() & 1
+    let total = hdr.len() + payload.len() + pad
+    let pieces: Vec<str> = []
+    let pad_byte: [u8; 1] = ['\n']
+    if total <= kiln.wire.PIECE {
+        let hasher = std.crypto.Sha256.new()
+        hasher.update(hdr)
+        hasher.update(payload)
+        if pad == 1 { hasher.update(pad_byte) }
+        let sum = std.enc.hex_32(hasher.finish())
+        if !kiln.pieces.has(s, sum) {
+            let buf = std.bytes.Bytes.with_capacity(total)
+            buf.push_bytes(hdr)
+            buf.push_bytes(payload)
+            if pad == 1 { buf.push_byte('\n') }
+            kiln.pieces.put_raw(s, sum, buf)?
+        }
+        pieces.push(sum)
+    } else {
+        // Piece 0: header + first (PIECE - hdr.len()) bytes of payload.
+        let p0_take = kiln.wire.PIECE - hdr.len()
+        let h0 = std.crypto.Sha256.new()
+        h0.update(hdr)
+        h0.update(payload[0..p0_take])
+        let sum0 = std.enc.hex_32(h0.finish())
+        if !kiln.pieces.has(s, sum0) {
+            let buf = std.bytes.Bytes.with_capacity(kiln.wire.PIECE)
+            buf.push_bytes(hdr)
+            buf.push_bytes(payload[0..p0_take])
+            kiln.pieces.put_raw(s, sum0, buf)?
+        }
+        pieces.push(sum0)
+
+        let at = p0_take
+        while at < payload.len() {
+            let take = std.num.min(kiln.wire.PIECE, payload.len() - at)
+            let chunk = payload[at..at + take]
+            at += take
+            let add_pad = at == payload.len() && pad == 1 && take < kiln.wire.PIECE
+            if add_pad { pad = 0 }
+            let h = std.crypto.Sha256.new()
+            h.update(chunk)
+            if add_pad { h.update(pad_byte) }
+            let sum = std.enc.hex_32(h.finish())
+            if !kiln.pieces.has(s, sum) {
+                if add_pad {
+                    let buf = std.bytes.Bytes.with_capacity(take + 1)
+                    buf.push_bytes(chunk)
+                    buf.push_byte('\n')
+                    kiln.pieces.put_raw(s, sum, buf)?
+                } else {
+                    kiln.pieces.put_raw(s, sum, chunk)?
+                }
+            }
+            pieces.push(sum)
+        }
+        if pad == 1 {
+            let sum = kiln.wire.sum(pad_byte)
+            if !kiln.pieces.has(s, sum) {
+                kiln.pieces.put_raw(s, sum, pad_byte)?
+            }
+            pieces.push(sum)
+        }
+    }
+    .Some(kiln.pieces.Content { pieces, size: total })
+}
+
+@derive(Copy)
+struct FlatMember {
+    file_idx: u64
+    offset: u64
+    len: u64
+}
+
+/// Maximum `.rlib` files held in RAM simultaneously per batch during `add_rlib_batch_parallel`.
+/// Bounds cold-build memory while keeping all `MAX_PIECE_WORKERS` (8) cores saturated when one
+/// large workspace crate (e.g. `libnu_command`, 278 MB) accompanies smaller changed crates.
+const MAX_RLIB_BATCH: u64 = 4
+
+/// Parses a list of `.rlib` files in bounded batches and hashes/stores all their linkable object
+/// members across a single flat pool of at most `min(workers, MAX_PIECE_WORKERS)` concurrent tasks
+/// (never nesting task pools). Each entry in the returned vector is `.Some(members)` or `.None`
+/// (when that file is not a supported archive and the caller should fall back to whole-file pieces).
+pub fn add_rlib_batch_parallel(
+    s: kiln.pieces.Store
+    paths: Vec<str>
+    workers: u64
+) -> Vec<Option<Vec<kiln.pieces.Content>>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all_out: Vec<Option<Vec<kiln.pieces.Content>>> = []
+    let cap = std.num.min(std.num.max(workers, 1), kiln.pieces.MAX_PIECE_WORKERS)
+    let start: u64 = 0
+    while start < paths.len() {
+        let batch_n = std.num.min(MAX_RLIB_BATCH, paths.len() - start)
+        // Read this small batch of `.rlib` files in parallel (at most 4 files in RAM at once).
+        let read_cap = std.num.min(cap, batch_n)
+        let raw_res = std.tasks.all_n<Vec<u8>, std.sys.IoError>(batch_n, read_cap, { j =>
+            try { .Ok(std.sys.Fs.read(paths[start + j])?) } catch { e => .Err(e) }
+        })
+        let buffers = match raw_res {
+            .Ok(bs) => bs
+            .Err(e) => fail e
+        }
+        let parsed: Vec<Option<Vec<Member>>> = []
+        let flat: Vec<FlatMember> = []
+        for j in 0..batch_n {
+            let mems = parse_rlib_members(buffers[j])
+            if mems is .Some(ms) {
+                for m in ms { flat.push(FlatMember { file_idx: j, offset: m.offset, len: m.len }) }
+            }
+            parsed.push(mems)
+        }
+        let stored_flat: Vec<Option<kiln.pieces.Content>> = if flat.is_empty() {
+            []
+        } else if flat.len() == 1 || cap <= 1 {
+            let out: Vec<Option<kiln.pieces.Content>> = []
+            for fm in flat {
+                out.push(add_single_member(s, buffers[fm.file_idx][fm.offset..fm.offset + fm.len])?)
+            }
+            out
+        } else {
+            let work_cap = std.num.min(cap, flat.len())
+            let work_res = std.tasks.all_n<Option<kiln.pieces.Content>, std.sys.IoError>(flat.len(), work_cap, { k =>
+                let fm = flat[k]
+                try {
+                    .Ok(add_single_member(s, buffers[fm.file_idx][fm.offset..fm.offset + fm.len])?)
+                } catch {
+                    e => .Err(e)
+                }
+            })
+            match work_res {
+                .Ok(items) => items
+                .Err(e) => fail e
+            }
+        }
+        let cursor: u64 = 0
+        for j in 0..batch_n {
+            match parsed[j] {
+                .None => all_out.push(.None)
+                .Some(ms) => {
+                    let group: Vec<kiln.pieces.Content> = []
+                    let ok = true
+                    for _ in 0..ms.len() {
+                        match stored_flat[cursor] {
+                            .Some(c) => group.push(c.clone())
+                            .None => ok = false
+                        }
+                        cursor += 1
+                    }
+                    all_out.push(if ok { .Some(group) } else { .None })
+                }
+            }
+        }
+        start += batch_n
+    }
+    all_out
+}

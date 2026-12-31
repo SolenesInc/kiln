@@ -1,19 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="t d">
   <title id="t">How kiln builds your code</title>
-  <desc id="d">Your computer asks the kiln server where to build, sends source files directly to the chosen Linux worker and gets the result back.</desc>
+  <desc id="d">Your computer asks the kiln server where to build. Source files and finished builds go straight to the chosen Linux worker when reachable, or pass through the server end-to-end encrypted when a direct connection is blocked.</desc>
   <style>
-    svg { --bg:#FFFAF4; --edge:#EBDCCB; --card:#FFFFFF; --soft:#FAEFE3; --ink:#2B2118; --mute:#7A6655; --hot:#C2541B; --line:#BBA592; --glow:#FCE3CF; --brick:#A8917E }
+    svg { --bg:#FFFAF4; --edge:#EBDCCB; --card:#FFFFFF; --soft:#FAEFE3; --ink:#2B2118; --mute:#7A6655; --hot:#C2541B; --relay:#9E623D; --line:#BBA592; --glow:#FCE3CF; --brick:#A8917E }
     @media (prefers-color-scheme: dark) {
-      svg { --bg:#17120E; --edge:#3A2E25; --card:#241C16; --soft:#1E1712; --ink:#F6EBDF; --mute:#B5A08D; --hot:#F2803F; --line:#75614F; --glow:#3D2415; --brick:#8A7462 }
+      svg { --bg:#17120E; --edge:#3A2E25; --card:#241C16; --soft:#1E1712; --ink:#F6EBDF; --mute:#B5A08D; --hot:#F2803F; --relay:#E09A6A; --line:#75614F; --glow:#3D2415; --brick:#8A7462 }
     }
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px }
     .h { font-size: 20px; font-weight: 650 }
     .label { font-size: 17px; font-weight: 600 }
+    .rlabel { fill: var(--relay); font-size: 15px; font-weight: 600 }
     .m { fill: var(--mute); font-size: 15px }
     .cap { fill: var(--mute); font-size: 16px; font-weight: 600 }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 17px; fill: #F3E7DA }
     .card { fill: var(--card); stroke: var(--edge); stroke-width: 1.5 }
     .flow { fill: none; stroke: var(--hot); stroke-width: 3; stroke-linecap: round }
+    .relay { fill: none; stroke: var(--relay); stroke-width: 2.5; stroke-dasharray: 7 6; stroke-linecap: round }
     .quiet { fill: none; stroke: var(--line); stroke-width: 2; stroke-dasharray: 2 7; stroke-linecap: round }
     .num { fill: #FFFFFF; font-size: 15px; font-weight: 700; text-anchor: middle }
     .badge { fill: #C2541B }
@@ -21,77 +23,90 @@
   </style>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M1 1 9 5 1 9z" fill="var(--hot)" stroke="var(--hot)" stroke-linejoin="round"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M1 1 9 5 1 9z" fill="var(--relay)" stroke="var(--relay)" stroke-linejoin="round"/></marker>
     <marker id="q" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 9 5 1 9z" fill="var(--line)"/></marker>
     <g id="oven">
       <path d="M2 46V24a22 22 0 0 1 44 0v22z" fill="var(--brick)"/>
       <path d="M11 46V26a13 13 0 0 1 26 0v20z" fill="#2B1A10"/>
     </g>
     <path id="flame" d="M24 19c1 6 8 9 8 17a8 8 0 0 1-16 0c0-4 2-6 4-8 0 3 1 4 2 4 2-3 0-8 2-13z"/>
+    <g id="lock">
+      <rect x="2" y="7" width="12" height="9" rx="2" fill="none" stroke="var(--relay)" stroke-width="1.8"/>
+      <path d="M5 7V4.8a3 3 0 0 1 6 0V7" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
   </defs>
 
-  <rect x="1" y="1" width="1198" height="598" rx="24" fill="var(--bg)" stroke="var(--edge)" stroke-width="2"/>
+  <rect x="1" y="1" width="1198" height="618" rx="24" fill="var(--bg)" stroke="var(--edge)" stroke-width="2"/>
 
   <!-- your computer -->
-  <text class="cap" x="48" y="204">Your computer, Mac or Linux</text>
-  <rect x="48" y="220" width="350" height="180" rx="14" fill="#2A1F18" stroke="var(--edge)" stroke-width="1.5"/>
-  <circle cx="70" cy="241" r="5" fill="#6B5545"/><circle cx="88" cy="241" r="5" fill="#6B5545"/><circle cx="106" cy="241" r="5" fill="#6B5545"/>
-  <path d="M48 262h350" stroke="#46362B"/>
-  <text class="mono" x="70" y="318"><tspan fill="#F2803F">$</tspan> cargo build</text>
-  <text class="mono" x="70" y="354"><tspan fill="#9CCB8B" font-weight="700">Kiln</tspan> Building on lab</text>
+  <text class="cap" x="48" y="244">Your computer, Mac or Linux</text>
+  <rect x="48" y="260" width="346" height="176" rx="14" fill="#2A1F18" stroke="var(--edge)" stroke-width="1.5"/>
+  <circle cx="70" cy="281" r="5" fill="#6B5545"/><circle cx="88" cy="281" r="5" fill="#6B5545"/><circle cx="106" cy="281" r="5" fill="#6B5545"/>
+  <path d="M48 302h346" stroke="#46362B"/>
+  <text class="mono" x="70" y="356"><tspan fill="#F2803F">$</tspan> cargo build</text>
+  <text class="mono" x="70" y="392"><tspan fill="#9CCB8B" font-weight="700">Kiln</tspan> Building on lab</text>
 
   <!-- fallback -->
-  <path class="quiet" d="M223 408v72" marker-end="url(#q)"/>
-  <text class="m" x="238" y="450">if kiln can't build it</text>
-  <rect class="card" x="128" y="488" width="190" height="52" rx="12"/>
-  <text class="mid label" x="223" y="520">your own Cargo</text>
+  <path class="quiet" d="M221 444v66" marker-end="url(#q)"/>
+  <text class="m" x="236" y="484">if kiln can't build it</text>
+  <rect class="card" x="126" y="518" width="190" height="52" rx="12"/>
+  <text class="mid label" x="221" y="550">your own Cargo</text>
 
   <!-- server -->
-  <rect class="card" x="470" y="56" width="220" height="122" rx="16"/>
-  <text class="h" x="492" y="90">kiln server</text>
-  <text class="m" x="492" y="117">knows who built what</text>
-  <text class="m" x="492" y="138">picks the worker</text>
-  <text class="m" x="492" y="159">keeps the queue</text>
+  <rect class="card" x="466" y="38" width="260" height="136" rx="16"/>
+  <text class="h" x="488" y="70">kiln server</text>
+  <text class="m" x="488" y="96">knows who built what</text>
+  <text class="m" x="488" y="116">picks the worker</text>
+  <text class="m" x="488" y="136">keeps the queue</text>
+  <text class="m" x="488" y="156">relays if direct is blocked</text>
 
   <!-- 1 -->
-  <path class="flow" d="M300 210v-63a30 30 0 0 1 30-30h128" marker-end="url(#a)"/>
-  <circle class="badge" cx="216" cy="88" r="14"/><text class="num" x="216" y="93">1</text>
-  <text class="label" x="240" y="94">Where should this build?</text>
+  <path class="flow" d="M296 250v-126a26 26 0 0 1 26-26h134" marker-end="url(#a)"/>
+  <circle class="badge" cx="206" cy="70" r="14"/><text class="num" x="206" y="75">1</text>
+  <text class="label" x="230" y="76">Where should this build?</text>
 
   <!-- workers -->
-  <rect x="800" y="40" width="360" height="526" rx="20" fill="var(--soft)" stroke="var(--edge)" stroke-width="1.5"/>
-  <text class="cap" x="824" y="74">Linux workers</text>
+  <rect x="800" y="38" width="360" height="546" rx="20" fill="var(--soft)" stroke="var(--edge)" stroke-width="1.5"/>
+  <text class="cap" x="824" y="70">Linux workers</text>
 
-  <rect class="card" x="824" y="92" width="312" height="116" rx="16"/>
-  <use href="#oven" x="844" y="126"/><use href="#flame" x="844" y="126" fill="#E9893F" opacity=".75"/>
-  <text class="h" x="912" y="146">worker</text>
-  <text class="m" x="912" y="171">busy with another build</text>
+  <rect class="card" x="824" y="88" width="312" height="114" rx="16"/>
+  <use href="#oven" x="844" y="121"/><use href="#flame" x="844" y="121" fill="#E9893F" opacity=".75"/>
+  <text class="h" x="912" y="141">worker</text>
+  <text class="m" x="912" y="166">busy with another build</text>
 
-  <rect x="824" y="236" width="312" height="148" rx="16" fill="var(--glow)" stroke="var(--hot)" stroke-width="3"/>
-  <use href="#oven" transform="translate(842 274) scale(1.25)"/><use href="#flame" transform="translate(842 274) scale(1.25)" fill="#FF9A3D"/>
-  <text class="h" x="920" y="284">lab</text>
-  <text class="m" x="920" y="311">has the result already,</text>
-  <text class="m" x="920" y="332">or should finish first</text>
-  <text class="m" x="920" y="359">builds in a sandbox</text>
+  <rect x="824" y="232" width="312" height="196" rx="16" fill="var(--glow)" stroke="var(--hot)" stroke-width="3"/>
+  <use href="#oven" transform="translate(842 292) scale(1.25)"/><use href="#flame" transform="translate(842 292) scale(1.25)" fill="#FF9A3D"/>
+  <text class="h" x="920" y="294">lab</text>
+  <text class="m" x="920" y="321">has the result already,</text>
+  <text class="m" x="920" y="342">or should finish first</text>
+  <text class="m" x="920" y="370">builds in a sandbox</text>
 
-  <rect class="card" x="824" y="412" width="312" height="116" rx="16"/>
-  <use href="#oven" x="844" y="446"/>
-  <text class="h" x="912" y="466">worker</text>
-  <text class="m" x="912" y="491">would take longer</text>
+  <rect class="card" x="824" y="454" width="312" height="96" rx="16"/>
+  <use href="#oven" x="844" y="479"/>
+  <text class="h" x="912" y="499">worker</text>
+  <text class="m" x="912" y="524">would take longer</text>
 
-  <path class="quiet" d="M980 212v20M980 388v20"/>
-  <text class="m mid" x="980" y="552">workers share compiled crates</text>
+  <path class="quiet" d="M980 206v22M980 432v18"/>
+  <text class="m mid" x="980" y="571">workers share compiled crates</text>
 
   <!-- status -->
-  <path class="quiet" d="M792 117h-90" marker-end="url(#q)"/>
-  <text class="m mid" x="746" y="103">status</text>
+  <path class="quiet" d="M792 106h-58" marker-end="url(#q)"/>
+  <text class="m mid" x="763" y="92">status</text>
 
-  <!-- 2 and 3 -->
-  <path class="flow" d="M406 290h406" marker-end="url(#a)"/>
-  <circle class="badge" cx="516" cy="266" r="14"/><text class="num" x="516" y="271">2</text>
-  <text class="label" x="540" y="272">Changed source files</text>
-  <path class="flow" d="M816 350H410" marker-end="url(#a)"/>
-  <circle class="badge" cx="516" cy="326" r="14"/><text class="num" x="516" y="331">3</text>
-  <text class="label" x="540" y="332">Finished build</text>
-  <text class="m mid" x="608" y="392">Straight between the two machines.</text>
-  <text class="m mid" x="608" y="414">The server never sees your code.</text>
+  <!-- relayed encrypted path -->
+  <path class="relay" d="M408 282 Q436 206 508 182" marker-start="url(#r)" marker-end="url(#r)"/>
+  <path class="relay" d="M684 182 Q756 206 810 282" marker-start="url(#r)" marker-end="url(#r)"/>
+  <use href="#lock" x="509" y="217"/>
+  <text class="rlabel" x="531" y="231">or relayed, encrypted</text>
+  <text class="m mid" x="596" y="255">the server cannot read your code</text>
+
+  <!-- 2 and 3 (direct path) -->
+  <path class="flow" d="M404 342h408" marker-end="url(#a)"/>
+  <circle class="badge" cx="514" cy="318" r="14"/><text class="num" x="514" y="323">2</text>
+  <text class="label" x="538" y="324">Changed source files</text>
+  <path class="flow" d="M816 402H408" marker-end="url(#a)"/>
+  <circle class="badge" cx="514" cy="378" r="14"/><text class="num" x="514" y="383">3</text>
+  <text class="label" x="538" y="384">Finished build</text>
+  <text class="m mid" x="608" y="442">Direct when the two machines can reach each other</text>
+  <text class="m mid" x="608" y="464">(encrypted over UDP, or on a private network).</text>
 </svg>

@@ -15,7 +15,32 @@ struct WorkerView {
     active: u64
     places: u64
     cached: u64
+    path_text: str
     status_text: str
+}
+
+fn worker_path_text(beat: kiln.wire.Beat) -> str {
+    let has_private = !beat.url.is_empty()
+    let has_tunnel = beat.tunnel
+    if has_private && has_tunnel {
+        "private network, tunnel"
+    } else if has_private {
+        "private network"
+    } else if has_tunnel {
+        "tunnel"
+    } else {
+        "none"
+    }
+}
+
+fn format_retry_in(seconds: u64) -> str {
+    if seconds >= 60 { "${(seconds + 59) / 60} min" } else { "${seconds} s" }
+}
+
+fn format_unreached_line(u: kiln.wire.UnreachedLine, o: Options) -> str {
+    let detail = if u.why.is_empty() { "" } else { ": ${safe_text(u.why)}" }
+    let line = "${safe_text(u.machine)} cannot reach ${safe_text(u.worker)}$detail. Next try in ${format_retry_in(u.retry_seconds)}."
+    style_yellow(o, line)
 }
 
 fn active_count_for(builds: Vec<kiln.wire.BuildLine>, worker_name: str) -> u64 {
@@ -42,30 +67,34 @@ fn classify_worker(w: kiln.wire.WorkerLine, builds: Vec<kiln.wire.BuildLine>) ->
     let places = w.beat.places
     let cached = w.results
     let name = safe_text(w.name)
+    let path_text = worker_path_text(w.beat)
 
     if !w.answers {
         let status_text = if cached > 0 { "Offline. Last known cache." } else { "Offline." }
-        return WorkerView { name, health: .Offline, active, places, cached, status_text }
+        return WorkerView { name, health: .Offline, active, places, cached, path_text, status_text }
     }
     if !w.beat.hard_closed.is_empty() {
-        return WorkerView { name, health: .HardClosed, active, places, cached, status_text: hard_closed_text(w.beat.hard_closed) }
+        return WorkerView { name, health: .HardClosed, active, places, cached, path_text, status_text: hard_closed_text(w.beat.hard_closed) }
     }
     if !w.beat.closed.is_empty() {
         // Older workers may populate only `closed` for startup/memory/disk.
         if w.beat.closed == "has just started" || w.beat.closed == "has too little memory" || w.beat.closed == "has too little disk" {
-            return WorkerView { name, health: .HardClosed, active, places, cached, status_text: hard_closed_text(w.beat.closed) }
+            return WorkerView { name, health: .HardClosed, active, places, cached, path_text, status_text: hard_closed_text(w.beat.closed) }
         }
         let status_text = if w.beat.closed == "is busy with other work" {
             "Busy with other work. Own and landing builds only."
         } else {
             "Paused (${safe_text(w.beat.closed)})."
         }
-        return WorkerView { name, health: .SoftClosed, active, places, cached, status_text }
+        return WorkerView { name, health: .SoftClosed, active, places, cached, path_text, status_text }
+    }
+    if w.beat.url.is_empty() && !w.beat.tunnel {
+        return WorkerView { name, health: .HardClosed, active, places, cached, path_text, status_text: "Tunnel disconnected." }
     }
     if places > 0 && active >= places {
-        return WorkerView { name, health: .Full, active, places, cached, status_text: "Full" }
+        return WorkerView { name, health: .Full, active, places, cached, path_text, status_text: "Full" }
     }
-    WorkerView { name, health: .Ready, active, places, cached, status_text: "Ready" }
+    WorkerView { name, health: .Ready, active, places, cached, path_text, status_text: "Ready" }
 }
 
 fn styled_worker_status(v: WorkerView, o: Options) -> str {
@@ -235,7 +264,7 @@ fn render_summary(views: Vec<WorkerView>, active_builds: u64, waiting_reqs: u64)
     "$work_line\n$worker_line\n"
 }
 
-fn render_workers_compact(views: Vec<WorkerView>, o: Options) -> str {
+fn render_workers_compact(views: Vec<WorkerView>, unreached: Vec<kiln.wire.UnreachedLine>, o: Options) -> str {
     if views.is_empty() {
         return "To add a Linux worker, run: kiln worker join <SERVER>\n"
     }
@@ -250,26 +279,36 @@ fn render_workers_compact(views: Vec<WorkerView>, o: Options) -> str {
         for v in views {
             out.push("  ${style_bold(o, v.name)}\n")
             out.push("    Active: ${active_slot_text(v)} · Cached: ${v.cached}\n")
+            out.push("    Path: ${v.path_text}\n")
             if any_issue || v.health != .Ready {
                 out.push("    Status: ${styled_worker_status(v, o)}\n")
+            }
+            for u in unreached {
+                if u.worker == v.name {
+                    out.push("    ${format_unreached_line(u, o)}\n")
+                }
             }
         }
         return out
     }
 
-    if !any_issue {
+    let out = if !any_issue {
         let rows: Vec<Vec<str>> = []
         for v in views {
-            rows.push([v.name.clone(), active_slot_text(v), "${v.cached}"])
+            rows.push([v.name.clone(), active_slot_text(v), "${v.cached}", v.path_text.clone()])
         }
-        return render_table(["Workers", "Active builds", "Cached builds"], rows, o)
+        render_table(["Workers", "Active builds", "Cached builds", "Path"], rows, o)
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for v in views {
+            rows.push([v.name.clone(), active_slot_text(v), "${v.cached}", v.path_text.clone(), styled_worker_status(v, o)])
+        }
+        render_table(["Worker", "Active", "Cached", "Path", "Status"], rows, o)
     }
-
-    let rows: Vec<Vec<str>> = []
-    for v in views {
-        rows.push([v.name.clone(), active_slot_text(v), "${v.cached}", styled_worker_status(v, o)])
+    for u in unreached {
+        out.push("  ${format_unreached_line(u, o)}\n")
     }
-    render_table(["Worker", "Active", "Cached", "Status"], rows, o)
+    out
 }
 
 fn render_workers_verbose(s: kiln.wire.Status, views: Vec<WorkerView>, o: Options) -> str {
@@ -308,6 +347,12 @@ fn render_workers_verbose(s: kiln.wire.Status, views: Vec<WorkerView>, o: Option
         let targets = if tgt_labels.is_empty() { "none" } else { std.text.join(tgt_labels, ", ") }
         out.push("    Image: ${safe_text(w.beat.image)}\n")
         out.push("    Rust: $rust_line · Targets: $targets\n")
+        out.push("    Path: ${v.path_text}\n")
+        for u in s.unreached {
+            if u.worker == w.name {
+                out.push("    ${format_unreached_line(u, o)}\n")
+            }
+        }
     }
     out
 }
@@ -476,7 +521,7 @@ priv fn render_status_for(s: kiln.wire.Status, verbose: bool, o: Options, local_
     out.push("\n")
 
     if !verbose {
-        out.push(render_workers_compact(views, o))
+        out.push(render_workers_compact(views, s.unreached, o))
         let activity = render_activity(s.builds, false, o)
         if !activity.is_empty() {
             out.push("\n")

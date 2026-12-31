@@ -13,6 +13,9 @@ const LOAD_MS: i64 = 60_000
 /// How long a worker that a client could not reach is not offered to that client again. Each try costs the client
 /// the 3 s after which it gives up a connection, so this is 1% of its time.
 const UNREACHED_MS: i64 = 300_000
+/// How long a read-only ticket issued by `POST /v1/find` stays valid on the server (matches the worker's
+/// 5-minute permit cache `KEEP_MS`).
+const READER_TICKET_MS: i64 = 300_000
 /// The version of the tables. Everything but the approved machines and warm refs can be learned again, so a change of the
 /// tables starts them empty.
 const TABLES: i64 = 6
@@ -23,7 +26,7 @@ const LOG_MS: i64 = 7 * DAY_MS
 /// Why the server did not do what a request asked for.
 pub struct Refusal { pub status: u16, pub why: str }
 
-pub struct Machine { pub name: str, pub role: str, pub zone: str }
+pub struct Machine { pub name: str, pub role: str, pub zone: str, pub net: str = "", pub pass: str = "" }
 
 fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
 
@@ -47,22 +50,23 @@ pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs {
     bsqlite.Database.set_busy_timeout(mut db, std.time.seconds(5))
     let _ = db.exec("PRAGMA journal_mode=WAL")?
     if int_at(db.query("PRAGMA user_version")?, 0, 0) != TABLES {
-        for name in ["workers", "homes", "builds", "asks", "results", "unreached", "crates", "compiled", "learned", "runs"] { let _ = db.exec("DROP TABLE IF EXISTS $name")? }
+        for name in ["workers", "homes", "builds", "asks", "results", "unreached", "crates", "compiled", "learned", "runs", "reader_tickets"] { let _ = db.exec("DROP TABLE IF EXISTS $name")? }
         let _ = db.exec("PRAGMA user_version = $TABLES")?
     }
     for sql in [
-        "CREATE TABLE IF NOT EXISTS machines(secret TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, zone TEXT NOT NULL, code TEXT NOT NULL, asked_at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS machines(secret TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, zone TEXT NOT NULL, code TEXT NOT NULL, asked_at INTEGER NOT NULL, net TEXT NOT NULL DEFAULT '', pass TEXT NOT NULL DEFAULT '')"
         "CREATE TABLE IF NOT EXISTS warm_refs(id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, ref TEXT NOT NULL, dir TEXT NOT NULL, command TEXT NOT NULL, target TEXT NOT NULL, env TEXT NOT NULL, poll_seconds INTEGER NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', checked_at INTEGER NOT NULL DEFAULT 0, tried_commit TEXT NOT NULL DEFAULT '', built_commit TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '', UNIQUE(repo, ref, dir, command, target))"
         "CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, beat TEXT NOT NULL, beat_at INTEGER NOT NULL)"
         "CREATE TABLE IF NOT EXISTS homes(id TEXT PRIMARY KEY, machine TEXT NOT NULL, worktree TEXT NOT NULL, profile TEXT NOT NULL, target TEXT NOT NULL, worker TEXT NOT NULL, used_at INTEGER NOT NULL, fresh_ms INTEGER NOT NULL)"
         "CREATE TABLE IF NOT EXISTS builds(id INTEGER PRIMARY KEY AUTOINCREMENT, zone TEXT NOT NULL, image TEXT NOT NULL, key TEXT NOT NULL, home TEXT NOT NULL, worker TEXT NOT NULL, machine TEXT NOT NULL, command TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, ask TEXT NOT NULL, fresh INTEGER NOT NULL, lost_by TEXT NOT NULL, expected_ms INTEGER NOT NULL, work_ms INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 1, preempted INTEGER NOT NULL DEFAULT 0, warm_id INTEGER NOT NULL DEFAULT 0, warm_commit TEXT NOT NULL DEFAULT '', attempt INTEGER NOT NULL DEFAULT 1)"
         "CREATE TABLE IF NOT EXISTS asks(id INTEGER PRIMARY KEY AUTOINCREMENT, build INTEGER NOT NULL, machine TEXT NOT NULL, ticket TEXT NOT NULL, polled_at INTEGER NOT NULL)"
         "CREATE TABLE IF NOT EXISTS results(zone TEXT NOT NULL, image TEXT NOT NULL, key TEXT NOT NULL, worker TEXT NOT NULL, PRIMARY KEY(zone, image, key, worker))"
-        "CREATE TABLE IF NOT EXISTS unreached(machine TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(machine, worker))"
+        "CREATE TABLE IF NOT EXISTS unreached(machine TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL, why TEXT NOT NULL DEFAULT '', PRIMARY KEY(machine, worker))"
         "CREATE TABLE IF NOT EXISTS crates(name TEXT NOT NULL, mode TEXT NOT NULL, ms REAL NOT NULL, PRIMARY KEY(name, mode)) WITHOUT ROWID"
         "CREATE TABLE IF NOT EXISTS compiled(machine TEXT NOT NULL, name TEXT NOT NULL, id TEXT NOT NULL, mode TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(machine, name, id, mode, target)) WITHOUT ROWID"
         "CREATE TABLE IF NOT EXISTS learned(name TEXT PRIMARY KEY, value REAL NOT NULL, at INTEGER NOT NULL)"
         "CREATE TABLE IF NOT EXISTS runs(build INTEGER PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, command TEXT NOT NULL, fresh INTEGER NOT NULL, worker TEXT NOT NULL, least_busy TEXT NOT NULL, machines TEXT NOT NULL, took TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS reader_tickets(ticket TEXT PRIMARY KEY, machine TEXT NOT NULL, zone TEXT NOT NULL, image TEXT NOT NULL, key TEXT NOT NULL, worker TEXT NOT NULL, created_at INTEGER NOT NULL)"
         "CREATE INDEX IF NOT EXISTS runs_at ON runs(at)"
         "CREATE INDEX IF NOT EXISTS compiled_at ON compiled(at)"
         "CREATE INDEX IF NOT EXISTS asks_ticket ON asks(ticket)"
@@ -76,6 +80,20 @@ pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs {
     let has_warm_worker = false
     for i in 0..warm_cols.len() { if text_at(warm_cols, i, 1) == "worker" { has_warm_worker = true } }
     if !has_warm_worker { let _ = db.exec("ALTER TABLE warm_refs ADD COLUMN worker TEXT NOT NULL DEFAULT ''")? }
+    let machine_cols = db.query("PRAGMA table_info(machines)")?
+    let has_machine_net = false
+    let has_machine_pass = false
+    for i in 0..machine_cols.len() {
+        let col = text_at(machine_cols, i, 1)
+        if col == "net" { has_machine_net = true }
+        if col == "pass" { has_machine_pass = true }
+    }
+    if !has_machine_net { let _ = db.exec("ALTER TABLE machines ADD COLUMN net TEXT NOT NULL DEFAULT ''")? }
+    if !has_machine_pass { let _ = db.exec("ALTER TABLE machines ADD COLUMN pass TEXT NOT NULL DEFAULT ''")? }
+    let unreached_cols = db.query("PRAGMA table_info(unreached)")?
+    let has_unreached_why = false
+    for i in 0..unreached_cols.len() { if text_at(unreached_cols, i, 1) == "why" { has_unreached_why = true } }
+    if !has_unreached_why { let _ = db.exec("ALTER TABLE unreached ADD COLUMN why TEXT NOT NULL DEFAULT ''")? }
     let _ = db.exec_params("UPDATE workers SET beat_at = ?1", [n(now)])?
     let _ = db.exec_params("UPDATE asks SET polled_at = ?1", [n(now)])?
     let _ = db.exec_params("UPDATE builds SET since = ?1 WHERE state = 'yours'", [n(now)])?
@@ -83,37 +101,91 @@ pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs {
 }
 
 pub fn find_machine(mut db: bsqlite.Database, secret: str) -> Option<Machine> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT name, role, zone FROM machines WHERE secret = ?1 AND code = ''", [t(secret)])?
+    let rows = db.query_params("SELECT name, role, zone, net, pass FROM machines WHERE secret = ?1 AND code = ''", [t(secret)])?
     if rows.is_empty() { return .None }
-    .Some(Machine { name: text_at(rows, 0, 0), role: text_at(rows, 0, 1), zone: text_at(rows, 0, 2) })
+    .Some(Machine { name: text_at(rows, 0, 0), role: text_at(rows, 0, 1), zone: text_at(rows, 0, 2), net: text_at(rows, 0, 3), pass: text_at(rows, 0, 4) })
 }
 
 /// Records that a machine wants to join. Asking again answers the same code, or that it is approved.
 pub fn join(mut db: bsqlite.Database, secret: str, wants: kiln.wire.Join, fresh_code: str, now: i64) -> kiln.wire.Joined needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
     if !kiln.wire.is_name(wants.name) { fail Refusal { status: 400, why: "Machine name may contain only ASCII letters, digits, dots, underscores, and dashes" } }
-    if wants.role != "client" && wants.role != "worker" { fail Refusal { status: 400, why: "Machine role must be 'client' or 'worker'" } }
+    if wants.role != "client" && wants.role != "worker" && wants.role != "reader" { fail Refusal { status: 400, why: "Machine role must be 'client', 'worker', or 'reader'" } }
+    if wants.role == "reader" && !wants.net.is_empty() {
+        fail Refusal { status: 400, why: "Reader role does not use a network key" }
+    }
+    if !wants.net.is_empty() && !kiln.team.is_public_key(wants.net) {
+        fail Refusal { status: 400, why: "Machine network key must be a 64-character lowercase hex key" }
+    }
     let _ = db.exec_params("DELETE FROM machines WHERE code <> '' AND asked_at < ?1", [n(now - DAY_MS)])?
-    let rows = db.query_params("SELECT code, role FROM machines WHERE secret = ?1", [t(secret)])?
+    let join_code = if !wants.net.is_empty() {
+        try { kiln.team.fingerprint(wants.role, wants.name, wants.net)? } catch {
+            kiln.team.TeamError { why } => fail Refusal { status: 400, why }
+        }
+    } else {
+        fresh_code.clone()
+    }
+    let rows = db.query_params("SELECT code, role, name, net FROM machines WHERE secret = ?1", [t(secret)])?
     if !rows.is_empty() {
-        let role = text_at(rows, 0, 1)
-        if role != wants.role { fail Refusal { status: 409, why: "this kiln folder already belongs to a $role; set a separate KILN_HOME for a ${wants.role}" } }
         let code = text_at(rows, 0, 0)
-        return kiln.wire.Joined { approved: code.is_empty(), code }
+        let role = text_at(rows, 0, 1)
+        let existing_name = text_at(rows, 0, 2)
+        let existing_net = text_at(rows, 0, 3)
+        if role != wants.role { fail Refusal { status: 409, why: "this kiln folder already belongs to a $role; set a separate KILN_HOME for a ${wants.role}" } }
+        // Re-joining with a new/added network key (or updating a pending machine's name/key) enters
+        // pending approval with the new fingerprint code. Re-joining with the same network key (or none)
+        // preserves existing approval or pending code.
+        let rekey = !wants.net.is_empty() && (existing_net != wants.net || (!code.is_empty() && existing_name != wants.name))
+        if !rekey {
+            return kiln.wire.Joined { approved: code.is_empty(), code, net: true }
+        }
+        if !db.query_params("SELECT 1 FROM machines WHERE code = ?1 AND secret <> ?2", [t(join_code), t(secret)])?.is_empty() {
+            fail Refusal { status: 409, why: "A pending request with this approval code already exists" }
+        }
+        let _ = db.exec_params(
+            "UPDATE machines SET name = ?2, code = ?3, asked_at = ?4, net = ?5, pass = '' WHERE secret = ?1"
+            [t(secret), t(wants.name), t(join_code), n(now), t(wants.net)]
+        )?
+        return kiln.wire.Joined { approved: false, code: join_code, net: true }
+    }
+    if !db.query_params("SELECT 1 FROM machines WHERE code = ?1", [t(join_code)])?.is_empty() {
+        fail Refusal { status: 409, why: "A pending request with this approval code already exists" }
     }
     let _ = db.exec_params(
-        "INSERT INTO machines(secret, name, role, zone, code, asked_at) VALUES(?1, ?2, ?3, 'own', ?4, ?5)"
-        [t(secret), t(wants.name), t(wants.role), t(fresh_code), n(now)]
+        "INSERT INTO machines(secret, name, role, zone, code, asked_at, net, pass) VALUES(?1, ?2, ?3, 'own', ?4, ?5, ?6, '')"
+        [t(secret), t(wants.name), t(wants.role), t(join_code), n(now), t(wants.net)]
     )?
-    kiln.wire.Joined { approved: false, code: fresh_code.clone() }
+    kiln.wire.Joined { approved: false, code: join_code, net: true }
 }
 
-/// Approves the machine that shows `code`. It takes the place of an older key with the same name and role.
-pub fn approve(mut db: bsqlite.Database, code: str) -> kiln.wire.Named needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
-    let rows = db.query_params("SELECT name, role FROM machines WHERE code = ?1 AND code <> ''", [t(code)])?
+/// Returns the pending machine's role, name and public network key for `code`, so `kiln approve`
+/// can recompute the fingerprint code and sign a pass before approving.
+pub fn joining(mut db: bsqlite.Database, code: str, now: i64) -> kiln.wire.Joining needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let _ = db.exec_params("DELETE FROM machines WHERE code <> '' AND asked_at < ?1", [n(now - DAY_MS)])?
+    let rows = db.query_params("SELECT role, name, net FROM machines WHERE code = ?1 AND code <> ''", [t(code)])?
+    if rows.is_empty() { fail Refusal { status: 404, why: "No pending machine matches approval code $code (it may have expired or already been approved)" } }
+    kiln.wire.Joining { role: text_at(rows, 0, 0), name: text_at(rows, 0, 1), net: text_at(rows, 0, 2) }
+}
+
+/// Approves the machine that shows `code`, storing its signed `pass` when provided. It takes the
+/// place of an older key with the same name and role in the same transaction.
+pub fn approve(mut db: bsqlite.Database, code: str, pass: str, now: i64) -> kiln.wire.Named needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if !pass.is_empty() && !kiln.team.is_pass(pass) {
+        fail Refusal { status: 400, why: "Team pass must be a 128-character lowercase hex signature" }
+    }
+    let _ = db.exec_params("DELETE FROM machines WHERE code <> '' AND asked_at < ?1", [n(now - DAY_MS)])?
+    let rows = db.query_params("SELECT name, role, net FROM machines WHERE code = ?1 AND code <> ''", [t(code)])?
     if rows.is_empty() { fail Refusal { status: 404, why: "No pending machine matches approval code $code (it may have expired or already been approved)" } }
     let name = text_at(rows, 0, 0)
-    let _ = db.exec_params("DELETE FROM machines WHERE code = '' AND name = ?1 AND role = ?2", [t(name), t(text_at(rows, 0, 1))])?
-    let _ = db.exec_params("UPDATE machines SET code = '' WHERE code = ?1", [t(code)])?
+    let role = text_at(rows, 0, 1)
+    let net = text_at(rows, 0, 2)
+    if !pass.is_empty() && net.is_empty() {
+        fail Refusal { status: 400, why: "Cannot store a team pass for a machine without a network key" }
+    }
+    if pass.is_empty() && !net.is_empty() {
+        fail Refusal { status: 400, why: "This machine joined with a team address and requires a signed team pass" }
+    }
+    let _ = db.exec_params("DELETE FROM machines WHERE code = '' AND name = ?1 AND role = ?2", [t(name), t(role)])?
+    let _ = db.exec_params("UPDATE machines SET code = '', pass = ?2 WHERE code = ?1", [t(code), t(pass)])?
     kiln.wire.Named { name }
 }
 
@@ -123,6 +195,7 @@ pub fn revoke(mut db: bsqlite.Database, name: str, now: i64) -> kiln.wire.Named 
     if db.exec_params("DELETE FROM machines WHERE name = ?1", [t(name)])? == 0 { fail Refusal { status: 404, why: "No machine named $name is registered" } }
     for sql in [
         "DELETE FROM asks WHERE machine = ?1"
+        "DELETE FROM reader_tickets WHERE machine = ?1 OR worker = ?1"
         "DELETE FROM workers WHERE name = ?1"
         "DELETE FROM homes WHERE machine = ?1 OR worker = ?1"
         "DELETE FROM results WHERE worker = ?1"
@@ -176,6 +249,7 @@ pub fn settle(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { b
     give_turns(mut db, now)?
     preempt_workers(mut db, now)?
     let _ = db.exec_params("DELETE FROM asks WHERE polled_at < ?1", [n(now - DAY_MS)])?
+    let _ = db.exec_params("DELETE FROM reader_tickets WHERE created_at < ?1", [n(now - READER_TICKET_MS)])?
     let _ = db.exec("DELETE FROM builds WHERE state IN ('held', 'ended', 'lost') AND id NOT IN (SELECT build FROM asks)")?
     // Until now a build of a client's own counted beside its load. From here on, its crates count as compiled there.
     let here = db.query_params("SELECT id, machine, ask FROM builds WHERE state = 'here' AND since < ?1", [n(now - LOAD_MS)])?
@@ -206,14 +280,16 @@ fn resolve_coalesced(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fa
         let ask_json = text_at(rows, i, 7)
         let prio = int_at(rows, i, 8)
 
+        let wants = try { std.json.decode<kiln.wire.Ask>(ask_json)? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
         let held = db.query_params(
-            "SELECT r.worker FROM results r JOIN workers w ON w.name = r.worker WHERE r.zone = ?1 AND r.image = ?2 AND r.key = ?3 AND w.beat_at >= ?4 ORDER BY CASE WHEN r.worker = ?6 THEN 0 WHEN r.worker = ?5 THEN 1 ELSE 2 END, r.worker ASC"
+            "SELECT r.worker, w.beat FROM results r JOIN workers w ON w.name = r.worker WHERE r.zone = ?1 AND r.image = ?2 AND r.key = ?3 AND w.beat_at >= ?4 ORDER BY CASE WHEN r.worker = ?6 THEN 0 WHEN r.worker = ?5 THEN 1 ELSE 2 END, r.worker ASC"
             [t(zone), t(image), t(key), n(now - GONE_MS), t(cur_worker), t(machine)]
         )?
         let holder = ""
         for j in 0..held.len() {
             let candidate = text_at(held, j, 0)
-            if !was_unreached(mut db, machine, candidate, now)? {
+            let c_beat = read_beat(text_at(held, j, 1))?
+            if worker_can_reach(c_beat, wants.tunnels) && !was_unreached(mut db, machine, candidate, now)? {
                 holder = candidate
                 break
             }
@@ -225,14 +301,15 @@ fn resolve_coalesced(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fa
         }
 
         let active = db.query_params(
-            "SELECT b.id, b.worker FROM builds b JOIN workers w ON w.name = b.worker WHERE b.zone = ?1 AND b.image = ?2 AND b.key = ?3 AND b.warm_id > 0 AND b.state IN ('waiting', 'yours', 'building') AND b.preempted <> 2 AND w.beat_at >= ?4 ORDER BY b.id ASC"
+            "SELECT b.id, b.worker, w.beat FROM builds b JOIN workers w ON w.name = b.worker WHERE b.zone = ?1 AND b.image = ?2 AND b.key = ?3 AND b.warm_id > 0 AND b.state IN ('waiting', 'yours', 'building') AND b.preempted <> 2 AND w.beat_at >= ?4 ORDER BY b.id ASC"
             [t(zone), t(image), t(key), n(now - GONE_MS)]
         )?
         let warm_bid: i64 = 0
         let warm_worker = ""
         for j in 0..active.len() {
             let candidate = text_at(active, j, 1)
-            if !was_unreached(mut db, machine, candidate, now)? {
+            let c_beat = read_beat(text_at(active, j, 2))?
+            if worker_can_reach(c_beat, wants.tunnels) && !was_unreached(mut db, machine, candidate, now)? {
                 warm_bid = int_at(active, j, 0)
                 warm_worker = candidate
                 break
@@ -246,7 +323,6 @@ fn resolve_coalesced(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fa
             continue
         }
 
-        let wants = try { std.json.decode<kiln.wire.Ask>(ask_json)? } catch { _ => fail Refusal { status: 500, why: "Stored build record is corrupted" } }
         let chosen = choose_for(mut db, machine, wants, home, [], now)?
         let _ = db.exec_params(
             "UPDATE builds SET worker = ?2, image = ?3, state = ?4, why = ?5, fresh = ?6, since = ?7, expected_ms = ?8, work_ms = ?9, preempted = 0, attempt = attempt + 1 WHERE id = ?1"
@@ -413,6 +489,16 @@ fn was_unreached(mut db: bsqlite.Database, machine: str, worker: str, now: i64) 
     !db.query_params("SELECT 1 FROM unreached WHERE machine = ?1 AND worker = ?2 AND at >= ?3", [t(machine), t(worker), n(now - UNREACHED_MS)])?.is_empty()
 }
 
+fn worker_can_reach(beat: kiln.wire.Beat, wants_tunnels: bool) -> bool {
+    !beat.url.is_empty() || (wants_tunnels && beat.tunnel)
+}
+
+fn worker_net_pass(mut db: bsqlite.Database, worker_name: str) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT net, pass FROM machines WHERE name = ?1 AND role = 'worker' AND code = ''", [t(worker_name)])?
+    if rows.is_empty() { return ("", "") }
+    (text_at(rows, 0, 0), text_at(rows, 0, 1))
+}
+
 /// Every machine that could do the build, with what the server knows about it now.
 /// When the asking machine runs an answering worker of its own, that worker stands for "this machine"
 /// (and CPU load does not close it to its own builds), so no separate unsandboxed `is_client` choice is added.
@@ -428,6 +514,10 @@ fn machines_for(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, lo
         for rf in w.beat.rust_failed { if rf.rust == wants.rust { has_rust_failed = true; break } }
         let closed = if !w.answers {
             "does not answer"
+        } else if w.beat.url.is_empty() && !w.beat.tunnel {
+            "has no reachable path"
+        } else if w.beat.url.is_empty() && !wants.tunnels {
+            "requires a tunnel"
         } else if was_unreached(mut db, machine, w.name, now)? {
             "cannot be reached from this machine"
         } else if lost_by.contains(w.name) {
@@ -570,7 +660,7 @@ pub fn ask(mut db: bsqlite.Database, m: Machine, raw_wants: kiln.wire.Ask, ticke
     // Check the asking machine's own worker first for held results so local hits avoid a remote fetch.
     let held_worker: Option<Worker> = .None
     for w in workers {
-        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || was_unreached(mut db, m.name, w.name, now)? { continue }
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || !worker_can_reach(w.beat, wants.tunnels) || was_unreached(mut db, m.name, w.name, now)? { continue }
         let at = [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
         if !db.query_params("SELECT 1 FROM results WHERE zone = ?1 AND image = ?2 AND key = ?3 AND worker = ?4", at)?.is_empty() {
             if w.name == m.name { held_worker = .Some(w.clone()); break }
@@ -578,11 +668,12 @@ pub fn ask(mut db: bsqlite.Database, m: Machine, raw_wants: kiln.wire.Ask, ticke
         }
     }
     if held_worker is .Some(w) {
-        let build = add_build(mut db, m, wants, home, Chosen { worker: w.name.clone(), image: w.beat.image.clone(), state: "held" }, prio, now)?
+        let held_run = kiln.wire.Run { seconds_ago: 0, machine: m.name.clone(), command: wants.command.clone(), fresh: false, worker: w.name.clone(), least_busy: w.name.clone(), machines: [] }
+        let build = add_build(mut db, m, wants, home, Chosen { worker: w.name.clone(), image: w.beat.image.clone(), state: "held", run: .Some(held_run) }, prio, now)?
         return add_ask(mut db, m, build, ticket, now)?
     }
     for w in workers {
-        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || was_unreached(mut db, m.name, w.name, now)? { continue }
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") || !worker_can_reach(w.beat, wants.tunnels) || was_unreached(mut db, m.name, w.name, now)? { continue }
         let at = [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
         let same = db.query_params(
             "SELECT id, warm_id FROM builds WHERE zone = ?1 AND image = ?2 AND key = ?3 AND key <> '' AND worker = ?4 AND state IN ('waiting', 'yours', 'building') AND preempted = 0 ORDER BY warm_id ASC, id ASC"
@@ -620,7 +711,10 @@ fn add_build(mut db: bsqlite.Database, m: Machine, wants: kiln.wire.Ask, home: s
 /// Takes a client's word that a worker does not finish its build, and answers where the build goes now.
 pub fn lose(mut db: bsqlite.Database, m: Machine, ask: i64, lost: kiln.wire.Lost, now: i64) -> kiln.wire.Turn needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
     if !lost.reached {
-        let _ = db.exec_params("INSERT INTO unreached(machine, worker, at) VALUES(?1, ?2, ?3) ON CONFLICT(machine, worker) DO UPDATE SET at = excluded.at", [t(m.name), t(lost.worker), n(now)])?
+        let _ = db.exec_params(
+            "INSERT INTO unreached(machine, worker, at, why) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(machine, worker) DO UPDATE SET at = excluded.at, why = excluded.why"
+            [t(m.name), t(lost.worker), n(now), t(lost.why)]
+        )?
     }
     let rows = db.query_params("SELECT a.build, b.state, b.worker, b.preempted, b.attempt FROM asks a JOIN builds b ON b.id = a.build WHERE a.id = ?1 AND a.machine = ?2", [n(ask), t(m.name)])?
     if rows.is_empty() { fail Refusal { status: 404, why: "Build ask is no longer active on the server" } }
@@ -668,28 +762,35 @@ pub fn turn_of(mut db: bsqlite.Database, m: Machine, ask: i64, now: i64) -> kiln
     if rows.is_empty() { fail Refusal { status: 404, why: "Build ask is no longer active on the server" } }
     let state = text_at(rows, 0, 1)
     if state == "lost" || state == "here" { return none(text_at(rows, 0, 2)) }
+    let worker_name = text_at(rows, 0, 3)
+    let w_beat = read_beat(text_at(rows, 0, 4))?
+    let (w_net, w_pass) = if w_beat.tunnel { worker_net_pass(mut db, worker_name)? } else { ("", "") }
     if state == "coalesced" {
         return kiln.wire.Turn {
             ask: ask.to_u64()
             state: "waiting"
             ahead: 1
-            worker: text_at(rows, 0, 3)
-            url: read_beat(text_at(rows, 0, 4))?.url
+            worker: worker_name
+            url: w_beat.url
             why: "A matching warm build is already running"
             attempt: int_at(rows, 0, 6).to_u64()
+            net: w_net
+            pass: w_pass
         }
     }
     let ahead = db.query_params(
         "SELECT count(*) FROM builds WHERE worker = ?1 AND state IN ('waiting', 'yours', 'building') AND (state IN ('yours', 'building') OR priority < ?3 OR (priority = ?3 AND id < ?2)) AND id <> ?2"
-        [t(text_at(rows, 0, 3)), n(int_at(rows, 0, 0)), n(int_at(rows, 0, 5))]
+        [t(worker_name), n(int_at(rows, 0, 0)), n(int_at(rows, 0, 5))]
     )?
     kiln.wire.Turn {
         ask: ask.to_u64()
         state: match state { "waiting" => "waiting", "held" => "held", _ => "yours" }
         ahead: int_at(ahead, 0, 0).to_u64()
-        worker: text_at(rows, 0, 3)
-        url: read_beat(text_at(rows, 0, 4))?.url
+        worker: worker_name
+        url: w_beat.url
         attempt: int_at(rows, 0, 6).to_u64()
+        net: w_net
+        pass: w_pass
     }
 }
 
@@ -720,6 +821,7 @@ pub fn beat(mut db: bsqlite.Database, m: Machine, b: kiln.wire.Beat, now: i64) -
         building: b.building.clone()
         ended: []
         dropped: []
+        tunnel: b.tunnel
     }
     let _ = db.exec_params(
         "INSERT INTO workers(name, beat, beat_at) VALUES(?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET beat = excluded.beat, beat_at = excluded.beat_at"
@@ -843,13 +945,98 @@ fn add_result(mut db: bsqlite.Database, m: Machine, zone: str, image: str, key: 
     let _ = db.exec_params("INSERT OR IGNORE INTO results(zone, image, key, worker) VALUES(?1, ?2, ?3, ?4)", [t(zone), t(image), t(key), t(m.name)])?
 }
 
+/// Read-only lookup for an approved `reader`: answers `held` (with a worker address and read-only
+/// ticket), `building`, or `none`. Never adds a build to the queue and never changes priorities,
+/// homes, runs, or learned compile times.
+pub fn find(mut db: bsqlite.Database, m: Machine, wants: kiln.wire.Find, ticket: str, now: i64) -> kiln.wire.Found needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    if !kiln.wire.is_name(wants.image) || !kiln.wire.is_sum(wants.key) || !kiln.wire.is_target(wants.target) {
+        fail Refusal { status: 400, why: "Invalid image, build key, or unsupported target" }
+    }
+    let workers = all_workers(mut db, now)?
+    let held_worker: Option<Worker> = .None
+    for w in workers {
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") { continue }
+        let at = [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
+        if !db.query_params("SELECT 1 FROM results WHERE zone = ?1 AND image = ?2 AND key = ?3 AND worker = ?4", at)?.is_empty() {
+            if !w.beat.url.is_empty() {
+                held_worker = .Some(w.clone())
+                break
+            }
+            if held_worker is .None { held_worker = .Some(w.clone()) }
+        }
+    }
+    if held_worker is .Some(w) {
+        let _ = db.exec_params("DELETE FROM reader_tickets WHERE created_at < ?1", [n(now - READER_TICKET_MS)])?
+        let _ = db.exec_params(
+            "INSERT INTO reader_tickets(ticket, machine, zone, image, key, worker, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            [t(kiln.wire.sum(std.bytes.of_str(ticket))), t(m.name), t(m.zone), t(w.beat.image), t(wants.key), t(w.name), n(now)]
+        )?
+        return kiln.wire.Found {
+            state: "held"
+            worker: w.name
+            url: w.beat.url
+            ticket: ticket.clone()
+            image: w.beat.image
+        }
+    }
+    for w in workers {
+        if !w.answers || !w.beat.image.starts_with("${wants.image}-") { continue }
+        let rows = db.query_params(
+            "SELECT b.ask, b.warm_id FROM builds b WHERE b.zone = ?1 AND b.image = ?2 AND b.key = ?3 AND b.key <> '' AND b.worker = ?4 AND b.state IN ('waiting', 'yours', 'building') AND b.preempted <> 2 ORDER BY b.id ASC"
+            [t(m.zone), t(w.beat.image), t(wants.key), t(w.name)]
+        )?
+        for i in 0..rows.len() {
+            let wid = int_at(rows, i, 1)
+            let matches_target = if wid > 0 {
+                let wr = db.query_params("SELECT target FROM warm_refs WHERE id = ?1", [n(wid)])?
+                !wr.is_empty() && text_at(wr, 0, 0) == wants.target
+            } else {
+                match (try std.json.decode<kiln.wire.Ask>(text_at(rows, i, 0))).ok() {
+                    .Some(a) => a.target == wants.target
+                    .None => false
+                }
+            }
+            if matches_target {
+                return kiln.wire.Found {
+                    state: "building"
+                    worker: w.name.clone()
+                    image: w.beat.image.clone()
+                }
+            }
+        }
+    }
+    kiln.wire.Found { state: "none" }
+}
+
 /// Tells a worker what the bearer of a ticket may do there.
-pub fn grant(mut db: bsqlite.Database, m: Machine, ticket: str) -> kiln.wire.Grant needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+pub fn grant(mut db: bsqlite.Database, m: Machine, ticket: str, now: i64 = 0) -> kiln.wire.Grant needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
+    let ticket_hash = kiln.wire.sum(std.bytes.of_str(ticket))
     let rows = db.query_params(
         "SELECT b.id, b.zone, b.image, b.key, b.home, b.state, b.priority, b.preempted, b.machine, b.warm_id FROM asks a JOIN builds b ON b.id = a.build WHERE a.ticket = ?1 AND b.worker = ?2 AND b.state IN ('held', 'yours', 'building', 'ended')"
-        [t(kiln.wire.sum(std.bytes.of_str(ticket))), t(m.name)]
+        [t(ticket_hash), t(m.name)]
     )?
-    if rows.is_empty() { fail Refusal { status: 403, why: "Build ticket is invalid or expired" } }
+    if rows.is_empty() {
+        let rt_rows = if now > 0 {
+            db.query_params(
+                "SELECT zone, image, key FROM reader_tickets WHERE ticket = ?1 AND worker = ?2 AND created_at >= ?3"
+                [t(ticket_hash), t(m.name), n(now - READER_TICKET_MS)]
+            )?
+        } else {
+            db.query_params(
+                "SELECT zone, image, key FROM reader_tickets WHERE ticket = ?1 AND worker = ?2"
+                [t(ticket_hash), t(m.name)]
+            )?
+        }
+        if rt_rows.is_empty() { fail Refusal { status: 403, why: "Build ticket is invalid or expired" } }
+        return kiln.wire.Grant {
+            build: 0
+            address: kiln.wire.Address { zone: text_at(rt_rows, 0, 0), image: text_at(rt_rows, 0, 1), key: text_at(rt_rows, 0, 2) }
+            home: kiln.wire.sum(std.bytes.of_str("reader"))
+            may_build: false
+            priority: "github"
+            own_machine: false
+        }
+    }
     let state = text_at(rows, 0, 5)
     if state == "yours" && int_at(rows, 0, 7) != 0 {
         fail Refusal { status: 403, why: "preempted by a higher-priority build" }
@@ -905,6 +1092,18 @@ pub fn status(mut db: bsqlite.Database, now: i64) -> kiln.wire.Status needs { st
     let machines = db.query("SELECT name, role, zone, code FROM machines ORDER BY name, role")?
     for i in 0..machines.len() {
         s.machines.push(kiln.wire.MachineLine { name: text_at(machines, i, 0), role: text_at(machines, i, 1), zone: text_at(machines, i, 2), code: text_at(machines, i, 3) })
+    }
+    let unreached = db.query_params("SELECT machine, worker, why, at FROM unreached WHERE at >= ?1 ORDER BY worker, machine", [n(now - UNREACHED_MS)])?
+    for i in 0..unreached.len() {
+        let at = int_at(unreached, i, 3)
+        let rem_ms = at + UNREACHED_MS - now
+        let retry_seconds: u64 = if rem_ms > 0 { ((rem_ms + 999) / 1000).to_u64() } else { 0 }
+        s.unreached.push(kiln.wire.UnreachedLine {
+            machine: text_at(unreached, i, 0)
+            worker: text_at(unreached, i, 1)
+            why: text_at(unreached, i, 2)
+            retry_seconds
+        })
     }
     s.warm = list_warm_refs(mut db)?
     s

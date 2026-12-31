@@ -56,11 +56,13 @@ test "file stat cache hits for stable files and re-hashes on rapid, size, mode, 
         let project = kiln.project.Project { root: proj_dir.clone(), image: "ubuntu-24.04", inputs: ["."] }
         let raw = try { raw_project_paths(project)? } catch { _ => { assert false; return } }
         let lib = "$proj_dir/src/lib.rs"
-        let real_now = std.sys.Clock.wall().ns
-        let future = real_now + 10_000_000_000
+        // Anchor the fake clock to kiln.toml's filesystem mtime (the first file created by
+        // make_git_project) rather than a later wall-clock read so heavy host load during
+        // git init / git ls-files cannot drift past the 2 s FRESH_WINDOW_NS racily-clean window.
+        let file_mtime = try { std.sys.Fs.stat("$proj_dir/kiln.toml")?.modified.ns } catch { _ => { assert false; return } }
 
-        // 1. Racily-clean window (now == file creation time): must hash and NOT persist entries.
-        provide { WallClock(real_now) } {
+        // 1. Racily-clean window (now == earliest file creation time): must hash and NOT persist entries.
+        provide { WallClock(file_mtime) } {
             let c1 = FileCache.load(cache_dir, proj_dir)
             let (f1, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c1)? } catch { _ => { assert false; return } }
             assert c1.hits == 0
@@ -71,7 +73,8 @@ test "file stat cache hits for stable files and re-hashes on rapid, size, mode, 
         // Same-size rapid edit right after hashing: still fresh, must observe new content immediately.
         let _ = try std.sys.write_text(lib, "pub fn a() -> u32 { 2 }\n")
         let expected_v2 = try { kiln.pieces.describe(lib)? } catch { _ => { assert false; return } }
-        provide { WallClock(real_now) } {
+        let lib_v2_mtime = try { std.sys.Fs.stat(lib)?.modified.ns } catch { _ => { assert false; return } }
+        provide { WallClock(file_mtime) } {
             let c2 = FileCache.load(cache_dir, proj_dir)
             let (f2, _) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c2)? } catch { _ => { assert false; return } }
             let got = ""
@@ -80,6 +83,7 @@ test "file stat cache hits for stable files and re-hashes on rapid, size, mode, 
         }
 
         // 2. After > 2 seconds: first run populates cache, second run hits 100% with zero misses.
+        let future = lib_v2_mtime + 10_000_000_000
         provide { WallClock(future) } {
             let c3 = FileCache.load(cache_dir, proj_dir)
             let (f3, wrote3) = try { list_files_cached(project, raw, proj_dir, "$proj_dir/target", "$proj_dir/target", mut c3)? } catch { _ => { assert false; return } }

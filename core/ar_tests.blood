@@ -1,0 +1,145 @@
+namespace kiln.ar
+
+fn wrap_single_member(payload: [u8]) -> Option<Vec<u8>> {
+    let hdr = single_member_header(payload.len())?
+    let pad: u64 = payload.len() & 1
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + payload.len() + pad)
+    out.push_bytes(hdr)
+    out.push_bytes(payload)
+    if pad == 1 { out.push_byte('\n') }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn push_bsd_member(mut out: std.bytes.Bytes, name: str, payload: [u8]) {
+    let name_bytes = std.bytes.of_str(name)
+    let ext_len = name_bytes.len() + 1
+    while (out.len() + 60 + ext_len) % 8 != 0 { ext_len += 1 }
+    let ar_size = ext_len + payload.len()
+    let hdr_name = "#1/$ext_len"
+    out.push_str(hdr_name)
+    for _ in hdr_name.len()..16 { out.push_byte(' ') }
+    out.push_str("0           0     0     100644  ")
+    let sz = "$ar_size"
+    out.push_str(sz)
+    for _ in sz.len()..10 { out.push_byte(' ') }
+    out.push_byte('`')
+    out.push_byte('\n')
+    out.push_bytes(name_bytes)
+    for _ in name_bytes.len()..ext_len { out.push_byte(0) }
+    out.push_bytes(payload)
+    if (ar_size & 1) == 1 { out.push_byte('\n') }
+}
+
+fn macho_obj(tag: u8, extra_len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + extra_len)
+    b.push_byte(0xcf)
+    b.push_byte(0xfa)
+    b.push_byte(0xed)
+    b.push_byte(0xfe)
+    for i in 0..extra_len { b.push_byte(((i + tag.to_u64()) % 251).to_u8()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "parse_rlib_members parses BSD archives, skips metadata/symdef, and canonical single-member wrapping ignores CGU suffix renames" {
+    let obj1 = macho_obj(1, 100)
+    let obj2 = macho_obj(2, 101) // odd length exercises ar padding
+
+    // Build two rlibs with identical object bytes but different rustc CGU suffixes and changed lib.rmeta.
+    let ar_a = std.bytes.Bytes.new()
+    ar_a.push_str("!<arch>\n")
+    push_bsd_member(mut ar_a, "__.SYMDEF", std.bytes.of_str("symdef-v1"))
+    push_bsd_member(mut ar_a, "lib.rmeta", std.bytes.of_str("rmeta-bytes-version-one"))
+    push_bsd_member(mut ar_a, "lib.rmeta-link", macho_obj(9, 12))
+    push_bsd_member(mut ar_a, "nu_command-abc.unit1.0ze20o5.rcgu.o", obj1)
+    push_bsd_member(mut ar_a, "nu_command-abc.unit2.0ze20o5.rcgu.o", obj2)
+
+    let ar_b = std.bytes.Bytes.new()
+    ar_b.push_str("!<arch>\n")
+    push_bsd_member(mut ar_b, "__.SYMDEF SORTED", std.bytes.of_str("symdef-v2-longer"))
+    push_bsd_member(mut ar_b, "lib.rmeta", std.bytes.of_str("rmeta-bytes-version-two-changed"))
+    push_bsd_member(mut ar_b, "lib.rmeta-link", macho_obj(10, 16))
+    push_bsd_member(mut ar_b, "nu_command-abc.unit1.1lmw7um.rcgu.o", obj1)
+    push_bsd_member(mut ar_b, "nu_command-abc.unit2.1lmw7um.rcgu.o", obj2)
+
+    let bytes_a = std.bytes.Bytes.into_vec(move ar_a)
+    let bytes_b = std.bytes.Bytes.into_vec(move ar_b)
+    let mems_a = parse_rlib_members(bytes_a) ?? []
+    let mems_b = parse_rlib_members(bytes_b) ?? []
+    assert mems_a.len() == 2
+    assert mems_b.len() == 2
+    assert mems_a[0].name == "nu_command-abc.unit1.0ze20o5.rcgu.o"
+    assert mems_b[0].name == "nu_command-abc.unit1.1lmw7um.rcgu.o"
+
+    // Canonical wrapping produces byte-identical single-member archives despite renamed CGUs,
+    // and starts the Mach-O payload at offset 72 (8-byte aligned).
+    let w_a0 = wrap_single_member(bytes_a[mems_a[0].offset..mems_a[0].offset + mems_a[0].len]) ?? []
+    let w_b0 = wrap_single_member(bytes_b[mems_b[0].offset..mems_b[0].offset + mems_b[0].len]) ?? []
+    assert w_a0 == w_b0
+    assert w_a0.len() == SINGLE_HEADER_LEN + obj1.len()
+    assert SINGLE_HEADER_LEN % 8 == 0
+    assert w_a0[SINGLE_HEADER_LEN..SINGLE_HEADER_LEN + 4] == [0xcf, 0xfa, 0xed, 0xfe]
+
+    // Odd-length payload gets trailing '\n' padding and parses back cleanly.
+    let w_a1 = wrap_single_member(bytes_a[mems_a[1].offset..mems_a[1].offset + mems_a[1].len]) ?? []
+    assert w_a1.len() == SINGLE_HEADER_LEN + obj2.len() + 1
+    assert w_a1[w_a1.len() - 1] == '\n'
+    let reparsed = parse_rlib_members(w_a1) ?? []
+    assert reparsed.len() == 1
+    assert reparsed[0].name == "m.o"
+    assert reparsed[0].offset == SINGLE_HEADER_LEN
+    assert reparsed[0].len == obj2.len()
+}
+
+test "parse_rlib_members supports GNU archives and rejects non-object or truncated archives" {
+    let obj = macho_obj(5, 20)
+    let gnu = std.bytes.Bytes.new()
+    gnu.push_str("!<arch>\n")
+    // Symbol table `/`
+    gnu.push_str("/               0           0     0     0       4         `\n")
+    gnu.push_bytes([0, 0, 0, 0])
+    // Long name table `//`
+    let strtab = "very_long_crate_name.rcgu.o/\n"
+    gnu.push_str("//              0           0     0     0       29        `\n")
+    gnu.push_str(strtab)
+    gnu.push_byte('\n')
+    // Member referencing `/0`
+    gnu.push_str("/0              0           0     0     100644  24        `\n")
+    gnu.push_bytes(obj)
+    let bytes = std.bytes.Bytes.into_vec(move gnu)
+    let mems = parse_rlib_members(bytes) ?? []
+    assert mems.len() == 1
+    assert mems[0].name == "very_long_crate_name.rcgu.o"
+    assert mems[0].len == 24
+
+    // Non-Mach-O member forces fallback (.None).
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("!<arch>\n")
+    push_bsd_member(mut bad, "weird.bin", std.bytes.of_str("NOT_A_MACHO_OBJECT"))
+    assert parse_rlib_members(std.bytes.Bytes.into_vec(move bad)).is_none()
+
+    // Truncated archive forces fallback (.None).
+    assert parse_rlib_members(bytes[0..bytes.len() - 5]).is_none()
+}
+
+test "add_single_member matches wrap_single_member across single-piece and multi-piece (> 8 MB) members" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-ar-piece-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = kiln.pieces.Store { dir: "${tmp.path()}/pieces" }
+
+        // Multi-piece odd-length payload (> 8 MB) so piece boundaries and final odd-byte pad both run.
+        let big = macho_obj(7, kiln.wire.PIECE + 123)
+        let wrapped = wrap_single_member(big) ?? []
+        assert wrapped.len() == SINGLE_HEADER_LEN + big.len() + 1
+
+        let c = try { add_single_member(store, big)? } catch { _ => { assert false; return } }
+        let .Some(content) = c else { assert false; return }
+        assert content.size == wrapped.len()
+        assert content.pieces.len() == 2
+
+        let rebuilt = "${tmp.path()}/rebuilt.a"
+        let _ = try { kiln.pieces.write_file_mode(store, content.pieces, rebuilt, 420)? } catch { _ => { assert false; return } }
+        let got = try { std.sys.Fs.read(rebuilt)? } catch { _ => { assert false; return } }
+        assert got == wrapped
+    }
+}

@@ -11,8 +11,8 @@ Check that your machine meets these requirements:
 - **Linux (x86-64):** glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39, Arch, or newer) on any x86-64 processor, plus POSIX `sh`. Binaries fail to start on Ubuntu 22.04 (glibc 2.35).
 - **macOS (Apple silicon):** `arm64`, macOS 15 or newer, and Xcode Command Line Tools (`xcode-select --install`) so your Mac can run the final local link with `cc` and its Apple SDK.
 - **Rust and Cargo** installed and on `PATH` (check with `cargo --version`). Any stable Rust release from `1.70.0` onward works. The first build with a release that a worker lacks waits while the worker downloads about 160 MB. Beta, nightly, custom toolchains, and releases before `1.70.0` build locally with your own Cargo. Run `kiln status --verbose` to see which releases each worker already has.
-- **Private network access** (such as Tailscale or another WireGuard overlay using `100.64.0.0/10`) that can reach the kiln server over HTTPS and the Linux workers on their listener port (`4380` by default). Loopback (`127.0.0.1`) on another computer is not reachable over the network.
-- **The server URL** from your team administrator (for example, `https://kiln.example.com`).
+- **HTTPS access to the kiln server.** No VPN or shared private network is required. Your computer connects directly to workers over encrypted UDP when your networks allow it, or relays through the server end-to-end encrypted (the server cannot read your code or binaries). If your team uses a private network instead (such as Tailscale or another WireGuard overlay in `100.64.0.0/10`), your machine must be on that network and able to reach the server over HTTPS and the Linux workers on their listener port (`4380` by default). Loopback (`127.0.0.1`) on another computer is not reachable over the network.
+- **The team address** from your team administrator (for example, `https://kiln.example.com#<team-key>`), or a plain server URL (`https://kiln.example.com`) if your team uses a private network only.
 
 > The macOS release archive is a client only. Workers run on x86-64 Linux.
 
@@ -51,9 +51,11 @@ git clone https://github.com/SolenesInc/kiln.git ~/kiln
 cd ~/kiln
 blood pkg fetch
 blood build -o bin/kiln
+cargo build --release --manifest-path net/Cargo.toml --locked
+install -m 0755 net/target/release/kiln-net bin/kiln-net
 ```
 
-If you build from source, use `$HOME/kiln/bin` instead of `$HOME/.local/share/kiln/bin` in step 2.
+If you build from source, use `$HOME/kiln/bin` instead of `$HOME/.local/share/kiln/bin` in step 2. You can skip the `cargo build` and `install` lines if your team uses a private network only.
 
 ## 2. Put kiln's `bin` folder first in `PATH`
 
@@ -90,13 +92,13 @@ kiln --version
 
 ## 3. Join the build server
 
-Choose a short name for your computer using ASCII letters, digits, dots, dashes, or underscores (do not start with a dot), and run `kiln join client`:
+Choose a short name for your computer using ASCII letters, digits, dots, dashes, or underscores (do not start with a dot), and run `kiln join client` with the team address from your administrator. Put the team address in quotes so your shell does not treat `#` as a comment:
 
 ```sh
-KILN_SERVER=https://kiln.example.com kiln join client --name my-laptop
+kiln join client 'https://kiln.example.com#<team-key>' --name my-laptop
 ```
 
-`kiln` creates a private key in `~/.kiln/key` (readable only by your user), saves the server URL in `~/.kiln/server`, and prints an approval line:
+`kiln` creates your private access key in `~/.kiln/key` and network key in `~/.kiln/net.key` (both readable only by your user), saves the plain server URL in `~/.kiln/server` and the public team key in `~/.kiln/team` (the `#<team-key>` part is never sent to the server), and prints an approval line:
 
 ```text
 Client access requested for my-laptop.
@@ -106,8 +108,10 @@ Send this command to your administrator (they should verify the code with you be
 Pending requests expire after 24 hours. Run this command again to check approval status.
 ```
 
-Send `<CODE>` to your administrator over a channel where they can confirm it came from you. Once they run `kiln approve <CODE>`, your machine is ready and you do not need to set `KILN_SERVER` again.
+Send `<CODE>` (a 16-character code such as `K7QF-M2XD-9RTA-B4NW`) to your administrator over a channel where they can confirm it came from you. Once they run `kiln approve <CODE>` on the computer that holds the team key, your machine is ready and you do not need to pass the team address again.
 
+- **Private network only:** if your administrator gave you a plain server URL without `#<team-key>`, pass that URL instead (`kiln join client https://kiln.example.com --name my-laptop`).
+- **Upgrading an existing client:** if you joined earlier with a plain server URL and your team switches to a team address, run `kiln join client 'https://kiln.example.com#<team-key>' --name my-laptop` and ask your administrator to approve the new code.
 - To store keys and caches outside `~/.kiln`, set `KILN_HOME`.
 - If this Linux computer also runs a kiln worker, give the client and worker separate `KILN_HOME` folders.
 
@@ -125,13 +129,13 @@ Send `<CODE>` to your administrator over a channel where they can confirm it cam
    No builds in progress. Nothing queued.
    1 worker ready for builds.
 
-   Workers  Active builds  Cached builds
-   forge    0 of 4         12
+   Workers  Active builds  Cached builds  Path
+   forge    0 of 4         12             tunnel
 
    Run kiln status --verbose for client access and worker details.
    ```
 
-   Run `kiln status --verbose` to see your computer listed under `Access` as `client (approved)`.
+   Run `kiln status --verbose` to see your computer listed under `Access` as `client (approved)`. After a build, run `kiln log` to see whether it ran `direct`, `relayed`, or `private`.
 
 2. In a Rust repository that has a `kiln.toml`, run a normal Cargo command:
 
@@ -145,7 +149,7 @@ Send `<CODE>` to your administrator over a channel where they can confirm it cam
            Kiln Building on <worker-name>
    ```
 
-   If that worker does not have your Rust release yet, kiln also prints `Kiln <worker-name> is downloading Rust <version> (once for each worker)` before Cargo starts.
+   If kiln picks your own computer for a tiny test project, run `KILN=remote cargo check` to send it to a worker. If that worker does not have your Rust release yet, kiln also prints `Kiln <worker-name> is downloading Rust <version> (once for each worker)` before Cargo starts.
 
 3. Run the same command again without editing any files:
 

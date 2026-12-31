@@ -4,20 +4,22 @@ const HELP_ROOT: str = "kiln lets a team share Rust builds.
 Keep using cargo in projects with a kiln.toml file.
 
 Connect
-  join client [--name NAME]     Request access for this computer
-  status [--verbose]            Check workers and the build queue
-  log [--verbose | --json]      See where recent builds ran
+  join client|reader [SERVER] [--name NAME]  Request client or reader access
+  status [--verbose]                         Check workers and the build queue
+  log [--verbose | --json]                   See where recent builds ran
 
 Manage
-  approve CODE                  Grant the requested role
-  revoke NAME                   Remove all access for this name
-  warm                          Keep selected builds cached
-  server                        Run the build server
-  worker join SERVER            Build for other computers on Linux
+  team                                       Create or show the team address
+  approve CODE                               Grant the requested role
+  revoke NAME                                Remove all access for this name
+  warm                                       Keep selected builds cached
+  server                                     Run the build server
+  ci-proxy                                   Serve finished Linux builds to CI jobs
+  worker join SERVER                         Build for other computers on Linux
 
 Maintain
-  --version                     Show the installed version
-  update                        Update kiln and its Cargo wrapper
+  --version                           Show the installed version
+  update                              Update kiln and its Cargo wrapper
 
 Run kiln <command> --help for options and examples.
 "
@@ -32,7 +34,7 @@ Options:
                   warm builds and retained build folders
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server after join)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server after join)
   KILN_HOME         Folder for this computer's key and caches (default: ~/.kiln)
   KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
 
@@ -51,7 +53,7 @@ Options:
   --json          Print the server's raw log JSON (oldest first)
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server after join)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server after join)
   KILN_HOME         Folder for this computer's key and caches (default: ~/.kiln)
   KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
 
@@ -61,31 +63,59 @@ Examples:
   kiln log --json
 "
 
-const HELP_JOIN: str = "Request client access for this computer.
+const HELP_JOIN: str = "Request client or read-only reader access for this computer.
 
 Usage:
-  kiln join client [--name NAME]
+  kiln join client [SERVER] [--name NAME]
+  kiln join reader [SERVER] [--name NAME]
+
+Arguments:
+  SERVER          Server URL or team address (https://server#<team-key> for client);
+                  optional when KILN_SERVER or KILN_HOME/server is set
 
 Options:
-  --name NAME     Name for this computer (default: host name)
+  --name NAME     Name for this computer or service (default: host name)
 
 How access works:
-  First run creates a private key in KILN_HOME/key, saves KILN_SERVER, and
-  prints a short approval code. Share that code with an administrator so they
-  can verify it with you and run kiln approve CODE.
+  First run creates a private key in KILN_HOME/key, saves the server URL, and
+  prints an approval code. Clients may pass a team address (including via
+  KILN_SERVER) to keep the public team key locally in KILN_HOME/team and create
+  a network key in KILN_HOME/net.key for encrypted tunnels. Readers only look up
+  finished builds via POST /v1/find (used by kiln ci-proxy) and connect over
+  the server's private URL without team keys.
 
-  Pending requests expire after 24 hours. Run this command again to check
-  whether your request has been approved, or to request a new code after
-  revocation. A client and a worker on the same computer need separate
-  KILN_HOME folders.
+  Share the printed code with an administrator so they can verify it with you
+  and run kiln approve CODE. Pending requests expire after 24 hours. Run this
+  command again to check whether your request has been approved, or to request
+  a new code after revocation. Each role on the same computer needs its own
+  KILN_HOME folder.
 
 Environment:
-  KILN_SERVER       Server URL (required on first join)
-  KILN_HOME         Folder for this computer's key (default: ~/.kiln)
+  KILN_SERVER       Server URL or team address (used when SERVER is omitted)
+  KILN_HOME         Folder for this computer's keys (default: ~/.kiln)
 
 Examples:
+  kiln join client 'https://kiln.example.com#<team-key>' --name laptop
+  kiln join reader https://kiln.example.com --name ci-proxy
   KILN_SERVER=https://kiln.example.com kiln join client --name laptop
-  kiln join client --name laptop
+"
+
+const HELP_TEAM: str = "Create the team key once and print the team address for joining machines.
+
+Usage:
+  kiln team
+
+Creates an Ed25519 team key in KILN_HOME/team.key (mode 0600) using the
+kiln-net helper, or reuses the existing key without replacing it, and prints
+the team address (<server>#<public-team-key>). Keep a safe copy of team.key:
+kiln approve uses it to sign passes for joining machines.
+
+Environment:
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
+  KILN_HOME         Folder for team.key (default: ~/.kiln)
+
+Examples:
+  KILN_SERVER=https://kiln.example.com kiln team
 "
 
 const HELP_APPROVE: str = "Grant access for a pending join request.
@@ -93,16 +123,24 @@ const HELP_APPROVE: str = "Grant access for a pending join request.
 Usage:
   kiln approve CODE
 
-Verify CODE directly with the requester before running this command.
-Approving a request grants only the role that machine asked for (client or
-worker) and replaces any older approved key for the same name and role.
+Verify CODE directly with the requester before running this command. When a
+machine joined with a team address, kiln fetches its role, name and network key
+from the server, recomputes CODE to detect tampering, and signs a team pass
+with KILN_HOME/team.key before approving (refusing if team.key or kiln-net is
+missing). A machine that joined without a team address is approved for the
+private path only.
+
+Approving a request grants only the role that machine asked for (client,
+worker, or reader) and replaces any older approved key for the same name and role.
 Pending codes expire after 24 hours.
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
+  KILN_HOME         Folder holding team.key when signing passes (default: ~/.kiln)
   KILN_ADMIN_TOKEN  Server admin token (required)
 
 Examples:
+  kiln approve K7QF-M2XD-9RTA-B4NW
   kiln approve 84ef67ca
 "
 
@@ -112,13 +150,13 @@ Usage:
   kiln revoke NAME
 
 Warning:
-  Revoking NAME removes EVERY approved role (both client and worker) and every
-  pending request under that name, along with any worker build folders and
-  cached results indexed for it. To reconnect, the computer must join again
-  and be approved with a new code.
+  Revoking NAME removes EVERY approved role (client, worker, and reader) and
+  every pending request under that name, along with any active reader tickets,
+  worker build folders, and cached results indexed for it. To reconnect, the
+  computer must join again and be approved with a new code.
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
   KILN_ADMIN_TOKEN  Server admin token (required)
 
 Examples:
@@ -149,7 +187,7 @@ Options:
                   commit hashes and configured environment variable names
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
   KILN_HOME         Folder for this computer's key (default: ~/.kiln)
   KILN_ADMIN_TOKEN  Admin token (optional when this computer is already approved)
 
@@ -175,7 +213,7 @@ Options:
   --env K=V         Extra environment variable for the build (repeatable)
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
   KILN_ADMIN_TOKEN  Server admin token (required)
 
 Examples:
@@ -189,7 +227,7 @@ Usage:
   kiln warm remove ID
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
   KILN_ADMIN_TOKEN  Server admin token (required)
 
 Examples:
@@ -205,7 +243,7 @@ Workers check each configured Git ref for new commits on their next heartbeat
 and retry any warm builds that previously failed.
 
 Environment:
-  KILN_SERVER       Server URL (or saved in KILN_HOME/server)
+  KILN_SERVER       Server URL or team address (or saved in KILN_HOME/server)
   KILN_ADMIN_TOKEN  Server admin token (required)
 
 Examples:
@@ -219,9 +257,11 @@ Usage:
 
 Options:
   --config FILE     TOML file with [[warm]] entries to sync at startup
-  --folder DIR      Directory for kiln.sqlite (default: /data)
+  --folder DIR      Directory for kiln.sqlite and relay keys (default: /data)
   --port PORT       TCP port to listen on (default: PORT env var or 8080)
   --local yes|no    Listen on 127.0.0.1 only when 'yes' (default: no)
+  --relay on|off    Run kiln-net relay on --port (default: on when kiln-net is installed)
+  --udp-port PORT   UDP port for address discovery so direct tunnels can traverse NATs
 
 Environment:
   KILN_ADMIN_TOKEN  Admin secret, at least 32 characters (required)
@@ -229,6 +269,38 @@ Environment:
 
 Examples:
   KILN_ADMIN_TOKEN=\"$(openssl rand -hex 32)\" kiln server --folder ./data
+"
+
+const HELP_CI_PROXY: str = "Run the stateless CI read-only proxy that serves finished Linux builds.
+
+Usage:
+  kiln ci-proxy [options]
+
+Verifies GitHub Actions OIDC RS256 tokens in memory against the issuer's JWKS
+before calling the private kiln server with a reader key. Serves only finished
+x86_64-unknown-linux-gnu builds and only the pieces named by each requested
+result. Never starts builds, opens a database, or writes to disk.
+
+Options:
+  --listen ADDR:PORT    Bind address and port (default: 0.0.0.0:PORT or 0.0.0.0:8080)
+  --server URL          Private kiln server URL (or KILN_SERVER)
+  --audience URL        Expected JWT aud claim, this proxy's own URL (or KILN_CI_PROXY_AUDIENCE)
+  --github-repo-id ID   Allowed numeric GitHub repository_id, repeatable
+                        (or comma-separated KILN_CI_PROXY_GITHUB_REPO_IDS)
+  --reader-key-file F   Read the 64-hex reader bearer key from file F
+                        (or KILN_READER_KEY / KILN_READER_KEY_FILE / KILN_HOME/key)
+  --worker-url N=URL    Optional per-worker URL override for proxied networks, repeatable
+                        (or comma-separated KILN_CI_PROXY_WORKER_URLS)
+  --jwks-url URL        OIDC JWKS endpoint (default: GitHub Actions JWKS, or KILN_CI_PROXY_JWKS_URL)
+  --issuer URL          Expected JWT iss claim (default: GitHub Actions issuer, or KILN_CI_PROXY_ISSUER)
+  --max-conns N         Maximum concurrent open connections (default: 64)
+
+Examples:
+  KILN_READER_KEY=\"$(cat /etc/kiln/reader.key)\" kiln ci-proxy \\
+    --listen 0.0.0.0:8080 \\
+    --server http://kiln-server.internal:8080 \\
+    --audience https://ci-cache.example.com \\
+    --github-repo-id 123456789
 "
 
 const HELP_WORKER: str = "Run a Linux build worker for kiln.
@@ -246,11 +318,14 @@ Usage:
 
 Prepares the build image if needed, requests worker access and prints a code
 for an administrator to verify and approve, then serves builds until stopped.
+SERVER may be a plain server URL or a team address (https://server#<team-key>);
+the part after '#' is kept locally in KILN_HOME/team and never sent or logged.
 Later runs reuse the saved key in KILN_HOME without a new approval.
 
 Options:
   --name NAME         Worker name (default: host name)
-  --listen ADDR:PORT  Tailnet or loopback address to bind (default: tailnet:4380)
+  --listen ADDR:PORT  Tailnet or loopback address to bind (default: tailnet:4380,
+                      or loopback only when joining with a team address without a tailnet)
   --jobs N            Parallel compiler jobs per build (default: CPU cores)
   --places N          Concurrent remote/warm build slots (default: cores / 4)
   --least-cores N     Free cores required to accept remote/warm builds (default: cores / 6)
@@ -329,6 +404,7 @@ pub fn render_help(topic: HelpTopic) -> str {
         .Status => HELP_STATUS.clone()
         .Log => HELP_LOG.clone()
         .Join => HELP_JOIN.clone()
+        .Team => HELP_TEAM.clone()
         .Approve => HELP_APPROVE.clone()
         .Revoke => HELP_REVOKE.clone()
         .Warm => HELP_WARM.clone()
@@ -337,6 +413,7 @@ pub fn render_help(topic: HelpTopic) -> str {
         .WarmRemove => HELP_WARM_REMOVE.clone()
         .WarmPoll => HELP_WARM_POLL.clone()
         .Server => HELP_SERVER.clone()
+        .CiProxy => HELP_CI_PROXY.clone()
         .Worker => HELP_WORKER.clone()
         .WorkerJoin => HELP_WORKER_JOIN.clone()
         .Version => HELP_VERSION.clone()

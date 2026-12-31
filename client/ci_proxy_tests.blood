@@ -1,0 +1,22 @@
+namespace kiln.client
+
+test "normalize_ci_proxy_url strips whitespace and trailing slashes" {
+    assert normalize_ci_proxy_url("  https://ci.example.com/// ") == "https://ci.example.com"
+    assert normalize_ci_proxy_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
+    assert normalize_ci_proxy_url("") == ""
+}
+
+test "build_oidc_request_url appends percent-encoded audience cleanly" {
+    assert build_oidc_request_url("https://oidc.example.test/token", "https://ci.example.com")
+        == "https://oidc.example.test/token?audience=https%3A%2F%2Fci.example.com"
+    assert build_oidc_request_url("https://oidc.example.test/token?api-version=2.0", "https://ci.example.com")
+        == "https://oidc.example.test/token?api-version=2.0&audience=https%3A%2F%2Fci.example.com"
+}
+
+test "parse_ci_wait_ms uses default 60s and clamps valid overrides" {
+    assert parse_ci_wait_ms("") == 60_000
+    assert parse_ci_wait_ms("bad") == 60_000
+    assert parse_ci_wait_ms("0") == 0
+    assert parse_ci_wait_ms("15") == 15_000
+    assert parse_ci_wait_ms("9999") == 300_000
+}

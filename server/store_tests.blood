@@ -457,11 +457,11 @@ test "beat returns same-image answering peers and check_peer authorizes approved
         let w2_key = "2222222222222222222222222222222222222222222222222222222222222222"
         let cli_key = "3333333333333333333333333333333333333333333333333333333333333333"
         let j1 = join(mut db, kiln.wire.sum(std.bytes.of_str(w1_key)), kiln.wire.Join { name: "w1", role: "worker" }, "code1", 900_000)?
-        let _ = approve(mut db, j1.code)?
+        let _ = approve(mut db, j1.code, "", 900_000)?
         let j2 = join(mut db, kiln.wire.sum(std.bytes.of_str(w2_key)), kiln.wire.Join { name: "w2", role: "worker" }, "code2", 900_000)?
-        let _ = approve(mut db, j2.code)?
+        let _ = approve(mut db, j2.code, "", 900_000)?
         let jc = join(mut db, kiln.wire.sum(std.bytes.of_str(cli_key)), kiln.wire.Join { name: "cli", role: "client" }, "code3", 900_000)?
-        let _ = approve(mut db, jc.code)?
+        let _ = approve(mut db, jc.code, "", 900_000)?
 
         // Approved worker key passes check_peer; client key and unknown key are refused.
         check_peer(mut db, w1_key)?
@@ -744,5 +744,298 @@ test "beat preserves rust_from and rust_failed (F9) and compiled crates are trac
         leave(mut db, c, t95_b.ask.to_i64(), 1_201_210)?
         let runs_diff = log(mut db, 1_201_220)?.runs
         assert runs_diff[runs_diff.len() - 1].machines[0].compiling > 0.0
+    }
+}
+
+test "machines upgrades in place with net and pass, supports fingerprint joins and passes, and keeps legacy joins working" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-team-store-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/kiln.sqlite"
+
+        // Simulate a pre-upgrade kiln.sqlite whose `machines` table lacks `net` and `pass`.
+        let legacy_secret = kiln.wire.sum(std.bytes.of_str("legacy-secret"))
+        {
+            let old_db = bsqlite.Database.open_writer_trusted(db_path, tmp.path())?
+            defer old_db.close()
+            let _ = old_db.exec("PRAGMA user_version = 6")?
+            let _ = old_db.exec("CREATE TABLE machines(secret TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, zone TEXT NOT NULL, code TEXT NOT NULL, asked_at INTEGER NOT NULL)")?
+            let _ = old_db.exec_params(
+                "INSERT INTO machines(secret, name, role, zone, code, asked_at) VALUES(?1, 'oldbox', 'client', 'own', '', 1000)"
+                [t(legacy_secret)]
+            )?
+        }
+
+        // open_store upgrades `machines` in place and preserves existing approved rows.
+        let db = open_store(db_path, tmp.path(), 2_000_000)?
+        defer db.close()
+        let preserved = find_machine(mut db, legacy_secret)?
+        assert preserved is .Some(m) && m.name == "oldbox" && m.role == "client"
+        let leg_cols = db.query_params("SELECT net, pass FROM machines WHERE secret = ?1", [t(legacy_secret)])?
+        assert text_at(leg_cols, 0, 0) == "" && text_at(leg_cols, 0, 1) == ""
+
+        // Joining with a network key uses the 80-bit fingerprint as code and exposes it via joining().
+        let net_w = std.text.repeat("a", 64)
+        let pass_w = std.text.repeat("b", 128)
+        let w_sec = kiln.wire.sum(std.bytes.of_str("worker-secret"))
+        let jw = join(mut db, w_sec, kiln.wire.Join { name: "box", role: "worker", net: net_w.clone() }, "ignored0", 2_001_000)?
+        let want_code = kiln.team.fingerprint("worker", "box", net_w)?
+        assert !jw.approved && jw.net && jw.code == want_code
+        assert joining(mut db, want_code, 2_001_100)? == kiln.wire.Joining { role: "worker", name: "box", net: net_w.clone() }
+
+        // Missing or invalid pass for a row with net is rejected; valid pass is stored atomically on approval.
+        let bad_pass: Option<kiln.wire.Named> = try approve(mut db, want_code, "not-a-valid-pass", 2_001_200)
+        assert bad_pass is .None
+        let missing_pass: Option<kiln.wire.Named> = try approve(mut db, want_code, "", 2_001_250)
+        assert missing_pass is .None
+        let approved = approve(mut db, want_code, pass_w.clone(), 2_001_300)?
+        assert approved.name == "box"
+        let stored = db.query_params("SELECT code, net, pass FROM machines WHERE secret = ?1", [t(w_sec)])?
+        assert text_at(stored, 0, 0) == "" && text_at(stored, 0, 1) == net_w && text_at(stored, 0, 2) == pass_w
+
+        // Restarting the worker with the same network key stays approved.
+        let restart = join(mut db, w_sec, kiln.wire.Join { name: "box", role: "worker", net: net_w.clone() }, "ignored1", 2_002_000)?
+        assert restart.approved && restart.net && restart.code == ""
+
+        // Legacy join without a network key keeps its short code and refuses a non-empty pass.
+        let c_sec = kiln.wire.sum(std.bytes.of_str("plain-client"))
+        let jc = join(mut db, c_sec, kiln.wire.Join { name: "plain", role: "client" }, "84ef67ca", 2_002_100)?
+        assert !jc.approved && jc.net && jc.code == "84ef67ca"
+        assert joining(mut db, "84ef67ca", 2_002_200)? == kiln.wire.Joining { role: "client", name: "plain", net: "" }
+        let pass_no_net: Option<kiln.wire.Named> = try approve(mut db, "84ef67ca", pass_w.clone(), 2_002_300)
+        assert pass_no_net is .None
+        assert approve(mut db, "84ef67ca", "", 2_002_400)?.name == "plain"
+
+        // An existing machine approved without a network key can re-join with one to get a pass.
+        let net_c = std.text.repeat("c", 64)
+        let pass_c = std.text.repeat("d", 128)
+        let upgrade = join(mut db, c_sec, kiln.wire.Join { name: "plain", role: "client", net: net_c.clone() }, "ignored2", 2_003_000)?
+        assert !upgrade.approved && upgrade.code == kiln.team.fingerprint("client", "plain", net_c)?
+        assert approve(mut db, upgrade.code, pass_c.clone(), 2_003_100)?.name == "plain"
+        let up_row = db.query_params("SELECT net, pass FROM machines WHERE secret = ?1", [t(c_sec)])?
+        assert text_at(up_row, 0, 0) == net_c && text_at(up_row, 0, 1) == pass_c
+
+        // Revoke removes the row including net and pass.
+        let _ = revoke(mut db, "box", 2_004_000)?
+        assert db.query_params("SELECT 1 FROM machines WHERE secret = ?1", [t(w_sec)])?.is_empty()
+    }
+}
+
+test "tunnel-only workers are refused for non-tunnel clients, offered with net/pass to tunnel clients, and status records unreached reasons" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tunnel-store-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 3_000_000)?
+        defer db.close()
+
+        let w_net = std.text.repeat("a", 64)
+        let w_pass = std.text.repeat("b", 128)
+        let w_sec = kiln.wire.sum(std.bytes.of_str("den-secret"))
+        let jw = join(mut db, w_sec, kiln.wire.Join { name: "den", role: "worker", net: w_net.clone() }, "ignored", 3_000_000)?
+        let _ = approve(mut db, jw.code, w_pass.clone(), 3_000_000)?
+
+        let w = Machine { name: "den", role: "worker", zone: "own", net: w_net.clone(), pass: w_pass.clone() }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        // Tunnel-only worker (url == "", tunnel == true) with a cached result for "cached-k".
+        let cached_key = kiln.wire.sum(std.bytes.of_str("cached-k"))
+        let b = test_beat(2, "", "", [], [], [])
+        b.url = ""
+        b.tunnel = true
+        b.results = .Some([kiln.wire.Address { zone: "own", image: b.image.clone(), key: cached_key }])
+        let _ = beat(mut db, w, b, 3_000_100)?
+
+        // Client with tunnels == false is NEVER offered den — neither for a new build nor for a held result!
+        let plain_ask = test_ask("new-k", "/wt", "user")
+        plain_ask.tunnels = false
+        let t_plain = ask(mut db, c, plain_ask, "tk-plain", 3_000_200)?
+        assert t_plain.state == "none" && t_plain.why.contains("den requires a tunnel")
+
+        let plain_held = test_ask("cached-k", "/wt", "user")
+        plain_held.tunnels = false
+        let t_plain_held = ask(mut db, c, plain_held, "tk-ph", 3_000_300)?
+        assert t_plain_held.state == "none" && t_plain_held.why.contains("den requires a tunnel")
+
+        // Client with tunnels == true gets den with Turn.net and Turn.pass populated for both held and yours!
+        let tun_held = test_ask("cached-k", "/wt", "user")
+        tun_held.tunnels = true
+        let t_held = ask(mut db, c, tun_held, "tk-th", 3_000_400)?
+        assert t_held.state == "held" && t_held.worker == "den" && t_held.url == "" && t_held.net == w_net && t_held.pass == w_pass
+        // Reporting done on the held build stores Took.path in runs so `kiln log` displays cached paths.
+        done(mut db, c, t_held.ask.to_i64(), kiln.wire.Took { fetching_ms: 100, fetched_bytes: 2_000_000, path: "direct" }, 3_000_500)?
+        let runs = log(mut db, 3_000_600)?.runs
+        assert !runs.is_empty()
+        let last_run = runs[runs.len() - 1]
+        assert last_run.took is .Some(k) && k.path == "direct"
+
+        // Reporting Lost{reached: false, why} records the reason in `unreached` and exposes it in `status`.
+        let tun_new = test_ask("new-k2", "/wt2", "user")
+        tun_new.tunnels = true
+        let t_new = ask(mut db, c, tun_new, "tk-tn", 3_000_700)?
+        assert t_new.state == "yours" && t_new.net == w_net && t_new.pass == w_pass
+        let after_lost = lose(mut db, c, t_new.ask.to_i64(), kiln.wire.Lost { worker: "den", reached: false, attempt: t_new.attempt, why: "the pass does not match this team" }, 3_000_800)?
+        assert after_lost.state == "none"
+        let st = status(mut db, 3_060_800)?
+        assert st.unreached.len() == 1
+        assert st.unreached[0].machine == "laptop" && st.unreached[0].worker == "den"
+        assert st.unreached[0].why == "the pass does not match this team"
+        assert st.unreached[0].retry_seconds == 240
+    }
+}
+
+test "tunnel speed estimate starts at 8 MB/s and replaces learned speed when path kind changes" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-d8-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 4_000_000)?
+        defer db.close()
+
+        let w = Machine { name: "den", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        // Tunnel-only worker (url == "", tunnel == true): first build with 16 MB source estimates 2.0 s sending (8 MB/s).
+        let b = test_beat(2, "", "", [], [], [])
+        b.url = ""
+        b.tunnel = true
+        let _ = beat(mut db, w, b, 4_000_000)?
+
+        let a1 = test_ask("d8-1", "/wt-d8", "user")
+        a1.tunnels = true
+        a1.size = 16_000_000
+        a1.crates = [kiln.wire.Crate { name: "app", id: "id1", size: 16_000_000, files: "f1" }]
+        let t1 = ask(mut db, c, a1, "tk-d8-1", 4_000_100)?
+        assert t1.state == "yours"
+        let r1 = log(mut db, 4_000_100)?.runs
+        let send1 = r1[r1.len() - 1].machines[0].sending
+        assert send1 > 1.9 && send1 < 2.1
+
+        // Finish over "private" at 100 MB/s (10_000_000 bytes in 100 ms = 100_000 bytes/ms).
+        done(mut db, c, t1.ask.to_i64(), kiln.wire.Took { sending_ms: 100, sent_bytes: 10_000_000, fetching_ms: 100, fetched_bytes: 10_000_000, path: "private" }, 4_000_200)?
+        let g1 = grant(mut db, w, "tk-d8-1")?
+        let _ = beat(mut db, w, test_beat(2, "", "", [], [kiln.wire.Ended { build: g1.build, kept: true, ms: 500 }], []), 4_000_250)?
+
+        // Next build finishes over "relayed" at 5 MB/s (10_000_000 bytes in 2000 ms = 5_000 bytes/ms).
+        // Because the path kind changed ("private" -> "relayed"), the 5 MB/s MUST REPLACE 100 MB/s instead of blending (0.7*100 + 0.3*5 = 71.5 MB/s).
+        let a2 = test_ask("d8-2", "/wt-d8", "user")
+        a2.tunnels = true
+        a2.size = 10_000_000
+        a2.crates = [kiln.wire.Crate { name: "app", id: "id2", size: 10_000_000, files: "f2" }]
+        let t2 = ask(mut db, c, a2, "tk-d8-2", 4_000_300)?
+        done(mut db, c, t2.ask.to_i64(), kiln.wire.Took { sending_ms: 2000, sent_bytes: 10_000_000, fetching_ms: 2000, fetched_bytes: 10_000_000, path: "relayed" }, 4_000_400)?
+        let g2 = grant(mut db, w, "tk-d8-2")?
+        let _ = beat(mut db, w, test_beat(2, "", "", [], [kiln.wire.Ended { build: g2.build, kept: true, ms: 500 }], []), 4_000_450)?
+
+        let send_after = learned(mut db, "send/laptop/den")? ?? 0.0
+        assert send_after > 4900.0 && send_after < 5100.0
+        let fetch_after = learned(mut db, "fetch/laptop/den")? ?? 0.0
+        assert fetch_after > 4900.0 && fetch_after < 5100.0
+    }
+}
+
+test "reader role joins, finds held/building/none without mutating server state, and issues may_build=false tickets" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-reader-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 5_000_000)?
+        defer db.close()
+
+        // Reader joins with plain request (network key is refused for readers).
+        let reader_secret = kiln.wire.sum(std.bytes.of_str("reader-bearer-secret"))
+        let bad_net: Option<kiln.wire.Joined> = try join(
+            mut db
+            reader_secret
+            kiln.wire.Join { name: "ci-proxy", role: "reader", net: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+            "11112222"
+            5_000_000
+        )
+        assert bad_net.is_none()
+
+        let j = join(mut db, reader_secret, kiln.wire.Join { name: "ci-proxy", role: "reader" }, "abcd1234", 5_000_010)?
+        assert !j.approved && j.code == "abcd1234"
+        let named = approve(mut db, "abcd1234", "", 5_000_020)?
+        assert named.name == "ci-proxy"
+        let .Some(r) = find_machine(mut db, reader_secret)? else { assert false; return }
+        assert r.role == "reader" && r.name == "ci-proxy" && r.zone == "own"
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let _ = beat(mut db, w, test_beat(2, "", "", [], [], []), 5_000_030)?
+
+        // Start one warm/user build so queue, homes, priorities, and learned times are populated.
+        let a_in_flight = test_ask("in-flight-key", "/wt1", "github")
+        let t_in_flight = ask(mut db, c, a_in_flight, "tk-live", 5_000_040)?
+        assert t_in_flight.state == "yours"
+        let g_live = grant(mut db, w, "tk-live", 5_000_045)?
+        assert g_live.may_build
+        let _ = beat(mut db, w, test_beat(2, "", "", [g_live.build], [], []), 5_000_050)?
+
+        // Snapshot counts and priority before 100 unknown find() calls.
+        let builds_before = int_at(db.query("SELECT count(*) FROM builds")?, 0, 0)
+        let asks_before = int_at(db.query("SELECT count(*) FROM asks")?, 0, 0)
+        let homes_before = int_at(db.query("SELECT count(*) FROM homes")?, 0, 0)
+        let runs_before = int_at(db.query("SELECT count(*) FROM runs")?, 0, 0)
+        let learned_before = int_at(db.query("SELECT count(*) FROM learned")?, 0, 0)
+        let prio_before = int_at(db.query_params("SELECT priority FROM builds WHERE id = ?1", [n(g_live.build.to_i64())])?, 0, 0)
+
+        for i in 0..100 {
+            let miss = find(
+                mut db
+                r
+                kiln.wire.Find { image: "ubuntu-24.04", key: kiln.wire.sum(std.bytes.of_str("unknown-$i")), target: "x86_64-unknown-linux-gnu" }
+                "tk-miss-$i"
+                5_000_100 + i.to_i64()
+            )?
+            assert miss.state == "none" && miss.ticket.is_empty()
+        }
+
+        // In-flight build answers `building` without elevating priority or inserting rows.
+        let bldg = find(
+            mut db
+            r
+            kiln.wire.Find { image: "ubuntu-24.04", key: a_in_flight.key.clone(), target: "x86_64-unknown-linux-gnu" }
+            "tk-bldg"
+            5_000_300
+        )?
+        assert bldg.state == "building" && bldg.worker == "box" && bldg.ticket.is_empty()
+        // Same key with wrong target answers `none`.
+        let wrong_tgt = find(
+            mut db
+            r
+            kiln.wire.Find { image: "ubuntu-24.04", key: a_in_flight.key.clone(), target: "aarch64-apple-darwin" }
+            "tk-wrong"
+            5_000_310
+        )?
+        assert wrong_tgt.state == "none"
+
+        assert int_at(db.query("SELECT count(*) FROM builds")?, 0, 0) == builds_before
+        assert int_at(db.query("SELECT count(*) FROM asks")?, 0, 0) == asks_before
+        assert int_at(db.query("SELECT count(*) FROM homes")?, 0, 0) == homes_before
+        assert int_at(db.query("SELECT count(*) FROM runs")?, 0, 0) == runs_before
+        assert int_at(db.query("SELECT count(*) FROM learned")?, 0, 0) == learned_before
+        assert int_at(db.query_params("SELECT priority FROM builds WHERE id = ?1", [n(g_live.build.to_i64())])?, 0, 0) == prio_before
+
+        // Finish build -> find() answers `held` with ticket -> grant() returns may_build=false!
+        let _ = beat(mut db, w, test_beat(2, "", "", [], [kiln.wire.Ended { build: g_live.build, kept: true, ms: 400 }], []), 5_000_400)?
+        let held = find(
+            mut db
+            r
+            kiln.wire.Find { image: "ubuntu-24.04", key: a_in_flight.key.clone(), target: "x86_64-unknown-linux-gnu" }
+            "reader-ticket-secret-1"
+            5_000_500
+        )?
+        assert held.state == "held" && held.worker == "box" && held.url == "http://127.0.0.1:4380" && held.ticket == "reader-ticket-secret-1"
+        let g_read = grant(mut db, w, "reader-ticket-secret-1", 5_000_600)?
+        assert !g_read.may_build && g_read.address.key == a_in_flight.key && g_read.address.zone == "own"
+
+        // Expired reader ticket is refused by grant().
+        let exp_grant: Option<kiln.wire.Grant> = try grant(mut db, w, "reader-ticket-secret-1", 5_000_500 + READER_TICKET_MS + 1)
+        assert exp_grant.is_none()
+
+        // Revoking the reader immediately invalidates its active reader tickets.
+        let _ = find(mut db, r, kiln.wire.Find { image: "ubuntu-24.04", key: a_in_flight.key.clone(), target: "x86_64-unknown-linux-gnu" }, "reader-ticket-secret-2", 5_000_700)?
+        let _ = revoke(mut db, "ci-proxy", 5_000_800)?
+        assert find_machine(mut db, reader_secret)?.is_none()
+        let rev_grant: Option<kiln.wire.Grant> = try grant(mut db, w, "reader-ticket-secret-2", 5_000_850)
+        assert rev_grant.is_none()
     }
 }

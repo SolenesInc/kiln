@@ -155,6 +155,11 @@ out = None; inputs = []; sects = []; i = 1
 while i < len(sys.argv):
     a = sys.argv[i]
     if a == "-o" and i + 1 < len(sys.argv): out = sys.argv[i + 1]; i += 2; continue
+    if a == "-Xlinker" and i + 3 < len(sys.argv) and sys.argv[i + 1] == "-filelist" and sys.argv[i + 2] == "-Xlinker":
+        for line in open(sys.argv[i + 3]).read().splitlines():
+            if line and os.path.exists(line): inputs.append(line)
+        i += 4
+        continue
     if a == "-Xlinker" and i + 7 < len(sys.argv) and sys.argv[i + 1] == "-sectcreate" and sys.argv[i + 2] == "-Xlinker" and sys.argv[i + 4] == "-Xlinker" and sys.argv[i + 6] == "-Xlinker":
         sects.append((sys.argv[i + 3], sys.argv[i + 5], sys.argv[i + 7]))
         i += 8
@@ -166,6 +171,8 @@ args_dir = "$T/cc-args"
 if os.path.isdir(args_dir):
     with open(os.path.join(args_dir, os.path.basename(out) + ".json"), "w") as af:
         json.dump(sys.argv[1:], af)
+    with open(os.path.join(args_dir, os.path.basename(out) + ".inputs.json"), "w") as inf:
+        json.dump(inputs, inf)
 lf = open("$T/cc-active", "a+"); fcntl.flock(lf, fcntl.LOCK_EX); lf.seek(0)
 cur = int((lf.read().strip() or "0")) + 1
 lf.seek(0); lf.truncate(); lf.write(str(cur)); lf.flush(); fcntl.flock(lf, fcntl.LOCK_UN)
@@ -204,24 +211,27 @@ for r, ds, fs in os.walk(sys.argv[1]):
             total += 1; inodes.add((st.st_dev, st.st_ino))
 assert pool_seen and total > len(inodes), f"expected pooled hard links: pool={pool_seen} total={total} unique={len(inodes)}"
 E
-# Corrupt two unchanged unpacked dependency .rlib files (one same-size in-place, one truncated); next build must detect and heal both!
+# Corrupt two unchanged unpacked dependency archives (size >= 32 KiB excludes tiny 2-line `words` objects); next build must detect and heal both!
 "$python" - "$T/client/unpacked" "$T/corrupted-list" <<'E'
 import os, sys
-rlibs = []
+archives = []
 for r, ds, fs in os.walk(sys.argv[1]):
     for f in fs:
-        if f.endswith(".rlib") and not f.startswith("libwords"): rlibs.append(os.path.join(r, f))
-rlibs.sort()
-assert len(rlibs) >= 2, f"expected >=2 unchanged unpacked rlibs, got {len(rlibs)}"
-# Same-size in-place corruption on rlibs[0]
-os.chmod(rlibs[0], 0o644)
-with open(rlibs[0], "r+b") as f: f.seek(0); f.write(b"CORRUPT!")
-os.chmod(rlibs[0], 0o444)
-# Truncation corruption on rlibs[1]
-os.chmod(rlibs[1], 0o644)
-with open(rlibs[1], "wb") as f: f.write(b"short")
-os.chmod(rlibs[1], 0o444)
-with open(sys.argv[2], "w") as lf: lf.write(rlibs[0] + "\n" + rlibs[1] + "\n")
+        if f.endswith(".a") or f.endswith(".rlib"):
+            p = os.path.join(r, f)
+            if os.path.getsize(p) >= 32768:
+                archives.append(p)
+archives.sort()
+assert len(archives) >= 2, f"expected >=2 unchanged unpacked archives, got {len(archives)}"
+# Same-size in-place corruption on archives[0]
+os.chmod(archives[0], 0o644)
+with open(archives[0], "r+b") as f: f.seek(0); f.write(b"CORRUPT!")
+os.chmod(archives[0], 0o444)
+# Truncation corruption on archives[1]
+os.chmod(archives[1], 0o644)
+with open(archives[1], "wb") as f: f.write(b"short")
+os.chmod(archives[1], 0o444)
+with open(sys.argv[2], "w") as lf: lf.write(archives[0] + "\n" + archives[1] + "\n")
 E
 echo '// heal corrupted unpacked inputs' >>words/src/lib.rs
 cargo_mac test -p words --no-run; has "Building on box"
@@ -238,6 +248,57 @@ cargo_mac test -p words --no-run; has "        Kiln Using cached build from box"
 rm -f words/tests/second.rs
 sed -i '/heal corrupted unpacked inputs/d' words/src/lib.rs
 ok "Mac link kits pool inputs on the worker, link in parallel, and heal corrupted unpacked inputs"
+
+# Small edit on a multi-CGU Rust crate must fetch only the changed object member(s), not the whole rlib.
+mkdir -p "$P/biglib/src" "$P/bigapp/src"
+printf '[package]\nname = "biglib"\nversion = "0.1.0"\nedition = "2021"\n' >"$P/biglib/Cargo.toml"
+printf '[package]\nname = "bigapp"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nbiglib = { path = "../biglib" }\n' >"$P/bigapp/Cargo.toml"
+"$python" - "$P/biglib/src" "$P/bigapp/src/main.rs" <<'E'
+import os, sys
+lib_src, app_main = sys.argv[1], sys.argv[2]
+# 8 separate modules (~64 KiB static table each -> >512 KiB of real Mach-O objects across CGUs).
+mods = []
+calls = []
+for i in range(8):
+    mods.append(f"pub mod m{i};")
+    calls.append(f"biglib::m{i}::val()")
+    body = f"#[no_mangle]\npub static DATA_{i}: [u8; 65536] = [{(i + 1) & 0xff}; 65536];\n#[inline(never)]\npub fn val() -> u8 {{ DATA_{i}[0].wrapping_add({i}) }}\n"
+    with open(os.path.join(lib_src, f"m{i}.rs"), "w") as fp: fp.write(body)
+with open(os.path.join(lib_src, "lib.rs"), "w") as fp: fp.write("\n".join(mods) + "\n")
+with open(app_main, "w") as fp: fp.write("fn main() { let mut s: u32 = 0;\n" + "".join(f"  s += {c} as u32;\n" for c in calls) + "  println!(\"{}\", s);\n}\n")
+E
+sed -i 's/"words"\]/"words", "biglib", "bigapp"]/' Cargo.toml
+cargo_mac build -p bigapp --bin bigapp; has "Building on box"
+# Find the real rlib size on the worker, then make a 1-line edit in m0.rs and assert fetched_bytes stays tiny!
+rlib_size="$("$python" - "$T/worker/homes" <<'E'
+import os, sys
+sizes = []
+for r, ds, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        if "libbiglib-" in f and f.endswith(".rlib"):
+            sizes.append(os.path.getsize(os.path.join(r, f)))
+assert sizes, "expected libbiglib rlib on worker"
+print(max(sizes))
+E
+)"
+[ "$rlib_size" -gt 500000 ]
+sed -i 's/wrapping_add(0)/wrapping_add(1)/' biglib/src/m0.rs
+cargo_mac build -p bigapp --bin bigapp; has "Building on box"
+KILN_ADMIN_TOKEN="$admin" "$kiln" log --json >"$T/big-edit-log.json"
+"$python" - "$T/big-edit-log.json" "$rlib_size" <<'E'
+import json, sys
+runs = json.load(open(sys.argv[1]))["runs"]
+rlib_size = int(sys.argv[2])
+last = runs[-1]
+fetched = last["took"]["fetched_bytes"]
+assert fetched > 0, f"expected positive fetched_bytes after edit, got {fetched}"
+# Without rlib member splitting, editing m0.rs re-fetches the whole >500 KiB libbiglib.rlib;
+# with member splitting, only m0's ~66 KiB object (plus tiny app/filelist) is fetched.
+assert fetched * 3 < rlib_size, f"edit fetched too much ({fetched} B vs whole rlib {rlib_size} B); unchanged rlib members were re-sent"
+E
+sed -i 's/"words", "biglib", "bigapp"\]/"words"]/' Cargo.toml
+rm -rf "$P/biglib" "$P/bigapp" "$T/big-edit-log.json"
+ok "one-line edit in a multi-CGU Mac crate fetches only changed rlib members, not the whole archive"
 
 # Mac cross-compile parity: read-only --version probes, zero __hash_memory in C++, and
 # real cargo_mac C/C++ build script + static archive (-L/-l) + -sectcreate + -exported_symbols_list.
@@ -536,36 +597,39 @@ E
   cargo_mac build --bin macjem
 )
 has "Building on box"; lacks "Building locally."
-"$python" - "$T/cc-args/macjem.json" <<'E'
+"$python" - "$T/cc-args/macjem.inputs.json" <<'E'
 import json, struct, sys
-argv = json.load(open(sys.argv[1]))
-rlibs = [a for a in argv if "tikv_jemalloc_sys" in a and a.endswith(".rlib")]
-assert len(rlibs) == 1, f"expected tikv_jemalloc_sys rlib in cc argv, got {rlibs}"
-data = open(rlibs[0], "rb").read()
-pos = 8; defined = set()
-while pos + 60 <= len(data):
-    hdr = data[pos:pos+60]
-    name = hdr[0:16].decode("latin1").strip()
-    size = int(hdr[48:58].decode("latin1").strip())
-    body = data[pos+60:pos+60+size]
-    pos += 60 + size + (size & 1)
-    if name.startswith("#1/"):
-        body = body[int(name[3:]):]
-    if len(body) >= 32 and struct.unpack_from("<I", body, 0)[0] == 0xFEEDFACF:
-        ncmds = struct.unpack_from("<I", body, 16)[0]
-        off = 32
-        for _ in range(ncmds):
-            cmd, cmdsize = struct.unpack_from("<II", body, off)
-            if cmd == 0x2:
-                symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", body, off + 8)
-                strtab = body[stroff:stroff+strsize]
-                for s in range(nsyms):
-                    n_strx, n_type = struct.unpack_from("<IB", body, symoff + s * 16)
-                    if n_type & 0xE0: continue
-                    if (n_type & 0x0E) != 0:
-                        defined.add(strtab[n_strx:strtab.find(b"\x00", n_strx)].decode("latin1"))
-            off += cmdsize
-assert "__rjem_malloc" in defined, f"expected __rjem_malloc in tikv_jemalloc_sys rlib, saw {sorted(s for s in defined if 'malloc' in s)[:10]}"
+inputs = json.load(open(sys.argv[1]))
+archives = [a for a in inputs if a.endswith(".a") or a.endswith(".rlib")]
+assert archives, f"expected archive inputs in cc invocation, got {inputs[:10]}"
+defined = set()
+for ap in archives:
+    data = open(ap, "rb").read()
+    if data[:8] != b"!<arch>\n": continue
+    pos = 8
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos+60]
+        name = hdr[0:16].decode("latin1").strip()
+        size = int(hdr[48:58].decode("latin1").strip())
+        body = data[pos+60:pos+60+size]
+        pos += 60 + size + (size & 1)
+        if name.startswith("#1/"):
+            body = body[int(name[3:]):]
+        if len(body) >= 32 and struct.unpack_from("<I", body, 0)[0] == 0xFEEDFACF:
+            ncmds = struct.unpack_from("<I", body, 16)[0]
+            off = 32
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", body, off)
+                if cmd == 0x2:
+                    symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", body, off + 8)
+                    strtab = body[stroff:stroff+strsize]
+                    for s in range(nsyms):
+                        n_strx, n_type = struct.unpack_from("<IB", body, symoff + s * 16)
+                        if n_type & 0xE0: continue
+                        if (n_type & 0x0E) != 0:
+                            defined.add(strtab[n_strx:strtab.find(b"\x00", n_strx)].decode("latin1"))
+                off += cmdsize
+assert "__rjem_malloc" in defined, f"expected __rjem_malloc in link archive inputs, saw {sorted(s for s in defined if 'malloc' in s)[:10]}"
 E
 rm -rf "$JEM_P" "$T/cc-args"
 ok "Mac project depending on tikv-jemalloc-sys compiles through a worker"
@@ -1562,7 +1626,7 @@ ok "debug-key prints the canonical key without a server and excludes CARGO_INCRE
 
 # CLI contracts: help without side effects, bad args, lifecycle/admin failures, same-name roles +
 # pending replacement + revoke/rejoin, warm operations, protected values, narrow/non-TTY views, and unchanged log JSON.
-for help_cmd in "--help" "-h" "help" "status --help" "log --help" "join --help" "approve --help" "revoke --help" "warm --help" "warm list --help" "warm add --help" "warm remove --help" "warm poll --help" "server --help" "worker --help" "worker join --help" "version --help" "help version" "update --help" "help update" "debug-key --help"; do
+for help_cmd in "--help" "-h" "help" "status --help" "log --help" "join --help" "join reader --help" "approve --help" "revoke --help" "warm --help" "warm list --help" "warm add --help" "warm remove --help" "warm poll --help" "server --help" "ci-proxy --help" "worker --help" "worker join --help" "version --help" "help version" "update --help" "help update" "debug-key --help"; do
   # shellcheck disable=SC2086
   KILN_HOME="$T/no-touch-help" KILN_SERVER= KILN_ADMIN_TOKEN= "$kiln" $help_cmd >"$T/out"
   [ ! -e "$T/no-touch-help" ]
@@ -2071,6 +2135,252 @@ KILN_ADMIN_TOKEN="$admin" "$kiln" revoke vault >/dev/null
 kill "$rust_srv"; wait "$rust_srv" 2>/dev/null || true
 unset KILN_RUST_SERVER
 ok "tampered manifests, wrong signing keys, cross-version manifest replay, tampered files, and mismatched Request.rust are all refused"
+
+# Team key, team addresses, 80-bit fingerprint codes, pass signing, hostile-server refusal (C8), and no-helper fallback.
+helper_bin="$(dirname "$kiln")/kiln-net"
+[ -x "$helper_bin" ] || { echo "expected kiln-net helper beside $kiln" >&2; exit 1; }
+KILN_HOME="$T/admin" "$kiln" team >"$T/out"
+has "Team address:"; has "backup copy"; has "$T/admin/team.key"
+TEAM_ADDR="$(awk '/^  http/{print $1; exit}' "$T/out")"
+TEAM_PUB="${TEAM_ADDR#*#}"
+[ "${TEAM_ADDR%#*}" = "$KILN_SERVER" ] && [ "${#TEAM_PUB}" -eq 64 ]
+[ "$(stat -c '%a' "$T/admin/team.key")" = "600" ]
+KILN_HOME="$T/admin" "$kiln" team >"$T/out2"
+[ "$(awk '/^  http/{print $1; exit}' "$T/out2")" = "$TEAM_ADDR" ]
+
+# Stand-in HTTP proxy between machines/admin and the real server: records every wire request and can
+# swap or drop `net` on GET /v1/joining/{code} to simulate a hostile server.
+TEAM_PROXY_PORT="$(free_port)"
+TEAM_PROXY_URL="http://127.0.0.1:$TEAM_PROXY_PORT"
+TEAM_PROXY_ADDR="$TEAM_PROXY_URL#$TEAM_PUB"
+"$python" - "$TEAM_PROXY_PORT" "$KILN_SERVER" "$T/team-proxy-seen.log" "$T/swap-code.txt" "$T/drop-code.txt" 2>"$T/team-proxy.log" <<'PY' &
+import http.server, json, os, sys, urllib.error, urllib.request
+port, upstream, seen_path, swap_path, drop_path = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+def read_opt(p):
+    return open(p).read().strip() if os.path.exists(p) else ""
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def _forward(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n) if n else b""
+        with open(seen_path, "ab") as lf:
+            lf.write(f"{self.command} {self.path}\n".encode())
+            for k, v in self.headers.items():
+                lf.write(f"  {k}: {v}\n".encode())
+            if body:
+                lf.write(body + b"\n")
+        headers = {}
+        for k in ("Authorization", "Content-Type"):
+            if k in self.headers:
+                headers[k] = self.headers[k]
+        req = urllib.request.Request(upstream + self.path, data=(body if self.command != "GET" else None), method=self.command, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                status, rbody, ctype = r.status, r.read(), r.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as e:
+            status, rbody, ctype = e.code, e.read(), e.headers.get("Content-Type", "application/json")
+        if self.command == "GET" and self.path.startswith("/v1/joining/") and status == 200:
+            code = self.path[len("/v1/joining/"):]
+            if code and code == read_opt(swap_path):
+                doc = json.loads(rbody.decode())
+                doc["net"] = "0" * 64
+                rbody = json.dumps(doc).encode()
+            elif code and code == read_opt(drop_path):
+                doc = json.loads(rbody.decode())
+                doc["net"] = ""
+                rbody = json.dumps(doc).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(rbody)))
+        self.end_headers()
+        self.wfile.write(rbody)
+    def do_GET(self): self._forward()
+    def do_POST(self): self._forward()
+    def do_DELETE(self): self._forward()
+    def log_message(self, *args): pass
+http.server.HTTPServer(("127.0.0.1", port), Proxy).serve_forever()
+PY
+team_proxy=$!; pids+=("$team_proxy")
+until_true curl -sf "$TEAM_PROXY_URL/"
+
+# 1. Join and approve a client with a team address via KILN_SERVER (through the proxy).
+KILN_HOME="$T/team-client" KILN_SERVER="$TEAM_PROXY_ADDR" "$kiln" join client --name team-laptop >"$T/out"
+TEAM_CLIENT_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+printf '%s\n' "$TEAM_CLIENT_CODE" | grep -qE '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'
+[ "$(cat "$T/team-client/team")" = "$TEAM_PUB" ]
+[ "$(cat "$T/team-client/server")" = "$TEAM_PROXY_URL" ]
+[ "$(stat -c '%a' "$T/team-client/net.key")" = "600" ]
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$TEAM_CLIENT_CODE" >"$T/out"
+has "Approved access for team-laptop."; lacks "private path only"
+
+# 2. Join and approve a worker with a team address (through the proxy).
+team_worker_port="$(free_port)"
+mkdir -p "$T/team-worker/images"
+ln -s "$image" "$T/team-worker/images/"
+KILN_HOME="$T/team-worker" "$kiln" worker join "$TEAM_PROXY_ADDR" --name team-box --listen "127.0.0.1:$team_worker_port" --jobs 2 --places 1 --least-cores 0 2>>"$T/team-worker.log" &
+team_worker=$!; pids+=("$team_worker")
+until_true bash -c "sed -n 's/.*kiln approve //p' '$T/team-worker.log' | grep -qE '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}\$'"
+TEAM_WORKER_CODE="$(sed -n 's/.*kiln approve //p' "$T/team-worker.log" | tail -n 1)"
+[ "$(cat "$T/team-worker/team")" = "$TEAM_PUB" ]
+[ "$(cat "$T/team-worker/server")" = "$TEAM_PROXY_URL" ]
+[ "$(stat -c '%a' "$T/team-worker/net.key")" = "600" ]
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$TEAM_WORKER_CODE" >"$T/out"
+has "Approved access for team-box."; lacks "private path only"
+until_true reported "$T/team-worker.log" 0
+KILN_HOME="$T/team-client" KILN_SERVER="$TEAM_ADDR" "$kiln" status >"$T/out"
+has "team-box"
+kill "$team_worker"; wait "$team_worker" 2>/dev/null || true
+
+# Verify stored net & pass match kiln-net key/sign byte-for-byte, legacy rows stay empty, and #team_pub never leaked.
+"$python" - "$T/data/kiln.sqlite" "$helper_bin" "$T/admin/team.key" "$T/team-client/net.key" "$T/team-worker/net.key" "$TEAM_PUB" "$T/team-proxy-seen.log" "$T/team-worker.log" "$T/server.log" <<'PY'
+import sqlite3, subprocess, sys
+db_path, helper, team_key, cli_net_key, wrk_net_key, team_pub = sys.argv[1:7]
+logs = sys.argv[7:]
+db = sqlite3.connect(db_path)
+for role, name, nk_path in [("client", "team-laptop", cli_net_key), ("worker", "team-box", wrk_net_key)]:
+    row = db.execute("SELECT code, net, pass FROM machines WHERE name = ? AND role = ?", (name, role)).fetchone()
+    assert row is not None, f"missing machine {role}/{name}"
+    code, net, sig = row
+    want_net = subprocess.check_output([helper, "key", nk_path], text=True).strip()
+    pass_text = f"kiln member 1\n{role}\n{name}\n{want_net}\n"
+    want_sig = subprocess.check_output([helper, "sign", team_key], input=pass_text, text=True).strip()
+    assert code == "", f"expected approved row for {name}, got code={code!r}"
+    assert net == want_net, f"stored net mismatch for {name}: {net!r} != {want_net!r}"
+    assert sig == want_sig, f"stored pass mismatch for {name}: {sig!r} != {want_sig!r}"
+legacy = db.execute("SELECT code, net, pass FROM machines WHERE name = 'laptop' AND role = 'client'").fetchone()
+assert legacy == ("", "", ""), f"expected legacy laptop to have empty net/pass, got {legacy!r}"
+for lp in logs:
+    content = open(lp, "rb").read()
+    assert team_pub.encode() not in content, f"team public key leaked into {lp}"
+    if lp.endswith("seen.log"):
+        assert b"#" not in content, f"fragment '#' appeared on wire in {lp}"
+PY
+
+# 3. Hostile server swaps the network key (or drops it) in GET /v1/joining/{code}: kiln approve MUST refuse!
+KILN_HOME="$T/swap-client" "$kiln" join client "$TEAM_ADDR" --name swap-laptop >"$T/out"
+SWAP_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+printf '%s\n' "$SWAP_CODE" | grep -qE '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'
+printf '%s\n' "$SWAP_CODE" >"$T/swap-code.txt"
+fails env KILN_SERVER="$TEAM_PROXY_URL" KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$SWAP_CODE" 2>"$T/out"
+has "refused to approve"; has "instead of $SWAP_CODE"
+rm -f "$T/swap-code.txt"
+printf '%s\n' "$SWAP_CODE" >"$T/drop-code.txt"
+fails env KILN_SERVER="$TEAM_PROXY_URL" KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$SWAP_CODE" 2>"$T/out"
+has "refused to approve"; has "no network key"
+rm -f "$T/drop-code.txt"
+"$python" - "$T/data/kiln.sqlite" "$SWAP_CODE" <<'PY'
+import sqlite3, sys
+row = sqlite3.connect(sys.argv[1]).execute("SELECT code, pass FROM machines WHERE name = 'swap-laptop'").fetchone()
+assert row == (sys.argv[2], ""), f"refused approval must leave machine pending without pass, got {row!r}"
+PY
+
+# 4. A fingerprint code is refused without team.key (on both client and server), then succeeds with
+#    team.key; legacy joins without a team address still approve for the private path only.
+fails env KILN_HOME="$T/no-team-admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$SWAP_CODE" 2>"$T/out"
+has "joined with a team address"; has "team.key"
+"$python" - "$KILN_SERVER" "$admin" "$SWAP_CODE" "$T/data/kiln.sqlite" <<'PY'
+import json, sqlite3, sys, urllib.error, urllib.request
+srv, tok, code, db_path = sys.argv[1:5]
+req = urllib.request.Request(
+    srv + "/v1/approve",
+    data=json.dumps({"code": code, "pass": ""}).encode(),
+    method="POST",
+    headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(req, timeout=10)
+    raise AssertionError("server accepted empty pass for a row with net")
+except urllib.error.HTTPError as e:
+    assert e.code == 400, f"expected 400 for empty pass on team-joined row, got {e.code}"
+row = sqlite3.connect(db_path).execute("SELECT code, pass FROM machines WHERE name = 'swap-laptop'").fetchone()
+assert row == (code, ""), f"machine must still be pending after empty-pass refusal, got {row!r}"
+PY
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$SWAP_CODE" >"$T/out"
+has "Approved access for swap-laptop."; lacks "private path only"
+KILN_HOME="$T/legacy-client" "$kiln" join client --name legacy-laptop >"$T/out"
+LEGACY_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+[ "${#LEGACY_CODE}" -eq 8 ]
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$LEGACY_CODE" >"$T/out"
+has "Approved access for legacy-laptop."; has "private path only"
+
+# 5. Without kiln-net beside kiln, `kiln team` says so, failed team-address join does not poison
+#    subsequent plain joins, and today's plain join/approve flow still works.
+mkdir -p "$T/no-helper"
+cp "$kiln" "$T/no-helper/kiln"
+chmod +x "$T/no-helper/kiln"
+fails env KILN_HOME="$T/no-helper-admin" "$T/no-helper/kiln" team 2>"$T/out"
+has "kiln-net is not installed beside kiln"
+fails env KILN_HOME="$T/no-helper-cli" "$T/no-helper/kiln" join client "$TEAM_ADDR" --name plain-no-helper 2>"$T/out"
+has "kiln-net is not installed beside kiln"
+[ ! -e "$T/no-helper-cli/team" ]
+KILN_HOME="$T/no-helper-cli" "$T/no-helper/kiln" join client --name plain-no-helper >"$T/out"
+NO_HELPER_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+KILN_HOME="$T/no-helper-admin" KILN_ADMIN_TOKEN="$admin" "$T/no-helper/kiln" approve "$NO_HELPER_CODE" >"$T/out"
+has "Approved access for plain-no-helper."; has "private path only"
+
+# 6. Team-key rotation: re-joining with a new team key rotates net.key and enters pending approval for a fresh pass.
+KILN_HOME="$T/admin2" "$kiln" team >"$T/out"
+TEAM2_ADDR="$(awk '/^  http/{print $1; exit}' "$T/out")"
+TEAM2_PUB="${TEAM2_ADDR#*#}"
+[ "$TEAM2_PUB" != "$TEAM_PUB" ]
+KILN_HOME="$T/team-client" "$kiln" join client "$TEAM2_ADDR" --name team-laptop >"$T/out"
+ROTATED_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+printf '%s\n' "$ROTATED_CODE" | grep -qE '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$'
+[ "$ROTATED_CODE" != "$TEAM_CLIENT_CODE" ]
+KILN_HOME="$T/admin2" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$ROTATED_CODE" >"$T/out"
+has "Approved access for team-laptop."; lacks "private path only"
+
+kill "$team_proxy"; wait "$team_proxy" 2>/dev/null || true
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke team-box >/dev/null
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke team-laptop >/dev/null
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke swap-laptop >/dev/null
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke legacy-laptop >/dev/null
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke plain-no-helper >/dev/null
+ok "team key, team address joins, fingerprint verification, hostile key-swap refusal, and no-helper fallback work"
+
+# C10 part 3: even when both client and worker have team keys and an active tunnel, a client on the
+# private path uses "private" and starts ZERO kiln-net helper processes.
+priv_worker_port="$(free_port)"
+mkdir -p "$T/priv-worker/images" "$T/spy-bin"
+ln -s "$image" "$T/priv-worker/images/"
+cp "$kiln" "$T/spy-bin/kiln"; chmod +x "$T/spy-bin/kiln"
+cp "$here/bin/cargo" "$T/spy-bin/cargo"
+cat >"$T/spy-bin/kiln-net" <<SH
+#!/bin/sh
+printf '%s\n' "\$*" >>"$T/spy-helper.log"
+exec "$helper_bin" "\$@"
+SH
+chmod +x "$T/spy-bin/kiln-net"
+# Positive control: confirm the spy records a helper invocation on `kiln team`.
+KILN_HOME="$T/admin" "$T/spy-bin/kiln" team >/dev/null
+[ -s "$T/spy-helper.log" ]
+: >"$T/spy-helper.log"
+# Join and approve priv-box (private + tunnel) and priv-lap (team-joined client) directly against KILN_SERVER.
+KILN_HOME="$T/priv-worker" "$kiln" worker join "$TEAM_ADDR" --name priv-box --listen "127.0.0.1:$priv_worker_port" --jobs 2 --places 1 --least-cores 0 2>>"$T/priv-worker.log" &
+priv_worker=$!; pids+=("$priv_worker")
+until_true bash -c "sed -n 's/.*kiln approve //p' '$T/priv-worker.log' | grep -qE '^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}\$'"
+PRIV_W_CODE="$(sed -n 's/.*kiln approve //p' "$T/priv-worker.log" | tail -n 1)"
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$PRIV_W_CODE" >/dev/null
+until_true bash -c "grep -q 'tunnel connected to relay' '$T/priv-worker.log'"
+until_true bash -c "KILN_ADMIN_TOKEN='$admin' '$kiln' status | grep -qE '^priv-box.*private network, tunnel'"
+KILN_HOME="$T/priv-client" "$kiln" join client "$TEAM_ADDR" --name priv-lap >"$T/out"
+PRIV_C_CODE="$(sed -n 's/.*kiln approve //p' "$T/out" | tail -n 1)"
+KILN_HOME="$T/admin" KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$PRIV_C_CODE" >/dev/null
+# Run cargo check through the spy bin: must succeed over private path with ZERO helper calls!
+KILN_HOME="$T/priv-client" PATH="$T/spy-bin:$plain_path" cargo check -p words >"$T/out" 2>&1
+has "        Kiln Building on priv-box"
+[ ! -s "$T/spy-helper.log" ] || { echo "client on private path unexpectedly started kiln-net:" >&2; cat "$T/spy-helper.log" >&2; exit 1; }
+KILN_ADMIN_TOKEN="$admin" "$kiln" log >"$T/out"
+head -n 2 "$T/out" | grep -q "private" || { echo "expected private path in kiln log:" >&2; cat "$T/out" >&2; exit 1; }
+kill "$priv_worker"; wait "$priv_worker" 2>/dev/null || true
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke priv-box >/dev/null
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke priv-lap >/dev/null
+ok "client on the private path starts no helper even when a tunnel is available (C10)"
+
+# Tunnel builds in isolated network namespaces (C2, C3, C10, D7, F7, Compatibility).
+bash "$here/tests/tunnel-e2e.sh" "$kiln" "$images"
+
+# CI read-only proxy, reader role, and client CI pickup (C57, C58, C59, C60).
+bash "$here/tests/ci-proxy-e2e.sh" "$kiln" "$images"
 
 mkdir -p "$T/incr-bin"
 cat >"$T/incr-bin/cargo" <<SH

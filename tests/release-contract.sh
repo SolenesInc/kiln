@@ -101,6 +101,7 @@ entries = [
     ("THIRD-PARTY-NOTICES.md", 0o644, read_bytes(os.path.join(repo, "THIRD-PARTY-NOTICES.md"))),
     ("bin/cargo", 0o755, read_bytes(os.path.join(repo, "bin/cargo"))),
     ("bin/kiln", 0o755, f"#!/bin/sh\necho 'kiln {ver} {target_os}/{target_arch}'\n".encode()),
+    ("bin/kiln-net", 0o755, f"#!/bin/sh\necho 'kiln-net {target_os}/{target_arch}'\n".encode()),
     ("release.json", 0o644, f'{{"version":"{ver}","os":"{target_os}","arch":"{target_arch}"}}\n'.encode()),
 ]
 if target_os == "linux":
@@ -118,6 +119,10 @@ if target_os == "linux":
 
 if mutation == "missing_objcopy":
     entries = [e for e in entries if e[0] != "image/bin/rust-objcopy-wrapper"]
+elif mutation == "missing_helper":
+    entries = [e for e in entries if e[0] != "bin/kiln-net"]
+elif mutation == "bad_helper_mode":
+    entries = [(n, 0o644 if n == "bin/kiln-net" else m, d) for n, m, d in entries]
 elif mutation == "missing_license":
     entries = [e for e in entries if e[0] != "LICENSE"]
 elif mutation == "extra_file":
@@ -202,7 +207,7 @@ expect_fail "verify-archive refuses version mismatch" "release\.json mismatch" \
 expect_fail "verify-archive refuses wrong expected image ID" "packaged image ID" \
   "$rel" verify-archive --archive "$lin_tar" --os linux --arch x86_64 --version "$pkg_ver" --expected-image-id "ubuntu-24.04-0000000000000000"
 
-for mut in missing_objcopy missing_license extra_file bad_mode duplicate dot_slash traversal appledouble symlink dir_entry pax; do
+for mut in missing_objcopy missing_helper bad_helper_mode missing_license extra_file bad_mode duplicate dot_slash traversal appledouble symlink dir_entry pax; do
   mut_os="linux"
   mut_arch="x86_64"
   if [ "$mut" = "missing_license" ]; then
@@ -522,9 +527,14 @@ expect_fail "package refuses --sign-identity on linux" "only valid for --os maco
 mkdir -p "$work/stub-apple-bin"
 cat > "$work/stub-apple-bin/codesign" <<'SH'
 #!/bin/sh
-mode="${STUB_CODESIGN_MODE:-valid}"
+target=""
+for a in "$@"; do target="$a"; done
+case "$(basename "$target")" in
+  kiln-net) mode="${STUB_CODESIGN_HELPER_MODE:-${STUB_CODESIGN_MODE:-valid}}" ;;
+  *) mode="${STUB_CODESIGN_MODE:-valid}" ;;
+esac
 if [ "${1:-}" = "--verify" ]; then
-  [ "$mode" = "verify_fail" ] && { echo "invalid signature" >&2; exit 1; }
+  [ "$mode" = "verify_fail" ] && { echo "invalid signature ($target)" >&2; exit 1; }
   echo "$4: valid on disk" >&2
   exit 0
 fi
@@ -616,8 +626,12 @@ SH
 cat > "$work/stub-apple-bin/ditto" <<'SH'
 #!/bin/sh
 printf 'ditto:%s\n' "$*" >> "$STUB_APPLE_LOG"
+src=""
 out=""
-for a in "$@"; do out="$a"; done
+for a in "$@"; do src="$out"; out="$a"; done
+if [ -d "$src" ]; then
+  printf 'ditto-files:%s\n' "$(cd "$src" && ls -1 | tr '\n' ',' | sed 's/,$//')" >> "$STUB_APPLE_LOG"
+fi
 printf 'PK-stub-zip' > "$out"
 SH
 
@@ -691,6 +705,18 @@ for bad_sig in adhoc apple_dev self_signed_dev_id no_runtime no_timestamp verify
 done
 ok "notarize-archive never calls notarytool on invalid/ad-hoc signatures"
 
+for bad_sig in adhoc no_runtime no_timestamp verify_fail; do
+  : > "$apple_log"
+  expect_fail "notarize-archive refuses invalid kiln-net signature even when kiln is valid ($bad_sig)" "" \
+    env PATH="$work/stub-apple-bin:$PATH" STUB_APPLE_LOG="$apple_log" STUB_CODESIGN_MODE=valid STUB_CODESIGN_HELPER_MODE="$bad_sig" \
+    "$rel" notarize-archive --archive "$mac_tar" --checksum-file "$mac_tar.sha256" \
+    --notary-key "$notary_key" --notary-key-id TESTKEY123 --notary-issuer 00000000-0000-0000-0000-000000000000
+  if grep -q '^xcrun:' "$apple_log"; then
+    fail "notarize-archive called xcrun despite invalid kiln-net signature ($bad_sig)"
+  fi
+done
+ok "notarize-archive never calls notarytool when bin/kiln-net fails Developer ID checks"
+
 : > "$apple_log"
 expect_fail "notarize-archive fails on wrong Apple credentials (HTTP 401)" "notarytool submit failed" \
   env PATH="$work/stub-apple-bin:$PATH" STUB_APPLE_LOG="$apple_log" STUB_CODESIGN_MODE=valid STUB_NOTARY_MODE=auth_fail \
@@ -726,9 +752,11 @@ grep -q 'notarization: Accepted (submission sub-1111-2222)' "$info_out" \
   || fail "notarize-archive did not record result in --info-file"
 grep -q '^ditto:-c -k --norsrc ' "$apple_log" \
   || fail "notarize-archive did not invoke ditto with --norsrc"
+grep -q '^ditto-files:kiln,kiln-net$' "$apple_log" \
+  || fail "notarize-archive did not stage both kiln and kiln-net for notarization: $(cat "$apple_log")"
 grep -q '^xcrun:notarytool submit .* --key .* --key-id TESTKEY123 --issuer 00000000-0000-0000-0000-000000000000 --wait --timeout 15m --output-format json' "$apple_log" \
   || fail "notarize-archive did not pass expected flags to notarytool"
-ok "notarize-archive verifies Developer ID signature, zips with --norsrc, submits, and records Accepted"
+ok "notarize-archive verifies Developer ID signatures on kiln and kiln-net, zips both with --norsrc, submits, and records Accepted"
 
 # On macOS, verify against real Apple codesign that an ad-hoc Mach-O binary is clearly reported
 # in default mode and refused when --require-developer-id is set.
@@ -755,15 +783,33 @@ int main(int argc, char **argv) {
 EOF
   /usr/bin/clang -arch arm64 -o "$work/real-mac/bin/kiln" "$work/real-mac/kiln.c"
   codesign --force --sign - --timestamp=none "$work/real-mac/bin/kiln"
+  cat > "$work/real-mac/kiln-net.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "key") == 0 && argc > 2) {
+    FILE *f = fopen(argv[2], "wb");
+    if (!f) return 1;
+    for (int i = 0; i < 32; i++) fputc(0, f);
+    fclose(f);
+    printf("0000000000000000000000000000000000000000000000000000000000000000\n");
+    return 0;
+  }
+  printf("kiln-net stub\n");
+  return 0;
+}
+EOF
+  /usr/bin/clang -arch arm64 -o "$work/real-mac/bin/kiln-net" "$work/real-mac/kiln-net.c"
+  codesign --force --sign - --timestamp=none "$work/real-mac/bin/kiln-net"
   cp "$repo/bin/cargo" "$work/real-mac/bin/cargo"
   cp "$repo/LICENSE" "$work/real-mac/LICENSE"
   cp "$repo/THIRD-PARTY-NOTICES.md" "$work/real-mac/THIRD-PARTY-NOTICES.md"
   printf '{"version":"%s","os":"macos","arch":"arm64"}\n' "$pkg_ver" > "$work/real-mac/release.json"
-  chmod 0755 "$work/real-mac/bin/kiln" "$work/real-mac/bin/cargo"
+  chmod 0755 "$work/real-mac/bin/kiln" "$work/real-mac/bin/kiln-net" "$work/real-mac/bin/cargo"
   chmod 0644 "$work/real-mac/LICENSE" "$work/real-mac/THIRD-PARTY-NOTICES.md" "$work/real-mac/release.json"
   real_mac_tar="$work/real-adhoc-macos.tar.gz"
   tar --format ustar --no-xattrs --uid 0 --gid 0 --uname "" --gname "" -czf "$real_mac_tar" -C "$work/real-mac" \
-    LICENSE THIRD-PARTY-NOTICES.md bin/cargo bin/kiln release.json
+    LICENSE THIRD-PARTY-NOTICES.md bin/cargo bin/kiln bin/kiln-net release.json
 
   adhoc_out="$("$rel" verify-archive --archive "$real_mac_tar" --os macos --arch arm64 --version "$pkg_ver" --execute)"
   printf '%s\n' "$adhoc_out" | grep -q 'Signing mode: ad-hoc (not signed with Developer ID; not notarized)' \
@@ -974,5 +1020,139 @@ for empty_kc in ("0", "1"):
         sys.exit(f"apple-signing action missing identity output: {out_text!r}")
 PY
 ok "workflows isolate Apple secrets from PRs/non-signing steps, fail on bad credentials, and clean up on failure"
+
+# 8. Third-party notices generator contract tests (offline stub cargo metadata: verifies runtime-only
+# filtering, copyright notice extraction, email stripping from Cargo.toml authors, --write/--check
+# round-trip, drift refusal, missing-notice refusal, Apache-2.0 NOTICE refusal, missing license
+# heading refusal, and uncovered SPDX refusal without needing real CARGO_HOME or network access).
+notices_script="$repo/scripts/kiln-net-notices.py"
+[ -x "$notices_script" ] || fail "missing executable $notices_script"
+
+mkdir -p "$work/stub-cargo-bin" "$work/notices-fixture/crates/alpha" \
+  "$work/notices-fixture/crates/beta" "$work/notices-fixture/crates/gamma" \
+  "$work/notices-fixture/crates/nonotice"
+cat > "$work/notices-fixture/crates/alpha/LICENSE" <<'LIC'
+Copyright (c) 2020 Alpha Contributors
+Copyright 2024 Example Org. All rights reserved.
+LIC
+touch "$work/notices-fixture/crates/alpha/Cargo.toml" \
+  "$work/notices-fixture/crates/beta/Cargo.toml" \
+  "$work/notices-fixture/crates/gamma/Cargo.toml" \
+  "$work/notices-fixture/crates/nonotice/Cargo.toml"
+
+cat > "$work/stub-cargo-bin/cargo" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+
+crates_dir = os.environ["STUB_CRATES_DIR"]
+bad_lic = os.environ.get("STUB_CARGO_BAD_LIC", "")
+no_notice = os.environ.get("STUB_CARGO_NO_NOTICE", "") == "1"
+
+alpha_manifest = os.path.join(crates_dir, "nonotice" if no_notice else "alpha", "Cargo.toml")
+beta_manifest = os.path.join(crates_dir, "beta", "Cargo.toml")
+gamma_manifest = os.path.join(crates_dir, "gamma", "Cargo.toml")
+
+meta = {
+    "packages": [
+        {"id": "root#0.1.0", "name": "kiln-net", "version": "0.1.0", "license": "MIT", "manifest_path": os.path.join(crates_dir, "Cargo.toml"), "targets": [{"kind": ["bin"]}]},
+        {"id": "alpha#1.2.3", "name": "alpha", "version": "1.2.3", "license": bad_lic or "Apache-2.0 AND ISC", "authors": [], "manifest_path": alpha_manifest, "targets": [{"kind": ["lib"]}]},
+        {"id": "beta#2.0.0", "name": "beta", "version": "2.0.0", "license": "MIT OR Apache-2.0", "authors": [], "manifest_path": beta_manifest, "targets": [{"kind": ["lib"]}]},
+        {"id": "gamma#0.5.0", "name": "gamma", "version": "0.5.0", "license": "MIT", "authors": ["Jane Doe <jane@example.com>"], "manifest_path": gamma_manifest, "targets": [{"kind": ["lib"]}]},
+        {"id": "pm#0.1.0", "name": "pm-macro", "version": "0.1.0", "license": "MIT", "authors": [], "manifest_path": gamma_manifest, "targets": [{"kind": ["proc-macro"]}]},
+        {"id": "pm-dep#0.2.0", "name": "pm-only-dep", "version": "0.2.0", "license": "MIT", "authors": [], "manifest_path": gamma_manifest, "targets": [{"kind": ["lib"]}]},
+        {"id": "bdep#0.3.0", "name": "build-only", "version": "0.3.0", "license": "MIT", "authors": [], "manifest_path": gamma_manifest, "targets": [{"kind": ["lib"]}]},
+        {"id": "ddep#0.4.0", "name": "dev-only", "version": "0.4.0", "license": "MIT", "authors": [], "manifest_path": gamma_manifest, "targets": [{"kind": ["lib"]}]},
+    ],
+    "resolve": {
+        "root": "root#0.1.0",
+        "nodes": [
+            {
+                "id": "root#0.1.0",
+                "deps": [
+                    {"pkg": "alpha#1.2.3", "dep_kinds": [{"kind": None}]},
+                    {"pkg": "beta#2.0.0", "dep_kinds": [{"kind": None}]},
+                    {"pkg": "gamma#0.5.0", "dep_kinds": [{"kind": None}]},
+                    {"pkg": "pm#0.1.0", "dep_kinds": [{"kind": None}]},
+                    {"pkg": "bdep#0.3.0", "dep_kinds": [{"kind": "build"}]},
+                    {"pkg": "ddep#0.4.0", "dep_kinds": [{"kind": "dev"}]},
+                ],
+            },
+            {"id": "alpha#1.2.3", "deps": []},
+            {"id": "beta#2.0.0", "deps": []},
+            {"id": "gamma#0.5.0", "deps": []},
+            {"id": "pm#0.1.0", "deps": [{"pkg": "pm-dep#0.2.0", "dep_kinds": [{"kind": None}]}]},
+            {"id": "pm-dep#0.2.0", "deps": []},
+            {"id": "bdep#0.3.0", "deps": []},
+            {"id": "ddep#0.4.0", "deps": []},
+        ],
+    },
+}
+print(json.dumps(meta))
+PY
+chmod 0755 "$work/stub-cargo-bin/cargo"
+touch "$work/notices-fixture/Cargo.toml"
+cat > "$work/notices-fixture/THIRD-PARTY-NOTICES.md" <<'MD'
+# Third-Party Notices
+
+<!-- BEGIN KILN-NET CRATES (generated by scripts/kiln-net-notices.py from net/Cargo.lock) -->
+<!-- END KILN-NET CRATES -->
+
+## MIT License
+## Apache License 2.0
+## ISC License
+MD
+
+env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" \
+  "$notices_script" --write \
+  --manifest "$work/notices-fixture/Cargo.toml" \
+  --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md" >/dev/null
+grep -q '| `alpha` | `1.2.3` | `Apache-2.0 AND ISC` |' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" \
+  || fail "kiln-net-notices.py did not emit linked runtime crate alpha"
+grep -q 'Copyright (c) 2020 Alpha Contributors' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" \
+  || fail "kiln-net-notices.py did not extract license file copyright line for alpha"
+grep -q 'Copyright 2024 Example Org\. All rights reserved\.' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" \
+  || fail "kiln-net-notices.py did not extract second copyright line for alpha"
+grep -q -- '- `gamma`: Copyright Jane Doe$' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" \
+  || fail "kiln-net-notices.py did not strip email from Cargo.toml authors for gamma"
+if grep -q 'jane@example.com' "$work/notices-fixture/THIRD-PARTY-NOTICES.md"; then
+  fail "kiln-net-notices.py leaked Cargo.toml author email address"
+fi
+for excluded in pm-macro pm-only-dep build-only dev-only; do
+  if grep -q "$excluded" "$work/notices-fixture/THIRD-PARTY-NOTICES.md"; then
+    fail "kiln-net-notices.py unexpectedly included non-runtime crate $excluded"
+  fi
+done
+env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" \
+  "$notices_script" --check \
+  --manifest "$work/notices-fixture/Cargo.toml" \
+  --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md" >/dev/null
+ok "kiln-net-notices.py writes linked runtime crates and copyright notices, strips Cargo.toml emails, and passes --check"
+
+sed 's/| `alpha` |/| `alpha-stale` |/' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" > "$work/stale-notices.md"
+expect_fail "kiln-net-notices.py --check refuses stale crate table" "out of date with net/Cargo\.lock" \
+  env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" "$notices_script" --check \
+  --manifest "$work/notices-fixture/Cargo.toml" --notices "$work/stale-notices.md"
+
+expect_fail "kiln-net-notices.py --check refuses non-Apache-2.0 crate with no copyright notice" "has no copyright notice" \
+  env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" STUB_CARGO_NO_NOTICE=1 \
+  "$notices_script" --check --manifest "$work/notices-fixture/Cargo.toml" \
+  --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md"
+
+printf 'Upstream attribution\n' > "$work/notices-fixture/crates/beta/NOTICE"
+expect_fail "kiln-net-notices.py --check refuses unhandled Apache-2.0 NOTICE file" "ships upstream NOTICE file" \
+  env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" \
+  "$notices_script" --check --manifest "$work/notices-fixture/Cargo.toml" \
+  --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md"
+rm -f "$work/notices-fixture/crates/beta/NOTICE"
+
+grep -v '^## ISC License$' "$work/notices-fixture/THIRD-PARTY-NOTICES.md" > "$work/missing-lic-notices.md"
+expect_fail "kiln-net-notices.py --check refuses missing required license text" "uncovered third-party crate licenses" \
+  env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" "$notices_script" --check \
+  --manifest "$work/notices-fixture/Cargo.toml" --notices "$work/missing-lic-notices.md"
+
+expect_fail "kiln-net-notices.py --check refuses uncovered SPDX license" "uncovered third-party crate licenses" \
+  env PATH="$work/stub-cargo-bin:$PATH" STUB_CRATES_DIR="$work/notices-fixture/crates" STUB_CARGO_BAD_LIC="GPL-3.0-only" \
+  "$notices_script" --check --manifest "$work/notices-fixture/Cargo.toml" \
+  --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md"
 
 printf 'release-contract: %d checks passed\n' "$pass"

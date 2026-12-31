@@ -1,0 +1,287 @@
+namespace kiln.client
+
+/// 5 minutes: how long a failed private path to a worker is skipped before trying it again,
+/// matching `UNREACHED_MS` on the server.
+const PRIVATE_FAIL_TTL_MS: i64 = 300_000
+
+/// 25 s tripwire for `kiln-net connect` to answer one worker dial request: covers cold
+/// `GET /v1/relay` (10 s) + `CONNECT_TIMEOUT` (5 s) + `HANDSHAKE_TIMEOUT` (10 s) inside `kiln-net`.
+const DIAL_TIMEOUT_NS: u64 = 25_000_000_000
+
+/// 50 ms grace poll for `kiln-net connect`'s initial `path` line on sub-millisecond loopback transfers.
+const PATH_GRACE_NS: u64 = 50_000_000
+
+/// What this client needs in order to open tunnels with `kiln-net connect`.
+pub struct TunnelConfig {
+    pub helper: str
+    pub relay: str
+    pub team: str
+    pub folder: str
+    pub name: str
+}
+
+@derive(std.Json)
+struct ConnectWorkerReq {
+    worker: str
+    net: str
+    pass: str
+}
+
+@derive(std.Json)
+struct ConnectEvent {
+    worker: str = ""
+    url: str = ""
+    error: str = ""
+    path: str = ""
+}
+
+/// Whether a kiln server URL points at loopback (`127.0.0.0/8`, `localhost`, or `[::1]`).
+/// Used only to decide whether to pre-start `kiln-net connect` before asking a remote server;
+/// rejects userinfo (`@`) and non-loopback hostnames like `127.example.net`.
+pub fn is_loopback_url(url: str) -> bool {
+    let lo = kiln.wire.ascii_lower(url.trim())
+    let rest = if lo.starts_with("http://") {
+        lo[7..lo.len()].clone()
+    } else if lo.starts_with("https://") {
+        lo[8..lo.len()].clone()
+    } else {
+        return false
+    }
+    // Extract the authority (up to '/', '?', or '#') and reject userinfo ('@').
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            end = i
+            break
+        }
+    }
+    let auth = rest[0..end].clone()
+    if auth.is_empty() || auth.contains("@") { return false }
+    if auth.starts_with("[") {
+        return auth == "[::1]" || auth.starts_with("[::1]:")
+    }
+    let parts = auth.split(":")
+    if parts.len() > 2 { return false }
+    let host = parts[0]
+    if host == "localhost" { return true }
+    if kiln.wire.parse_ipv4_literal(host) is .Some(ip) {
+        return ((ip >> 24) & 0xFF) == 127
+    }
+    false
+}
+
+/// Reads this client's registered machine name from `$folder/name` (falling back to `/etc/hostname`).
+pub fn read_client_name(folder: str) -> str needs { std.sys.Fs } {
+    let saved = ((try std.sys.Fs.read_text("$folder/name")).ok() ?? "").trim()
+    if !saved.is_empty() && kiln.wire.is_name(saved) { return saved }
+    let host = ((try std.sys.Fs.read_text("/etc/hostname")).ok() ?? "").trim()
+    if !host.is_empty() && kiln.wire.is_name(host) { return host }
+    ""
+}
+
+/// Returns the tunnel configuration when this client has a team key, a network key, a machine name,
+/// and `kiln-net` beside `kiln`.
+pub fn detect_tunnel_config(machine: Machine) -> Option<TunnelConfig> needs { std.sys.Fs, std.sys.Process } {
+    let team = ((try std.sys.Fs.read_text("${machine.folder}/team")).ok() ?? "").trim()
+    if !kiln.team.is_public_key(team) { return .None }
+    let has_net_key = match (try std.sys.Fs.stat("${machine.folder}/net.key")).ok() {
+        .Some(st) => st.kind == .File
+        .None => false
+    }
+    if !has_net_key { return .None }
+    let .Some(helper) = kiln.team.find_helper() else { return .None }
+    let name = read_client_name(machine.folder)
+    if name.is_empty() { return .None }
+    .Some(TunnelConfig { helper, relay: machine.server.clone(), team, folder: machine.folder.clone(), name })
+}
+
+/// Whether the private path to `worker` failed within the last 5 minutes.
+/// Ignores unreadable or malformed cache files.
+pub fn private_path_failed_recently(folder: str, worker: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if !kiln.wire.is_name(worker) { return false }
+    let raw = ((try std.sys.Fs.read_text("$folder/net/$worker")).ok() ?? "").trim()
+    if raw.is_empty() { return false }
+    let .Some(ts) = (try std.num.parse_i64(raw)).ok() else { return false }
+    now_ms >= ts && now_ms - ts < PRIVATE_FAIL_TTL_MS
+}
+
+/// Records that the private path to `worker` could not connect at `now_ms`.
+pub fn remember_private_path_failed(folder: str, worker: str, now_ms: i64) needs { std.sys.Fs } {
+    if !kiln.wire.is_name(worker) { return }
+    let _ = try std.sys.Fs.make_dir_all("$folder/net")
+    let _ = try std.sys.Fs.write_atomic("$folder/net/$worker", std.bytes.of_str("$now_ms\n"))
+}
+
+/// Holds an optional `kiln-net connect` child for one cargo command, handling multiple workers if a
+/// build is reassigned and tracking each worker's local loopback URL and reported path (`direct`/`relayed`).
+pub linear struct TunnelClient {
+    cfg: Option<TunnelConfig>
+    child: Option<std.sys.IoChild>
+    reader: kiln.team.LineReader
+    urls: Map<str, str>
+    paths: Map<str, str>
+}
+
+pub fn TunnelClient.new(cfg: Option<TunnelConfig>) -> TunnelClient {
+    TunnelClient { cfg: cfg.clone(), child: .None, reader: kiln.team.LineReader {}, urls: Map.new(), paths: Map.new() }
+}
+
+fn abort_opt(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt {
+        .Some(c) => std.sys.IoChild.abort(move c)
+        .None => {}
+    }
+}
+
+fn put_child(mut tc: TunnelClient, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut tc.child, .Some(move c))
+    abort_opt(move old)
+}
+
+fn start_connect(mut tc: TunnelClient) -> Result<(), str> needs { std.sys.Process } {
+    if tc.child.is_some() { return .Ok(()) }
+    let .Some(cfg) = tc.cfg else { return .Err("this computer is not configured for tunnels") }
+    let c = std.sys.command(cfg.helper)
+    c.args = [
+        "connect"
+        "--relay"
+        cfg.relay.clone()
+        "--team"
+        cfg.team.clone()
+        "--folder"
+        cfg.folder.clone()
+        "--name"
+        cfg.name.clone()
+    ]
+    let child = try {
+        std.sys.spawn_io(c, std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Inherit
+            own_group: false
+            reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not start kiln-net connect ($kind)")
+    }
+    tc.reader = kiln.team.LineReader {}
+    put_child(mut tc, move child)
+    .Ok(())
+}
+
+/// Starts `kiln-net connect` early so relay connection overlaps with `POST /v1/asks`.
+pub fn TunnelClient.start_early(mut tc: TunnelClient) needs { std.sys.Process } {
+    let _ = start_connect(mut tc)
+}
+
+fn apply_connect_line(mut tc: TunnelClient, line: str) -> Option<ConnectEvent> {
+    if line.is_empty() { return .None }
+    let .Some(ev) = (try std.json.decode<ConnectEvent>(line)).ok() else { return .None }
+    if !ev.worker.is_empty() {
+        if !ev.url.is_empty() { tc.urls.insert(ev.worker.clone(), ev.url.clone()) }
+        if !ev.path.is_empty() { tc.paths.insert(ev.worker.clone(), ev.path.clone()) }
+    }
+    .Some(ev)
+}
+
+/// Reads any complete stdout lines already emitted by `kiln-net connect`, waiting up to `first_wait_ns`
+/// for the first line and polling non-blockingly for any further buffered lines.
+pub fn TunnelClient.drain(mut tc: TunnelClient, first_wait_ns: u64 = 0) needs { std.sys.Clock, std.sys.Process } {
+    let .Some(c) = std.mem.replace(mut tc.child, .None) else { return }
+    let wait = first_wait_ns
+    loop {
+        match tc.reader.next(mut c, wait) {
+            .Line(line) => {
+                let _ = apply_connect_line(mut tc, line)
+                wait = 0
+            }
+            .Timeout | .Eof => break
+        }
+    }
+    put_child(mut tc, move c)
+}
+
+/// Opens (or reuses) a tunnel to `worker` and returns its local `http://127.0.0.1:<port>` URL.
+pub fn TunnelClient.dial(
+    mut tc: TunnelClient
+    worker: str
+    net: str
+    pass: str
+    signals: std.sys.SignalWatcher
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { Interrupted } {
+    if tc.urls.lookup(worker) is .Some(existing) {
+        tc.drain(0)
+        return .Ok(existing)
+    }
+    if start_connect(mut tc) is .Err(e) { return .Err(e) }
+    let req_line = "${std.json.encode(ConnectWorkerReq { worker: worker.clone(), net: net.clone(), pass: pass.clone() })}\n"
+    let .Some(c) = std.mem.replace(mut tc.child, .None) else {
+        return .Err("tunnel helper is not running")
+    }
+    if (try c.write_all(std.bytes.of_str(req_line))).is_err() {
+        std.sys.IoChild.abort(move c)
+        tc.reader = kiln.team.LineReader {}
+        tc.urls.clear()
+        tc.paths.clear()
+        return .Err("could not send worker details to kiln-net connect")
+    }
+    let deadline = std.sys.Clock.now() + DIAL_TIMEOUT_NS
+    loop {
+        if (try check_signals(signals)).is_err() {
+            put_child(mut tc, move c)
+            fail Interrupted {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            put_child(mut tc, move c)
+            return .Err("timed out opening tunnel to $worker")
+        }
+        let slice = std.num.min(200_000_000, deadline - now)
+        match tc.reader.next(mut c, slice) {
+            .Timeout => continue
+            .Eof => {
+                std.sys.IoChild.abort(move c)
+                tc.reader = kiln.team.LineReader {}
+                tc.urls.clear()
+                tc.paths.clear()
+                return .Err("no answer from the relay")
+            }
+            .Line(line) => {
+                if apply_connect_line(mut tc, line) is .Some(ev) && ev.worker == worker {
+                    if !ev.url.is_empty() {
+                        put_child(mut tc, move c)
+                        return .Ok(ev.url)
+                    }
+                    if !ev.error.is_empty() {
+                        put_child(mut tc, move c)
+                        return .Err(ev.error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the latest path reported by `kiln-net connect` for `worker` (`"direct"` or `"relayed"`),
+/// or `""` when the helper has not reported a path.
+pub fn TunnelClient.path_of(mut tc: TunnelClient, worker: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    tc.drain(0)
+    if tc.paths.lookup(worker).is_none() {
+        tc.drain(PATH_GRACE_NS)
+    }
+    tc.paths.lookup(worker) ?? ""
+}
+
+/// Ends `kiln-net connect` immediately once the command is done so every tunnel command does not
+/// wait for QUIC's ~3*RTT draining window (`ep.close()` measured 113.7 ms at 40 ms RTT).
+pub fn TunnelClient.close(move tc: TunnelClient) needs { std.sys.Process } {
+    let TunnelClient { cfg: _, child, reader: _, urls: _, paths: _ } = move tc
+    match move child {
+        .Some(c) => {
+            c.close_stdin()
+            std.sys.IoChild.abort(move c)
+        }
+        .None => {}
+    }
+}

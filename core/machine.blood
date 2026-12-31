@@ -6,6 +6,15 @@ pub shareable extern service Native {
     fn become_env(args: [u8], env: [u8]) -> i32 = "kiln_become_env"
     fn load() -> f64 = "kiln_load"
     fn cores() -> u32 = "kiln_cores"
+    fn tailnet_ipv4_bits() -> u32 = "kiln_tailnet_ipv4"
+}
+
+/// Returns this machine's active tailnet IPv4 address (`100.64.0.0/10`) in the current network
+/// namespace, or `""` when no tailnet interface is up.
+pub fn tailnet_ipv4() -> str needs { Native } {
+    let ip = Native.tailnet_ipv4_bits()
+    if ip == 0 { return "" }
+    "${(ip >> 24) & 255}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
 }
 
 fn pack_nul_strings(items: Vec<str>) -> std.bytes.Bytes {

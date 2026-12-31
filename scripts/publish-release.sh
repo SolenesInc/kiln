@@ -186,8 +186,8 @@ curl -fsSL https://github.com/${repo}/releases/latest/download/install.sh | sh
 
 ### Assets
 
-- \`kiln-linux-x86_64.tar.gz\` — Linux x86_64 client, \`cargo\` wrapper, and worker build-image recipe
-- \`kiln-macos-arm64.tar.gz\` — macOS arm64 client and \`cargo\` wrapper
+- \`kiln-linux-x86_64.tar.gz\` — Linux x86_64 \`kiln\` and \`kiln-net\` binaries, \`cargo\` wrapper, and worker build-image recipe
+- \`kiln-macos-arm64.tar.gz\` — macOS arm64 \`kiln\` and \`kiln-net\` binaries and \`cargo\` wrapper
 - \`SHA256SUMS\` — SHA-256 checksums for both archives
 - \`install.sh\` — downloads, verifies and installs the archive for your platform
 

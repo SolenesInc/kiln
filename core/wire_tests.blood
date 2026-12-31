@@ -226,3 +226,43 @@ test "Beat and Progress default new Rust-download fields for mixed-version compa
     assert p.doing == ""
     assert p.state == "building"
 }
+
+test "optional team key wire fields on Join, Joined, Joining, and Code preserve backward compatibility" {
+    let old_join = std.json.decode_bytes<Join>(std.bytes.of_str("{\"name\":\"box\",\"role\":\"worker\"}"))?
+    assert old_join == Join { name: "box", role: "worker", net: "" }
+
+    let old_joined = std.json.decode_bytes<Joined>(std.bytes.of_str("{\"approved\":false,\"code\":\"84ef67ca\"}"))?
+    assert old_joined == Joined { approved: false, code: "84ef67ca", net: false }
+
+    let old_code = std.json.decode_bytes<Code>(std.bytes.of_str("{\"code\":\"84ef67ca\"}"))?
+    assert old_code == Code { code: "84ef67ca", pass: "" }
+
+    let j = Joining { role: "client", name: "laptop", net: std.text.repeat("a", 64) }
+    assert std.json.decode_bytes<Joining>(std.bytes.of_str(std.json.encode(j)))? == j
+}
+
+test "optional tunnel wire fields on Ask, Beat, Turn, Lost, Took, Status, and RelayInfo preserve compatibility" {
+    let old_ask = "{\"key\":\"${std.text.repeat("a", 64)}\",\"worktree\":\"/wt\",\"profile\":\"dev\",\"target\":\"x86_64-unknown-linux-gnu\",\"image\":\"ubuntu-24.04\",\"rust\":\"1.100.0\",\"command\":\"cargo check\",\"here\":false,\"cores\":4,\"load\":0.0}"
+    let a = std.json.decode_bytes<Ask>(std.bytes.of_str(old_ask))?
+    assert !a.tunnels
+
+    let old_beat = "{\"url\":\"http://127.0.0.1:4380\",\"image\":\"ubuntu-24.04-1\",\"rusts\":[\"1.100.0\"],\"targets\":[\"x86_64-unknown-linux-gnu\"],\"cores\":16,\"places\":4,\"load\":0.5,\"free_cores\":15.5,\"free_memory_gb\":32,\"free_disk_gb\":200,\"closed\":\"\",\"building\":[],\"ended\":[],\"dropped\":[]}"
+    let b = std.json.decode_bytes<Beat>(std.bytes.of_str(old_beat))?
+    assert !b.tunnel
+
+    let old_turn = "{\"ask\":1,\"state\":\"yours\",\"worker\":\"den\",\"url\":\"\"}"
+    let t = std.json.decode_bytes<Turn>(std.bytes.of_str(old_turn))?
+    assert t.net == "" && t.pass == ""
+
+    let old_lost = "{\"worker\":\"den\",\"reached\":false}"
+    let l = std.json.decode_bytes<Lost>(std.bytes.of_str(old_lost))?
+    assert l.why == ""
+
+    let old_took = "{\"preparing_ms\":10}"
+    let k = std.json.decode_bytes<Took>(std.bytes.of_str(old_took))?
+    assert k.path == ""
+
+    let ri = RelayInfo { udp_port: 7840, cert: "PEM", pass: std.text.repeat("f", 128) }
+    assert std.json.decode_bytes<RelayInfo>(std.bytes.of_str(std.json.encode(ri)))? == ri
+    assert std.json.decode_bytes<RelayInfo>(std.bytes.of_str("{}"))? == RelayInfo {}
+}

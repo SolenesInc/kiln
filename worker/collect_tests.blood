@@ -75,8 +75,10 @@ test "worker collect caches across unlink+relink, verifies store, sweeps abandon
         defer std.sync.Shared.release_mutex(move cache)
 
         // 1. Build 1 in racily-clean window: does NOT persist entry; sweeps orphan AND leaked .tmp.* pair!
-        let real_now = std.sys.Clock.wall().ns
-        provide { WorkerWallClock(real_now) } {
+        // Anchor the fake clock to shared_rlib's filesystem mtime rather than a later wall-clock read so
+        // heavy host load between write_text() and collect() cannot drift past the 2 s racily-clean window.
+        let file_mtime = try { std.sys.Fs.stat(shared_rlib)?.modified.ns } catch { _ => { assert false; return } }
+        provide { WorkerWallClock(file_mtime) } {
             let progs1 = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { assert false; return } }
             assert progs1.len() == 2
         }
@@ -88,7 +90,7 @@ test "worker collect caches across unlink+relink, verifies store, sweeps abandon
 
         // 2. After > 2 s: build 2 populates persistent KitCache; then unlink+relink (bumping st_ctime!)
         //    AND make shared_rlib unreadable (chmod 000): build 3 MUST hit KitCache without opening the file!
-        let future = real_now + 10_000_000_000
+        let future = file_mtime + 10_000_000_000
         provide { WorkerWallClock(future) } {
             let progs2 = try { collect(store, "own", req, msgs, w, cache)? } catch { _ => { assert false; return } }
             assert std.sync.Shared.with_mutex(cache, { mut kc => kc.entries.len() }) == 1
@@ -145,6 +147,153 @@ test "worker collect caches across unlink+relink, verifies store, sweeps abandon
             assert plain_progs.len() == 1
             assert plain_progs[0].kit.is_none()
             assert plain_progs[0].size == 41
+        }
+    } }
+}
+
+fn push_test_bsd_member(mut out: std.bytes.Bytes, name: str, payload: [u8]) {
+    let name_bytes = std.bytes.of_str(name)
+    let ext_len = name_bytes.len() + 1
+    while (out.len() + 60 + ext_len) % 8 != 0 { ext_len += 1 }
+    let ar_size = ext_len + payload.len()
+    let hdr_name = "#1/$ext_len"
+    out.push_str(hdr_name)
+    for _ in hdr_name.len()..16 { out.push_byte(' ') }
+    out.push_str("0           0     0     100644  ")
+    let sz = "$ar_size"
+    out.push_str(sz)
+    for _ in sz.len()..10 { out.push_byte(' ') }
+    out.push_byte('`')
+    out.push_byte('\n')
+    out.push_bytes(name_bytes)
+    for _ in name_bytes.len()..ext_len { out.push_byte(0) }
+    out.push_bytes(payload)
+    if (ar_size & 1) == 1 { out.push_byte('\n') }
+}
+
+fn test_macho(seed: u8, n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + n)
+    b.push_byte(0xcf)
+    b.push_byte(0xfa)
+    b.push_byte(0xed)
+    b.push_byte(0xfe)
+    for i in 0..n { b.push_byte(((i + seed.to_u64()) % 251).to_u8()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn write_test_rlib(path: str, rmeta: str, suffix: str, obj1: [u8], obj2: [u8], obj3: [u8]) needs { std.sys.Fs } {
+    let ar = std.bytes.Bytes.new()
+    ar.push_str("!<arch>\n")
+    push_test_bsd_member(mut ar, "__.SYMDEF", std.bytes.of_str("symdef-$suffix"))
+    push_test_bsd_member(mut ar, "lib.rmeta", std.bytes.of_str(rmeta))
+    push_test_bsd_member(mut ar, "lib.rmeta-link", test_macho(99, 16))
+    push_test_bsd_member(mut ar, "demo-123.u1.$suffix.rcgu.o", obj1)
+    push_test_bsd_member(mut ar, "demo-123.u2.$suffix.rcgu.o", obj2)
+    push_test_bsd_member(mut ar, "demo-123.u3.$suffix.rcgu.o", obj3)
+    let _ = try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move ar))
+}
+
+test "worker collect splits positional rlibs into member archives, reuses unchanged objects across suffix renames, and keeps -force_load whole" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-collect-rlib-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = kiln.pieces.Store { dir: "$root/pieces" }
+        let target_dir = "$root/target"
+        let kits_dir = "$root/kits"
+        let _ = try std.sys.Fs.make_dir_all("$target_dir/debug")
+        let _ = try std.sys.Fs.make_dir_all("$kits_dir/.pool")
+
+        let obj1 = test_macho(1, 2000)
+        let obj2 = test_macho(2, 2000)
+        let obj3_v1 = test_macho(3, 2000)
+        let obj3_v2 = test_macho(4, 2000)
+        let forced = "$kits_dir/.pool/forced.rlib"
+        write_test_rlib(forced, "forced-rmeta", "s0", obj1, obj2, obj3_v1)
+
+        let id1 = "00000000000000000000000000000011"
+        let rlib_v1 = "$kits_dir/.pool/rlib_v1.rlib"
+        write_test_rlib(rlib_v1, "rmeta-v1-large-metadata", "aaaa111", obj1, obj2, obj3_v1)
+        let _ = try std.sys.write_text("$target_dir/debug/app", "KILNKIT $id1\n")
+        let _ = try std.sys.Fs.make_dir_all("$kits_dir/$id1/in")
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(rlib_v1), std.path.OsPath.from_str("$kits_dir/$id1/in/1-libdemo.rlib"))
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(forced), std.path.OsPath.from_str("$kits_dir/$id1/in/2-libforced.rlib"))
+        let _ = try std.sys.write_text("$kits_dir/$id1/args", "IN/1-libdemo.rlib\n-Xlinker\n-force_load\n-Xlinker\nIN/2-libforced.rlib\n")
+
+        let req = kiln.wire.Request {
+            root: "/src"
+            dir: "/src"
+            workspace: "/src"
+            target_dir: "/target"
+            target: "aarch64-apple-darwin"
+            rust: "1.100.0"
+            args: ["build"]
+            env: []
+            files: []
+        }
+        let msgs = "${artifact_line("/target/debug/app", "app")}\n"
+        let w = Writable { target: target_dir.clone(), kits: kits_dir.clone(), mbx: "$root/mbx", zig: "$root/zig" }
+        let cache = std.sync.Shared.new_mutex(KitCache.new())
+        defer std.sync.Shared.release_mutex(move cache)
+
+        let p1 = try { collect(store, "own", req, msgs, w, cache, 4)? } catch { _ => { assert false; return } }
+        let .Some(k1) = p1[0].kit else { assert false; return }
+        // Positional rlib expanded into FILELIST of 3 member .a files; -force_load rlib stayed intact.
+        assert k1.args.len() == 5
+        assert k1.args[0].starts_with("FILELIST/")
+        assert k1.args[1] == "-Xlinker" && k1.args[2] == "-force_load" && k1.args[4] == "IN/2-libforced.rlib"
+
+        let member_pieces_1: Set<str> = Set.new()
+        let saw_forced = false
+        for f in k1.inputs {
+            if f.path == "2-libforced.rlib" { saw_forced = true }
+            if f.path.ends_with("-m.a") {
+                for pc in f.pieces { let _ = member_pieces_1.insert(pc.clone()) }
+            }
+        }
+        assert saw_forced
+        assert member_pieces_1.len() == 3
+
+        // Rebuild rlib with changed lib.rmeta, changed __.SYMDEF, renamed CGU suffixes on ALL 3 objects,
+        // and only obj3 changed -> 2 of the 3 member piece checksums MUST stay identical!
+        let rlib_v2 = "$kits_dir/.pool/rlib_v2.rlib"
+        write_test_rlib(rlib_v2, "rmeta-v2-completely-different-bytes", "bbbb222", obj1, obj2, obj3_v2)
+        let _ = try std.sys.Fs.remove("$kits_dir/$id1/in/1-libdemo.rlib")
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(rlib_v2), std.path.OsPath.from_str("$kits_dir/$id1/in/1-libdemo.rlib"))
+
+        let p2 = try { collect(store, "own", req, msgs, w, cache, 4)? } catch { _ => { assert false; return } }
+        let .Some(k2) = p2[0].kit else { assert false; return }
+        let reused: u64 = 0
+        let changed: u64 = 0
+        for f in k2.inputs {
+            if f.path.ends_with("-m.a") {
+                if member_pieces_1.contains(f.pieces[0]) { reused += 1 } else { changed += 1 }
+            }
+        }
+        assert reused == 2
+        assert changed == 1
+
+        // Regression: same pooled rlib inode used under -force_load in kit 1 and positionally in kit 2
+        // (and vice versa across builds) must NOT poison KitCache and disable rlib splitting.
+        let future_ns = (try { std.sys.Fs.stat(forced)?.modified.ns } catch { _ => 0 }) + 10_000_000_000
+        let id2 = "00000000000000000000000000000012"
+        let _ = try std.sys.write_text("$target_dir/debug/app2", "KILNKIT $id2\n")
+        let _ = try std.sys.Fs.make_dir_all("$kits_dir/$id2/in")
+        let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(forced), std.path.OsPath.from_str("$kits_dir/$id2/in/1-libforced.rlib"))
+        let _ = try std.sys.write_text("$kits_dir/$id2/args", "IN/1-libforced.rlib\n")
+        let two_msgs = "${artifact_line("/target/debug/app", "app")}\n${artifact_line("/target/debug/app2", "app2")}\n"
+        provide { WorkerWallClock(future_ns) } {
+            let both1 = try { collect(store, "own", req, two_msgs, w, cache, 4)? } catch { _ => { assert false; return } }
+            let .Some(bk2) = both1[1].kit else { assert false; return }
+            assert bk2.args.len() == 1 && bk2.args[0].starts_with("FILELIST/")
+            // Reverse order: app2 positional first, app -force_load second, then app2 positional again.
+            let rev_msgs = "${artifact_line("/target/debug/app2", "app2")}\n${artifact_line("/target/debug/app", "app")}\n"
+            let both2 = try { collect(store, "own", req, rev_msgs, w, cache, 4)? } catch { _ => { assert false; return } }
+            let .Some(rk1) = both2[0].kit else { assert false; return }
+            assert rk1.args.len() == 1 && rk1.args[0].starts_with("FILELIST/")
+            let again = try { collect(store, "own", req, "${artifact_line("/target/debug/app2", "app2")}\n", w, cache, 4)? } catch { _ => { assert false; return } }
+            let .Some(ak) = again[0].kit else { assert false; return }
+            assert ak.args.len() == 1 && ak.args[0].starts_with("FILELIST/")
         }
     } }
 }

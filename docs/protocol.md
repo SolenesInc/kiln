@@ -8,13 +8,30 @@ side relies on.
 
 ```mermaid
 flowchart LR
-  C["client<br/>cargo wrapper"] -- "1 ask, poll" --> S["server<br/>choice, queue, homes,<br/>index, approved machines"]
+  C["client<br/>cargo wrapper"] -- "1 ask, poll" --> R["kiln-net relay<br/>public port"]
+  R -- "all other requests" --> S["server<br/>loopback"]
   W["workers<br/>image, sandbox, results"] -- "report every 3 s,<br/>check a ticket" --> S
-  C -- "2 files, 3 result" --> W
+  C -. "private path (first)" .-> W
+  CH["kiln-net connect"] <== "relayed, E2E TLS 1.3" ==> R
+  R <== " " ==> WH["kiln-net serve"]
+  CH <-. "direct UDP (NAT traversal)" .-> WH
+  C -- "local HTTP" --> CH
+  WH -- "local HTTP" --> W
 ```
 
-The server never sees a project's files or a result. The client opens every connection, and the worker only
-listens. A worker never calls a client.
+The server never sees a project's files or a result in plaintext. Over a private network (tailnet or loopback),
+the client opens plain HTTP directly to the worker and starts no helper. Otherwise, `kiln-net connect` on the
+client and `kiln-net serve` on the worker establish an end-to-end encrypted QUIC/TLS 1.3 tunnel (direct UDP when
+NATs allow it, or relayed through `kiln-net relay` on the server). A worker never calls a client.
+
+When `kiln-net` is installed beside `kiln`, `kiln server` starts `kiln-net relay` on `--port` (bound to
+`127.0.0.1` with `--local yes`, or `0.0.0.0` otherwise) and itself listens on an ephemeral loopback port; if
+`kiln-net relay` exits, `kiln server` stops with an error so its supervisor restarts both. Pass `--relay off` to
+run today's HTTP-only server without starting a relay, and `--udp-port N` to also run the QUIC Address Discovery
+(QAD) UDP listener (storing its self-signed certificate in `<folder>/relay-cert.pem` and key in
+`<folder>/relay-key.pem`, mode 600). `GET /v1/relay` (authenticated with any approved `client` or `worker` bearer
+key; HTTP 403 for `reader` keys or unapproved keys) serves `{udp_port, cert, pass}` (that machine's own signed team
+pass) and is also the server admission check that `kiln-net relay` calls before accepting any WebSocket relay upgrade.
 
 ## Names
 
@@ -36,21 +53,152 @@ If you change what a request means, what the sandbox sets, or how a result is re
 
 ## A machine joins
 
-1. `kiln join client` makes 32 random bytes, the machine's key, and keeps them in the machine's kiln folder with
-   mode 600. It sends the key and a name to `POST /v1/join`. The server keeps the key's SHA-256 only.
-2. The server answers a short code, which the machine prints.
-3. `kiln approve CODE` sends the code with `KILN_ADMIN_TOKEN`. From then on, the server accepts the key as
-   `Authorization: Bearer`.
-4. `kiln revoke NAME` deletes the key, the machine's tickets, and as a worker its homes and results.
+1. Optionally, an administrator creates a team key once with `kiln team`. It calls `kiln-net key $KILN_HOME/team.key`
+   to create a 32-byte Ed25519 key pair (mode 600, never overwritten on repeat runs) and prints the **team address**
+   `<server>#<team-public-key>` (64 lowercase hex characters after `#`). The private half stays on the administrator's
+   computer.
+2. `kiln join client [SERVER] [--name NAME]` makes 32 random bytes, the machine's bearer key, and keeps them in
+   `$KILN_HOME/key` with mode 600. It saves only the plain server URL (without `#<team-public-key>`) in
+   `$KILN_HOME/server`, saves the registered machine name in `$KILN_HOME/name`, and sends the key, name and role
+   to `POST /v1/join` (`Join { name, role, net }`). The server keeps the bearer key's SHA-256 only.
+   - When given a team address (as `SERVER` or in `KILN_SERVER`), `kiln` strips the `#<team-public-key>` fragment before
+     any HTTP call or log line, keeps the public team key in `$KILN_HOME/team`, creates (or reuses) a 32-byte Ed25519
+     network key in `$KILN_HOME/net.key` (mode 600) via `kiln-net key`, and sends its 64-character lowercase hex public
+     half in `Join.net`.
+   - When joining without a team address (or from an older `kiln`), `Join.net` is empty and no helper is needed.
+3. The server answers `Joined { approved, code, net }` (`net: true` on servers that understand network keys).
+   - For a join with `Join.net`, the approval code is the 80-bit fingerprint of the exact text that a pass signs:
+     `kiln member 1\n<role>\n<name>\n<public-network-key>\n`, encoded as the first 10 bytes (80 bits) of its SHA-256 in
+     four groups of four Crockford Base32 characters (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, e.g. `K7QF-M2XD-9RTA-B4NW`).
+     The joining machine recomputes this fingerprint locally, refuses a mismatched code from the server, and prints its
+     own fingerprint.
+   - For a join without `Join.net`, the server generates an 8-character random hex code as before. A joining machine
+     without a team address (or talking to an older server with `Joined.net == false`) refuses any server reply that
+     looks like a fingerprint code (even lowercased or wrapped in escapes), so a hostile server cannot trick an admin
+     into signing a team pass for a machine that never joined a team. When an older server answers `Joined.net == false`
+     to a team-address join, `kiln` notes that the server does not support team passes yet and uses the private path only.
+4. `kiln approve CODE` calls `GET /v1/joining/{code}` with `KILN_ADMIN_TOKEN` to fetch `Joining { role, name, net }`.
+   - When `net` is present (or `CODE` has the fingerprint shape), `kiln approve` recomputes the 80-bit fingerprint from
+     `(role, name, net)` and refuses to sign or approve if it differs from `CODE` (or if `net` is missing for a
+     fingerprint code), catching a hostile server that swapped the key or identity.
+   - When the fingerprint matches, `kiln approve` requires `$KILN_HOME/team.key` and `kiln-net` (refusing otherwise so
+     a team-joined machine is never approved without a pass), signs `kiln member 1\n<role>\n<name>\n<net>\n` with
+     `kiln-net sign $KILN_HOME/team.key` (128 lowercase hex characters), and sends `POST /v1/approve` with
+     `Code { code, pass }`. The server likewise refuses `POST /v1/approve` with an empty `pass` for any row that has
+     `net`.
+   - When the machine joined without a team address (or runs an older `kiln`), `kiln approve` approves with `pass: ""`
+     and states that the machine gets the private path only. For a non-fingerprint code against an older server that
+     lacks `GET /v1/joining/{code}`, `kiln approve` falls back to `POST /v1/approve` with `pass: ""`.
+   - On approval, the server replaces any older approved row for the same `(name, role)` and records `code = ''` and
+     `pass` (alongside `net`) in `machines` in one transaction. From then on, the server accepts the bearer key as
+     `Authorization: Bearer`.
+5. `kiln revoke NAME` deletes the `machines` row (including `net` and `pass`), the machine's tickets (including any
+   active `reader_tickets`), and as a worker its homes and results.
 
-`kiln worker join SERVER` does steps 1 and 2 for a worker, and more: it first makes the build image with `image/build.sh`
-from the folder above the program, unless that image is there. Then it prints the code, asks again every 2 s until it is
-approved, and works. The same command starts the worker again later. It listens on port 4380 of the machine's tailnet
-address, or where `--listen` says. A worker and a client on one machine have a key each, so each needs its own
+A third role, `reader`, joins with `kiln join reader [SERVER] [--name NAME]` (plain server URL without `#<team-key>`)
+and is approved with `kiln approve CODE`. A `reader` key may call only `POST /v1/find`; every other authenticated
+server route (`GET /v1/relay`, `/v1/status`, `/v1/log`, `/v1/warm`, `/v1/asks*`, `/v1/worker/*`, and admin routes)
+refuses it with HTTP 403.
+
+## CI read-only proxy (`kiln ci-proxy`)
+
+`kiln ci-proxy` is a stateless, disk-free HTTP service that serves finished `x86_64-unknown-linux-gnu` builds to
+GitHub Actions jobs without exposing the kiln server, worker routes, or admin endpoints to the internet.
+
+```mermaid
+sequenceDiagram
+  participant G as GitHub job
+  participant P as kiln ci-proxy
+  participant S as kiln server
+  participant W as Worker
+  G->>G: compute request key offline
+  G->>P: POST /v1/ci/result (Bearer GitHub OIDC JWT)
+  P->>P: verify RS256 signature (in-memory JWKS), iss, aud, exp, repository_id
+  P->>S: POST /v1/find (Bearer reader key)
+  alt held
+    S-->>P: worker, url, read-only ticket (reader_tickets)
+    P->>W: GET /w1/result?key=<key> (Bearer ticket)
+    W->>S: POST /v1/worker/ticket
+    S-->>W: Grant (may_build: false)
+    W-->>P: Result (verified Linux, no Mac kits)
+    P-->>G: CiResult { state: "held", worker, result }
+    G->>P: POST /v1/ci/fetch (bounded <= 8 MB batches)
+    P->>P: check every piece belongs to Result
+    P->>W: POST /w1/fetch
+    W-->>P: framed compressed pieces
+    P-->>G: framed compressed pieces
+  else building
+    S-->>P: Found { state: "building" }
+    P-->>G: CiResult { state: "building" }
+  else none
+    S-->>P: Found { state: "none" }
+    P-->>G: CiResult { state: "none" }
+  end
+```
+
+- **Server (`POST /v1/find` and `reader_tickets`):** accepts `Find { image, key, target }` from an approved `reader`
+  only (HTTP 403 for `client`, `worker`, admin, or unapproved keys). Answers `Found { state, worker, url, ticket, image }`:
+  - `held`: an answering worker with `image` holds `(zone, image, key)` in `results`. Records a read-only ticket in
+    `reader_tickets` (5-minute TTL, matching the worker's `KEEP_MS`) so `POST /v1/worker/ticket` (`grant()`) answers
+    `may_build: false`.
+  - `building`: an answering worker has an active matching build for `(zone, image, key, target)`.
+  - `none`: no answering worker holds or is building the key.
+  `POST /v1/find` never inserts into `builds`, `asks`, `homes`, `runs`, `crates`, `compiled`, or `learned`, and never
+  alters any build's priority.
+- **Worker (`Result.target`):** workers stamp `Result.target = request.target` (defaulting to `""` on older cached
+  results on disk). `kiln ci-proxy` fails closed: it refuses both requests with `target != "x86_64-unknown-linux-gnu"`
+  and any fetched `Result` whose `target` is not `"x86_64-unknown-linux-gnu"`, or whose programs include a link `kit`
+  or `aarch64-apple-darwin/` path.
+- **Token verification:** `kiln ci-proxy` exposes only `GET /` (unauthenticated health check), `POST /v1/ci/result`,
+  and `POST /v1/ci/fetch`; every other path returns HTTP 404. On both `/v1/ci/*` routes, before making any server or
+  worker call, it verifies the `Authorization: Bearer` JWT in memory using `jwt.verify_with` + `tls.rsa_pkcs1_verify`
+  (RSASSA-PKCS1-v1_5 SHA-256):
+  - `alg` must be exactly `"RS256"` (`HS*`, `EdDSA`, `none`, and unknown algorithms are rejected);
+  - signature must verify against an RSA key (`tls.rsa_key_ok`) from the issuer's JWKS cached in memory only
+    (1-hour TTL; refreshes on unknown `kid` rate-limited to once per 60 s; max JWKS response 256 KiB — live GitHub
+    Actions JWKS measured 5,547 bytes on 31 December 2026);
+  - `iss` matches `--issuer` (default `https://token.actions.githubusercontent.com`), `aud` matches `--audience`,
+    `exp` is required and unexpired (`5 s` clock-skew leeway), `nbf` (when present) is satisfied, and `repository_id`
+    is in the configured `--github-repo-id` allowlist (fail-closed if empty).
+- **Piece scoping and worker addressing:** `POST /v1/ci/fetch` verifies every requested piece checksum is listed by
+  `kiln.wire.pieces_of(result)` for the asked `(image, key)` (cached in memory for up to 60 s / 64 entries, re-fetched
+  from the server/worker on miss or ticket expiry) and refuses any foreign piece with HTTP 403 before calling `/w1/fetch`.
+  When `--worker-url NAME=URL` is configured for a worker, `kiln ci-proxy` uses that explicit URL; otherwise it requires
+  `Found.url` to pass `parse_private_worker_url` (`127.0.0.0/8` or `100.64.0.0/10`) to prevent SSRF.
+- **Limits (with receipts):**
+  - Request body: `16 KiB` (`POST /v1/ci/result` is ~130 B; max 64-piece `POST /v1/ci/fetch` is ~4.5 KB; HTTP 413 past cap).
+  - Request head: `16 KiB` (GitHub OIDC JWT in `Authorization` header is ~2–4 KB).
+  - Open connections: default `64` (`--max-conns`, upper bound `10,000` matching `http.MAX_CONNS`; 4 concurrent fetch batches per CI job × up to 8 concurrent jobs = 32, 2× headroom). `kiln ci-proxy` serves requests on `http.serve_on_signals` (one upstream call active at a time, bounding live response memory to one 10 MB piece batch, with 8 s JWKS / 10 s server / 20 s worker-fetch upstream timeouts).
+  - Fetch batch size: max `64` piece hashes per call, `10 MB` response cap (one 8 MB piece + framing/zstd overhead, 10× below 100 MB CDN/proxy limits).
+- **Client CI pickup (`KILN_CI_PROXY`):** when `KILN_CI_PROXY` is set (and `KILN` is not `local`), the `cargo` wrapper
+  computes the canonical `Request` and `key` offline without reading `$KILN_HOME/server` or `$KILN_HOME/key`, never sends
+  source files or the request body, requests a GitHub Actions OIDC token from `ACTIONS_ID_TOKEN_REQUEST_URL` (using
+  `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `audience=<KILN_CI_PROXY>`), and calls `POST /v1/ci/result`. While the proxy
+  answers `"building"`, the client polls every 2 s up to `60 s` (configurable via `KILN_CI_PROXY_WAIT_SECONDS`, capped at
+  300 s; chosen against measured 165–389 s CI compile times and GitHub's 300 s token lifetime). On `"held"`, it fetches
+  missing pieces in bounded `<= 8 MB` batches via `POST /v1/ci/fetch`, verifies every piece's SHA-256, restores binaries
+  and replays warnings/messages. On `"none"`, timeout, error, stopped proxy, or malformed response, it prints one
+  `Kiln Building locally.` line and executes local `cargo`.
+
+`kiln worker join SERVER` does steps 2 and 3 for a worker, and more: it accepts either a plain server URL or a team
+address (`SERVER` with `#<team-public-key>` stripped before any request or log), first makes the build image with
+`image/build.sh` from the folder above the program unless that image is there, prints the code, asks again every 2 s
+until it is approved, and works. The same command starts the worker again later. When `--listen` is omitted, it
+checks active point-to-point network interfaces (`getifaddrs` with `IFF_UP | IFF_POINTOPOINT`, so ISP CGNAT Ethernet
+is never mistaken for a tailnet) for a tailnet IPv4 address (`100.64.0.0/10`) and listens on port
+4380 there; if no tailnet address exists and the worker joined with a team address with `kiln-net` installed, it
+binds an ephemeral loopback port (`127.0.0.1:0`), reports `Beat.url = ""`, and supervises `kiln-net serve` to
+accept authenticated tunnels (restarting `serve` if it exits and reporting `Beat.tunnel = false` until connected).
+A worker without a private address refuses to start if an older server answers `Joined.net == false`. A worker
+with both a private address and a team key runs both listeners so tailnet clients keep the private path while
+off-tailnet clients use tunnels. A worker and a client on one machine have a key each, so each needs its own
 `KILN_HOME`.
 
-An approval replaces an older key with the same name and role. A machine that waits for more than a day is
-forgotten.
+An approval replaces an older key with the same name and role. An already-approved machine that re-joins with a new
+network key (or switches to a new team key in a team address, which atomically rotates `$KILN_HOME/net.key`) enters
+pending approval so it can receive a signed pass; restarting with the same team key and network key keeps it approved.
+Switching to a different plain server URL clears any stale `$KILN_HOME/team`. A machine that waits for more than a day
+is forgotten.
 
 ## A build
 
@@ -75,10 +223,39 @@ sequenceDiagram
       C->>W: GET /w1/progress/{from}?m={m}
     end
   end
-  C->>W: GET /w1/result
+  C->>W: GET /w1/result?key={key}
   C->>W: POST /w1/fetch (pieces that the client lacks)
 ```
 
+- **Path choice and tunnel setup.** `Ask.tunnels` is `true` when the client has `$KILN_HOME/team`, `$KILN_HOME/net.key`,
+  a registered name (`$KILN_HOME/name` or hostname), and `kiln-net` beside `kiln`. The server never offers a worker
+  with `Beat.url == ""` to a client with `Ask.tunnels == false` (neither for new builds, held results, nor coalesced
+  warm builds). When a worker reports `Beat.tunnel == true`, `Turn` carries the worker's `net` and signed `pass` from
+  `machines`.
+  - **Private path first:** `Turn.url` is eligible only if it matches the exact format a worker can listen on —
+    `http://<A.B.C.D>:<PORT>` with nothing after it (`core/wire.blood:parse_private_worker_url`, shared with
+    `--listen`) — where the IPv4 literal is in `127.0.0.0/8` (always), or in `100.64.0.0/10` when this machine has
+    an active point-to-point tailnet interface or cannot use tunnels (for example, a container or WSL routing
+    `100.64.0.0/10` through its host without a team key). A client that can use tunnels requires a local
+    point-to-point tailnet interface before using `100.64.0.0/10`. Any other URL (non-private IP, DNS name,
+    userinfo `@`, extra path) counts as no private path and falls through to the tunnel when available. When eligible
+    and (if a tunnel is also available) `$KILN_HOME/net/<worker>` did not record a failure within the last 5 minutes,
+    the client makes its first call directly to `Turn.url` (with a 1 s TCP connect timeout when a tunnel is also
+    available — slowest measured tailnet reply was 26 ms and a 150 ms WAN TCP handshake needs 150 ms). If it connects,
+    `kiln` starts no helper and reports `Took.path = "private"`. If the first call fails to connect, `kiln` records
+    the timestamp in `$KILN_HOME/net/<worker>` for 5 minutes and falls through to the tunnel on the same turn.
+  - **Encrypted tunnel:** if `Turn.net` and `Turn.pass` are set and the client can use tunnels, `kiln-net connect`
+    verifies the worker's pass against `$KILN_HOME/team` before dialing, connects over iroh QUIC/TLS 1.3 using an
+    ephemeral per-command endpoint key (so concurrent commands never collide on the relay) bound by a
+    `kiln tunnel 1\n<client_ep>\n<worker_ep>\n` signature from `$KILN_HOME/net.key`, and only after mutual pass
+    verification opens a local `127.0.0.1:<port>` listener. Every worker HTTP call keeps going through `Place.url`
+    unchanged. Clients without a tailnet address talking to a non-loopback server start `kiln-net connect` before
+    `POST /v1/asks` so relay setup (~240 ms at 30 ms RTT with the `$KILN_HOME/relay.json` cache, release build)
+    overlaps with scheduling. `kiln-net connect` reports `"relayed"` or `"direct"` as the path changes, which the
+    client sends in `Took.path` and `kiln log` displays (including for cached `held` builds). If neither path
+    succeeds, the client reports `Lost { worker, reached: false, attempt, why }`; the server stores `why` in
+    `unreached` for 5 minutes and `kiln status` displays each worker's available paths (`private network`, `tunnel`,
+    or `private network, tunnel`) alongside any unreachable-worker reasons and retry time.
 - `held`: the worker has the result. After restoring programs and verifying pieces, the client prints
   `Kiln Using cached build from <worker>` and replays any cached warnings.
 - `yours`: the worker builds. The client prints `Kiln Building on <worker>`. If the worker must download a
@@ -252,7 +429,13 @@ each build that it finds a machine for, with the machine that is least busy, and
 `kiln log` shows it.
 
 - The client names the crates that a command needs, with the size of their packed source. Its last call for a build,
-  `POST /v1/asks/{ask}/done`, says how long each part took and how much it sent and fetched.
+  `POST /v1/asks/{ask}/done`, says how long each part took, how much it sent and fetched, and which `path` (`"private"`,
+  `"direct"`, or `"relayed"`) it used.
+- Before a `>= 1 MB` transfer has been measured for a `(client, worker)` pair, a pair that must use a tunnel
+  (`Beat.url == ""` or last recorded `path` is `"direct"`/`"relayed"`) starts at 8 MB/s (8,000 bytes/ms; measured on
+  30 December 2026: relayed QUIC at 40 ms / 100 Mbit/s moved 8.0 MB/s) instead of 0 transfer time. Whenever `Took.path`
+  changes kind (for example from `"private"` to `"relayed"`), the server clears the stored `send` and `fetch` speeds
+  for that pair so the new path's speed replaces the old one instead of blending with it.
 - A worker's report has the time of each crate that it compiled, from mbx's records. The server keeps one time for each
   crate and mode (`check`, `debug`, `release`), whichever machine it came from. A crate that nobody compiled yet counts
   by its size.
@@ -336,11 +519,18 @@ The server keeps a `warm_refs` table of `(repo, ref, dir, command, target, env, 
 
 ### What each side checks
 
+- Over a tunnel, neither `kiln-net connect` nor `kiln-net serve` forwards a single byte before both sides verify a
+  valid team-key-signed `pass` (`kiln member 1\n<role>\n<name>\n<net>\n`) for the expected role and machine name,
+  TLS 1.3 proves the worker holds `Turn.net`, and the client's `kiln tunnel 1\n<client_ep>\n<worker_ep>\n` signature
+  proves the ephemeral endpoint key belongs to the client's `net.key`.
 - The worker asks the server about every ticket that it has not seen. The answer names the address, priority, and
   whether the build is for the worker's own machine (`own_machine`). The
   worker accepts a request only if the request's checksum is the key in that address, `root == "/src"`,
   `target_dir == "/target"`, `dir` and `workspace` stay inside `/src`, and no `Request.env` entry overrides a
-  sandbox-owned variable.
+  sandbox-owned variable. On `GET /w1/result?key=<expected>`, the client names the key of the result it asked for and
+  the worker refuses with HTTP 403 if `<expected>` differs from `Grant.address.key`, preventing a hostile server from
+  substituting another genuine cached result.
+
 - The worker checks every path in a request, and the client checks every path in a result, before it writes
   anything. No path is absolute, contains `..`, or lies under a file or a link.
 - Active `Request.fetches` are sorted deterministically by `(dest, sha256)`, use `https://` URLs (allowing loopback
@@ -349,6 +539,20 @@ The server keeps a `warm_refs` table of `(repo, ref, dir, command, target, env, 
   (no `.git`, `.env`, `.env.*`, or `target/`), and never collide with any path in `Request.files`.
 - After the build, the worker reads programs from the target folder only when the sandbox and all its
   processes are gone. It refuses a program that is a link.
+
+### What a hostile server can and cannot do
+
+| Over a tunnel, a hostile server |  |
+| --- | --- |
+| reads source files, binaries or build output in transit | no, TLS 1.3 runs end to end between client and worker |
+| redirects a client's private path to a host outside the tailnet | no, the client accepts only strict `http://<IPv4>:<port>` in `127.0.0.0/8` (always) or `100.64.0.0/10` (only with a point-to-point tailnet interface, or when this machine cannot use tunnels) |
+| names a host it controls on the client's tailnet as the worker over the private path | yes, the private path is plain HTTP and trusts the server to name the worker; the tailnet's own access rules are the protection |
+| poses as a worker to a client | no, it has no team-signed pass for a worker |
+| poses as a client, to fetch kept binaries or run builds | no, it has no team-signed pass for a client |
+| gives a client another genuine result | no, the worker checks `GET /w1/result?key=<expected>` against `Grant.address.key` |
+| gets a machine of its own approved | no, `kiln approve` recomputes the 80-bit fingerprint code from `(role, name, net)` |
+| sees who builds with whom, when, how much, their network addresses, and the crate names it already gets today | yes |
+| refuses, delays or cuts connections, or brings back a machine that the admin revoked | yes |
 
 ### Who gives up when
 
@@ -361,6 +565,15 @@ The server has no timer. It brings the queue up to date at the start of every re
 | 30 s between a turn and the first call to the worker | The next build gets the turn. |
 | 30 s without a question about progress | The worker stops the build. A client that is stopped with Ctrl-C says so at once. |
 | 5 minutes after a failed Rust download | The worker stops reporting that release in `rust_failed`, so it may be tried again. |
+| 1 s TCP connect on private path (when tunnel is possible) | Client records `$KILN_HOME/net/<worker>` for 5 minutes and switches to the tunnel on the same turn (measured tailnet reply <= 26 ms; 150 ms WAN TCP handshake needs 150 ms). |
+| 15 s for `kiln-net relay` startup | `kiln server` aborts startup if `kiln-net relay` fails to print readiness (normal startup < 100 ms). |
+| 25 s for `kiln-net connect` dial | Tripwire covering `GET /v1/relay` (10 s) + `CONNECT_TIMEOUT` (5 s) + `HANDSHAKE_TIMEOUT` (10 s) inside `kiln-net`. |
+| Immediate `kiln-net connect` close on command exit | `TunnelClient.close` closes stdin and aborts the ephemeral helper immediately (< 1 ms) so every command avoids `iroh`'s ~3×RTT QUIC drain (`ep.close()` measured 7.4 ms at < 1 ms RTT and 113.7 ms at 40 ms RTT on release `kiln-net`). |
+
+**Tunnel transport and overhead receipts (measured 31 December 2026 with release `kiln-net`):**
+- **Congestion control (BBRv3 over Cubic):** Across 4 direct-UDP NAT-traversed conditions (5 cold builds each, 54.3 MB debug binary, new tunnel per command), BBRv3 had the better worst-case cold build: **24.88 s** vs **33.24 s** for Cubic (40 ms / 100 Mbit/s / 1% loss), and **8.82 s** vs **12.15 s** (8 ms / 1 Gbit/s / 1% loss), while 0%-loss builds were 10.62 s vs 8.11 s (40 ms / 100 Mbit/s) and 7.32 s vs 6.84 s (8 ms / 1 Gbit/s).
+- **Relay small-request overhead (`n = 300` each):** With fresh TCP connections (`Connection: close`), `kiln-net relay` adds +0.012 ms p50 on `/v1/status` (0.190 ms vs 0.178 ms with `--relay off`) and +0.022 ms p50 on `/v1/relay` (0.084 ms vs 0.062 ms). While 2 concurrent clients continuously relayed 32 × 4+ MB builds through the relay, `/v1/status` stayed at 0.722 ms p50 / 3.772 ms p99.
+- **Private tailnet path (`1 ms`, `1 Gbit/s`, alternating against unmodified `5f47fd3`):** cached (10 runs) 189.5 ms vs 187.5 ms, small edit (10 runs) 234.5 ms vs 233.5 ms, cold (5 runs) 6603 ms vs 6658 ms, with zero helpers started on the client.
 
 Two clients that ask for the same address share one build.
 
@@ -381,10 +594,12 @@ of 200 failed, and none of 200 after such a check. A second zone would need the 
 
 ### State
 
-The server keeps everything in `kiln.sqlite`: machines, warm refs, workers, homes, builds, asks and results (schema
-version `TABLES = 6`; `machines` and `warm_refs` persist across schema upgrades). It works through each request in one
-transaction. A backup job may copy the file while the server runs, so the server waits up to 5 s for the write lock. After a
-restart, it counts all the times above from its start.
+The server keeps everything in `kiln.sqlite`: machines (including `net` and `pass`, upgraded in place without losing
+approved rows), warm refs, workers, homes, builds, asks, reader tickets (`reader_tickets`, created in place for
+read-only `POST /v1/find` grants), results, and unreached reasons (`unreached.why`, upgraded in place) (schema version
+`TABLES = 6`; `machines` and `warm_refs` persist across schema upgrades). It works through
+each request in one transaction. A backup job may copy the file while the server runs, so the server waits up to 5 s
+for the write lock. After a restart, it counts all the times above from its start.
 
 A worker's results are the files in `zones/<zone>/results/<image>/<key>`. A result appears by one rename,
 after all its pieces. The worker reports every result when it starts, so the server's index follows the disk.
@@ -420,8 +635,11 @@ image's network-free sandbox. No downloaded byte reaches `xz` or the manifest pa
 SHA-256 checksum is verified, and `pkg.rustc.version` must match the requested release so a genuine manifest for another
 version cannot be replayed under a different name.
 The worker keeps a bounded (10,000-entry) in-memory stat cache of hashed collected artifacts and kit inputs
-(keyed by zone, device, inode, size and mtime; re-hashing anything modified within the last 2 s and verifying
-every cached piece still exists in the zone's piece store with `has`).
+(keyed by kind, zone, device, inode, size and mtime; re-hashing anything modified within the last 2 s and
+verifying every cached piece still exists in the zone's piece store with `has`, while `pieces_of` deduplicates
+checksums across programs). On the client, `has_fresh` only updates a piece's mtime when older than 15 s
+(`TOUCH_INTERVAL_NS`, measured on macOS APFS with 7,308 link-kit pieces on 31 December 2026: `lstat` 13.3 ms vs
+`utime` 88.6 ms).
 
 ## The sandbox
 
@@ -527,7 +745,19 @@ each kit's `in/` folder within the single `/kits` bind mount, so identical `.rli
 share one inode across binaries and incremental edits.
 After the sandbox exits, the worker still refuses any symlink or path outside the kit (`check_plain_stat`),
 and sweeps abandoned `.tmp.*` files and unreferenced pool files (`nlink == 1`) after verifying `.pool` itself
-is a plain directory inside the home's kits folder. The result names the kit's pieces.
+is a plain directory inside the home's kits folder. When collecting a kit (`worker/build.blood:read_kit`), the
+worker parses each positional `.rlib` (`core/ar.blood`, skipping `-force_load` and `-all_load` archives and
+falling back to whole-file pieces if an archive is malformed or contains a non-Mach-O/non-bitcode member),
+drops `__.SYMDEF*`, `/`, `lib.rmeta`, and `lib.rmeta-link` (unused by Apple's linker), and wraps each linkable
+object member in a canonical 72-byte 8-byte-aligned single-member BSD `.a` archive (fixed internal member name
+`m.o\0`, zeroed timestamps/ids, hashed with streaming SHA-256 without copying unchanged payloads). Identical
+object files across edits keep identical piece checksums even when `rustc` renames CGU suffixes, while preserving
+archive semantics (Apple `ld` still pulls in only needed members). Consecutive expanded `.rlib`s emit a single
+`FILELIST/` (or `IN/<seq>-m.a` for a single member) using the existing wire format, so older clients and older
+workers continue to interoperate unchanged. Measured on 31 December 2026 (nushell 0.118.0 debug build of `nu`,
+MacBook Air M5 to Linux i9-12900F worker): a one-line edit in `nu-command` dropped from 429.3 MB / 3,869 ms
+fetching (8,375 ms sum of phases) to 596 KB / 157 ms fetching (4,254 ms sum of phases), and a clean first-build
+fetch dropped from 2,382 MB / 23,261 ms to 1,788 MB / 20,648 ms.
 
 For stripped builds, `image/bin/rust-toolchain` (called inside the image sandbox by `image/build.sh` to unpack and
 prepare each Rust toolchain) inspects the toolchain's host `rust-objcopy` with `readelf -d` when present (Rust 1.84+;
@@ -544,10 +774,15 @@ Any other option or a missing kit on a placeholder fails with an error; every no
 
 The client unpacks shared link-kit inputs once into a content-addressed cache under `$KILN_HOME/unpacked/`
 (preserving linker filenames/extensions, written atomically with mode `0444`, checked against a stat stamp
-and re-verified within 2 s so corrupted files are re-unpacked from the piece store, and pruned oldest-first
-under 5 GB with a 60 s grace window), validates every kit argument against the strict allowlist in
+and re-verified within 2 s so corrupted files are re-unpacked from the piece store, refreshing each entry
+directory's mtime at most once every 15 s — leaving at least 45 s of the 60 s `PRUNE_GRACE_NS` window,
+measured 14.4 ms `lstat` vs 153.6 ms `utime` for 7,301 entries on APFS — and pruned oldest-first under 5 GB
+using upper-bound `$KILN_HOME/pieces.size` and `$KILN_HOME/unpacked.size` trackers beside each cache folder
+so small edits skip full directory walks while staying compatible with kiln 0.2.0 rollbacks), validates every kit argument against the strict allowlist in
 `core/mac_link.blood`, rewrites `IN/<name>` and `FILELIST/<name>` arguments to local unpacked paths, and links
-multiple programs in parallel (up to `clamp(cores / 2, 1, 8)`) with the Mac's own `cc`. C and C++ code are
+multiple programs in parallel (up to `clamp(cores / 2, 1, 8)`) with the Mac's own `cc`. Linked programs record
+their kit stamp and post-hardlink stat stamp in `<target_dir>/kiln/linked/` (skipping serial hashing of large
+linked Mach-O outputs while still invalidating on tampering, mode changes, or missing hard links). C and C++ code are
 compiled by zig (`image/bin/mac-cc` and `image/bin/mac-cxx`, isolating `--version` probes in `/tmp`, passing
 `-idirafter /opt/kiln/mac-include` for compatibility stubs such as a minimal `<sys/syscall.h>` used by `jemalloc`
 after disabling deprecated macOS `syscall(2)`, and defining `_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=1` for

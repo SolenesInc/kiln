@@ -12,6 +12,7 @@ pub enum HelpTopic {
     Status
     Log
     Join
+    Team
     Approve
     Revoke
     Warm
@@ -20,6 +21,7 @@ pub enum HelpTopic {
     WarmRemove
     WarmPoll
     Server
+    CiProxy
     Worker
     WorkerJoin
     Version
@@ -34,6 +36,13 @@ pub enum LogMode {
     Json
 }
 
+@derive(Copy, Eq, Show)
+pub enum RelayOption {
+    Auto
+    On
+    Off
+}
+
 @derive(Eq, Show)
 pub struct WarmAddArgs {
     pub repo: str
@@ -46,6 +55,19 @@ pub struct WarmAddArgs {
 }
 
 @derive(Eq, Show)
+pub struct CiProxyArgs {
+    pub listen: str = ""
+    pub server: str = ""
+    pub audience: str = ""
+    pub issuer: str = ""
+    pub jwks_url: str = ""
+    pub reader_key_file: str = ""
+    pub github_repo_ids: Vec<str> = []
+    pub worker_urls: Vec<str> = []
+    pub max_conns: Option<u64> = .None
+}
+
+@derive(Eq, Show)
 pub enum Command {
     Help(HelpTopic)
     Version
@@ -54,14 +76,17 @@ pub enum Command {
     DebugKey { request: bool, cargo_args: Vec<str> }
     Status { verbose: bool }
     Log { mode: LogMode }
-    JoinClient { name: Option<str> }
+    JoinClient { server: Option<str>, name: Option<str> }
+    JoinReader { server: Option<str>, name: Option<str> }
+    Team
     Approve { code: str }
     Revoke { name: str }
     WarmList { verbose: bool }
     WarmAdd(WarmAddArgs)
     WarmRemove { id: u64 }
     WarmPoll
-    Server { folder: str, port: Option<u64>, local: bool, config: str }
+    Server { folder: str, port: Option<u64>, local: bool, config: str, relay: RelayOption = .Auto, udp_port: Option<u16> = .None }
+    CiProxy(CiProxyArgs)
     WorkerJoin { server: str, name: Option<str>, listen: str, jobs: Option<u64>, places: Option<u64>, least_cores: Option<f64>, results_gb: u64, homes_gb: u64 }
 }
 
@@ -116,10 +141,12 @@ fn parse_help_cmd(args: Vec<str>) -> Command fails { Usage } {
     match args[1] {
         "status" => if args.len() == 2 { .Help(.Status) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln status --help" } }
         "log" => if args.len() == 2 { .Help(.Log) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln log --help" } }
-        "join" => if args.len() == 2 || (args.len() == 3 && args[2] == "client") { .Help(.Join) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln join --help" } }
+        "join" => if args.len() == 2 || (args.len() == 3 && (args[2] == "client" || args[2] == "reader")) { .Help(.Join) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln join --help" } }
+        "team" => if args.len() == 2 { .Help(.Team) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln team --help" } }
         "approve" => if args.len() == 2 { .Help(.Approve) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln approve --help" } }
         "revoke" => if args.len() == 2 { .Help(.Revoke) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln revoke --help" } }
         "server" => if args.len() == 2 { .Help(.Server) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln server --help" } }
+        "ci-proxy" => if args.len() == 2 { .Help(.CiProxy) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln ci-proxy --help" } }
         "version" => if args.len() == 2 { .Help(.Version) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln version --help" } }
         "update" => if args.len() == 2 { .Help(.Update) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln update --help" } }
         "debug-key" => if args.len() == 2 { .Help(.DebugKey) } else { fail Usage { why: "unexpected argument '${args[2]}'", hint: "Run kiln debug-key --help" } }
@@ -178,24 +205,45 @@ fn parse_log(args: Vec<str>) -> Command fails { Usage } {
 fn parse_join(args: Vec<str>) -> Command fails { Usage } {
     if has_help_before_dash(args, 1) { return .Help(.Join) }
     if args.len() < 2 {
-        fail Usage { why: "join needs a role", hint: "Usage: kiln join client [--name NAME]\nTo add a Linux worker, run: kiln worker join SERVER [--name NAME]" }
+        fail Usage { why: "join needs a role", hint: "Usage: kiln join client|reader [SERVER] [--name NAME]\nTo add a Linux worker, run: kiln worker join SERVER [--name NAME]" }
     }
     if args[1] == "worker" {
         fail Usage { why: "workers join with 'kiln worker join SERVER'", hint: "Run kiln worker join --help for options" }
     }
-    if args[1] != "client" {
-        fail Usage { why: "unknown join role '${args[1]}'", hint: "Usage: kiln join client [--name NAME]" }
+    if args[1] != "client" && args[1] != "reader" {
+        fail Usage { why: "unknown join role '${args[1]}'", hint: "Usage: kiln join client|reader [SERVER] [--name NAME]" }
     }
+    let role = args[1]
+    let hint = "Usage: kiln join $role [SERVER] [--name NAME]"
+    let server: Option<str> = .None
     let name: Option<str> = .None
     let i: u64 = 2
     while i < args.len() {
         let (flag, inline) = split_opt(args[i])
+        if !flag.starts_with("-") {
+            if server.is_none() {
+                server = .Some(args[i].clone())
+                i += 1
+                continue
+            }
+            fail Usage { why: "unexpected argument '${redact_url(args[i])}'", hint }
+        }
         match flag {
-            "--name" => name = .Some(take_value(args, mut i, "--name", inline, "Usage: kiln join client [--name NAME]")?)
-            other => fail Usage { why: "unknown argument '$other'", hint: "Usage: kiln join client [--name NAME]" }
+            "--name" => name = .Some(take_value(args, mut i, "--name", inline, hint)?)
+            other => fail Usage { why: "unknown argument '$other'", hint }
         }
     }
-    .JoinClient { name }
+    if role == "reader" {
+        .JoinReader { server, name }
+    } else {
+        .JoinClient { server, name }
+    }
+}
+
+fn parse_team(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.Team) }
+    if args.len() > 1 { fail Usage { why: "unexpected argument '${args[1]}'", hint: "Usage: kiln team" } }
+    .Team
 }
 
 fn parse_approve(args: Vec<str>) -> Command fails { Usage } {
@@ -288,11 +336,13 @@ fn parse_warm(args: Vec<str>) -> Command fails { Usage } {
 
 fn parse_server(args: Vec<str>) -> Command fails { Usage } {
     if has_help_before_dash(args, 1) { return .Help(.Server) }
-    let hint = "Usage: kiln server [--config FILE] [--folder DIR] [--port PORT] [--local yes|no]"
+    let hint = "Usage: kiln server [--config FILE] [--folder DIR] [--port PORT] [--local yes|no] [--relay on|off] [--udp-port PORT]"
     let folder = "/data"
     let port: Option<u64> = .None
     let local = false
     let config = ""
+    let relay: RelayOption = .Auto
+    let udp_port: Option<u16> = .None
     let i: u64 = 1
     while i < args.len() {
         let (flag, inline) = split_opt(args[i])
@@ -313,10 +363,56 @@ fn parse_server(args: Vec<str>) -> Command fails { Usage } {
                     _ => fail Usage { why: "--local expects yes or no, got '$raw'", hint }
                 }
             }
+            "--relay" => {
+                let raw = take_value(args, mut i, "--relay", inline, hint)?
+                match raw {
+                    "on" | "yes" | "true" | "1" => relay = .On
+                    "off" | "no" | "false" | "0" => relay = .Off
+                    _ => fail Usage { why: "--relay expects on or off, got '$raw'", hint }
+                }
+            }
+            "--udp-port" => {
+                let raw = take_value(args, mut i, "--udp-port", inline, hint)?
+                let p = parse_u64_opt("--udp-port", raw, hint)?
+                if p == 0 || p > 65535 { fail Usage { why: "--udp-port must be between 1 and 65535", hint } }
+                udp_port = .Some(p.to_u16())
+            }
             other => fail Usage { why: "unknown argument '$other'", hint }
         }
     }
-    .Server { folder, port, local, config }
+    if relay == .Off && udp_port.is_some() {
+        fail Usage { why: "--udp-port cannot be used with --relay off", hint }
+    }
+    .Server { folder, port, local, config, relay, udp_port }
+}
+
+fn parse_ci_proxy(args: Vec<str>) -> Command fails { Usage } {
+    if has_help_before_dash(args, 1) { return .Help(.CiProxy) }
+    let hint = "Usage: kiln ci-proxy [--listen ADDR:PORT] --server URL --audience URL --github-repo-id ID [--reader-key-file PATH] [--worker-url NAME=URL] [--jwks-url URL] [--issuer URL] [--max-conns N]"
+    let out = CiProxyArgs {}
+    let i: u64 = 1
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        match flag {
+            "--listen" => out.listen = take_value(args, mut i, "--listen", inline, hint)?
+            "--server" => out.server = take_value(args, mut i, "--server", inline, hint)?
+            "--audience" => out.audience = take_value(args, mut i, "--audience", inline, hint)?
+            "--issuer" => out.issuer = take_value(args, mut i, "--issuer", inline, hint)?
+            "--jwks-url" => out.jwks_url = take_value(args, mut i, "--jwks-url", inline, hint)?
+            "--reader-key-file" => out.reader_key_file = take_value(args, mut i, "--reader-key-file", inline, hint)?
+            "--github-repo-id" => out.github_repo_ids.push(take_value(args, mut i, "--github-repo-id", inline, hint)?)
+            "--worker-url" => out.worker_urls.push(take_value(args, mut i, "--worker-url", inline, hint)?)
+            "--max-conns" => {
+                let raw = take_value(args, mut i, "--max-conns", inline, hint)?
+                let n = parse_u64_opt("--max-conns", raw, hint)?
+                // Upper bound 10,000 matches `http.MAX_CONNS`.
+                if n == 0 || n > 10_000 { fail Usage { why: "--max-conns must be between 1 and 10000", hint } }
+                out.max_conns = .Some(n)
+            }
+            other => fail Usage { why: "unknown argument '$other'", hint }
+        }
+    }
+    .CiProxy(out)
 }
 
 fn parse_worker(args: Vec<str>) -> Command fails { Usage } {
@@ -346,7 +442,7 @@ fn parse_worker(args: Vec<str>) -> Command fails { Usage } {
                 i += 1
                 continue
             }
-            fail Usage { why: "unexpected argument '${args[i]}'", hint }
+            fail Usage { why: "unexpected argument '${redact_url(args[i])}'", hint }
         }
         match flag {
             "--name" => name = .Some(take_value(args, mut i, "--name", inline, hint)?)
@@ -380,7 +476,7 @@ fn parse_worker(args: Vec<str>) -> Command fails { Usage } {
             other => fail Usage { why: "unknown option '$other'", hint }
         }
     }
-    if server.is_empty() { fail Usage { why: "worker join requires a SERVER URL", hint } }
+    if server.is_empty() { fail Usage { why: "worker join requires a SERVER address", hint } }
     .WorkerJoin { server, name, listen, jobs, places, least_cores, results_gb, homes_gb }
 }
 
@@ -480,10 +576,12 @@ pub fn parse_command(args: Vec<str>) -> Command fails { Usage } {
         "status" => parse_status(args)?
         "log" => parse_log(args)?
         "join" => parse_join(args)?
+        "team" => parse_team(args)?
         "approve" => parse_approve(args)?
         "revoke" => parse_revoke(args)?
         "warm" => parse_warm(args)?
         "server" => parse_server(args)?
+        "ci-proxy" => parse_ci_proxy(args)?
         "worker" => parse_worker(args)?
         other => fail Usage { why: "unknown command '$other'", hint: "Run kiln --help to see available commands" }
     }

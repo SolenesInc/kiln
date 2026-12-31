@@ -1,5 +1,9 @@
 // What kiln needs from the system and Blood's std does not have.
+#include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,4 +195,26 @@ double kiln_load(void) {
 uint32_t kiln_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (uint32_t)n : 1;
+}
+
+// Returns the host-byte-order IPv4 address of an active point-to-point tailnet interface
+// (100.64.0.0/10 with IFF_UP and IFF_POINTOPOINT), or 0 when none is up in this network namespace.
+// Requiring IFF_POINTOPOINT avoids mistaking an ISP's CGNAT Ethernet/Wi-Fi address for a tailnet.
+uint32_t kiln_tailnet_ipv4(void) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) return 0;
+    uint32_t found = 0;
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr) continue;
+        if ((ifa->ifa_flags & (IFF_UP | IFF_POINTOPOINT)) != (IFF_UP | IFF_POINTOPOINT)) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        if ((ip >> 24) == 100 && ((ip >> 16) & 0xC0) == 64) {
+            found = ip;
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return found;
 }
