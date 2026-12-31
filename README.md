@@ -543,7 +543,21 @@ If your team builds commits on kiln workers before or after pushing, CI jobs can
      KILN_CI_VERIFY_KEYS: <worker1-signing-key>,<worker2-signing-key>
    ```
 
-   Each worker signs finished results with its persistent Ed25519 key (`$KILN_HOME/signing.key`, mode `0600`), and `kiln ci-proxy` passes the signature through unchanged without holding any signing key. The wrapper computes the build key locally, verifies the worker's Ed25519 signature over `(image, key, target, SHA-256(unsigned Result JSON))` against `KILN_CI_VERIFY_KEYS` before fetching any pieces, never uploads source files or build requests, waits up to 60 s (`KILN_CI_PROXY_WAIT_SECONDS`) if a worker is already compiling that key, and fails closed to local Cargo (stripping `ACTIONS_ID_TOKEN_REQUEST_*` from child Cargo processes) whenever `KILN_CI_VERIFY_KEYS` is unset, a signature is missing/unpinned/invalid, or the proxy returns `none` or fails. Set `KILN=local` in public release workflows so releases always compile directly in CI.
+   Each worker signs finished results with its persistent Ed25519 key (`$KILN_HOME/signing.key`, mode `0600`), and `kiln ci-proxy` passes the signature through unchanged without holding any signing key. The wrapper computes the build key locally, verifies the worker's Ed25519 signature over `(image, key, target, SHA-256(unsigned Result JSON))` against `KILN_CI_VERIFY_KEYS` before fetching any pieces, never uploads source files or build requests, waits up to 60 s (`KILN_CI_PROXY_WAIT_SECONDS`) if a worker is already compiling that key, and fails closed to local Cargo (stripping `ACTIONS_ID_TOKEN_REQUEST_*` from child Cargo processes whenever `KILN_CI_PROXY` is non-empty) whenever `KILN_CI_VERIFY_KEYS` is unset, a signature is missing/unpinned/invalid, or the proxy returns `none` or fails. Set `KILN=local` in public release workflows so releases always compile directly in CI.
+
+#### Roll back or disable CI pickup
+
+Because the Cargo wrapper falls back to local Cargo whenever `KILN_CI_PROXY` is unset or unreachable, you can disable CI pickup without changing `kiln.toml` or reinstalling `cargo`. To stop CI pickup before merging a workflow change, run step 2 first; jobs fall back to local Cargo until step 1 lands.
+
+1. **Remove `KILN_CI_PROXY` from the CI workflow.** Delete or unset `KILN_CI_PROXY` (and `KILN_CI_VERIFY_KEYS`, if no longer needed) in your GitHub Actions workflow. If no other step in that job uses OIDC tokens, remove `id-token: write` from its `permissions` block too. For a one-job bypass without editing environment variables, set `KILN=local`.
+2. **Stop or restrict the `kiln ci-proxy` endpoint.** Stop the `kiln ci-proxy` process or container, or remove its public HTTPS route so the endpoint is no longer reachable from the internet. Any workflow that still sets `KILN_CI_PROXY` prints one `Kiln Building locally.` line and compiles directly on the runner.
+3. **Revoke the reader key when decommissioning (optional).** If you are turning off CI pickup permanently or rotating credentials, revoke its `reader` key on the kiln server:
+
+   ```sh
+   KILN_ADMIN_TOKEN="$(cat admin.token)" kiln revoke <reader-name>
+   ```
+
+   Revocation deletes the reader's credentials and active read-only tickets on the server immediately. Any worker permit already cached for an in-flight ticket expires within 5 minutes.
 
 ## Inspect, update, roll back, and remove
 

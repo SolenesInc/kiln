@@ -204,8 +204,10 @@ sequenceDiagram
   Result JSON))` against `KILN_CI_VERIFY_KEYS` before fetching any pieces in bounded `<= 8 MB` batches via
   `POST /v1/ci/fetch`, checking every piece's SHA-256, restoring binaries, and replaying warnings/messages. On `"none"`,
   timeout, verification failure, error, stopped proxy, or malformed response, it prints one `Kiln Building locally.`
-  line, strips `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL` from the environment, and executes
-  local `cargo`.
+  line and executes local `cargo`. Whenever `KILN_CI_PROXY` is set and non-empty, both `bin/cargo` and the client
+  (`client/{client,project,run}.blood`) strip `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL` from
+  child processes (`cargo metadata`, local Cargo fallback, doc tests, `cargo run`, and `cargo test`); when
+  `KILN_CI_PROXY` is unset or empty, normal invocations preserve those variables.
 
 `kiln worker join SERVER` does steps 2 and 3 for a worker, and more: it accepts either a plain server URL or a team
 address (`SERVER` with `#<team-public-key>` stripped before any request or log), first makes the build image with

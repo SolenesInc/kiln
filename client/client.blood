@@ -331,10 +331,26 @@ struct Built {
     out: Output
 }
 
-/// GitHub Actions OIDC variables stripped before falling back to local Cargo so untrusted
-/// `build.rs` scripts or proc macros cannot mint OIDC tokens for this workflow job.
-fn oidc_env_vars() -> Vec<str> {
-    ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]
+/// Whether `KILN_CI_PROXY` is set and non-empty (matching `bin/cargo`).
+fn ci_proxy_active() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("KILN_CI_PROXY") is .Some(v) { !v.is_empty() } else { false }
+}
+
+/// GitHub Actions OIDC variables stripped from child processes when `KILN_CI_PROXY` is set and
+/// non-empty, so untrusted `build.rs` scripts, proc macros, tests, or binaries cannot mint OIDC
+/// tokens during CI pickup. Empty when `KILN_CI_PROXY` is unset or empty so normal invocations
+/// preserve inherited OIDC variables.
+fn oidc_env_vars_to_strip() -> Vec<str> needs { std.sys.Env } {
+    if ci_proxy_active() {
+        ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]
+    } else {
+        []
+    }
+}
+
+fn become_cargo(words: Vec<str>) -> u8 needs { kiln.machine.Native, std.sys.Env, std.sys.Stdio } {
+    let unset = oidc_env_vars_to_strip()
+    if unset.is_empty() { kiln.machine.become(words) } else { kiln.machine.become_without_env(words, unset) }
 }
 
 /// Runs a cargo command through kiln, and through the local `cargo` when kiln cannot.
@@ -371,7 +387,7 @@ pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { ki
                 for a in b.command.choices { words.push(a.clone()) }
                 if !b.command.program.is_empty() { words.push("--") }
                 for a in b.command.program { words.push(a.clone()) }
-                kiln.machine.become_without_env(words, oidc_env_vars())
+                become_cargo(words)
             }
         }
     } catch {
@@ -384,7 +400,7 @@ pub fn cargo(args: Vec<str>, cargo: str, folder: str, dir: str) -> u8 needs { ki
             early_out.kiln_local(why)
             let words: Vec<str> = [cargo.clone()]
             for a in args { words.push(a.clone()) }
-            kiln.machine.become_without_env(words, oidc_env_vars())
+            become_cargo(words)
         }
     }
 }

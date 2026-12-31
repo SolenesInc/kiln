@@ -62,14 +62,16 @@ pub fn find_project(dir: str, allow_http_fetch: bool = false) -> kiln.project.Pr
 }
 
 /// Runs a helper and answers what it printed. What it says on stderr goes to the user.
-/// Strips GitHub Actions OIDC minting variables when present so a repo's `.cargo/config.toml`
-/// (`build.rustc` / `rustc-wrapper`) invoked by `cargo metadata` cannot mint OIDC tokens.
+/// When `KILN_CI_PROXY` is non-empty, strips GitHub Actions OIDC minting variables so a repo's
+/// `.cargo/config.toml` (`build.rustc` / `rustc-wrapper`) invoked by `cargo metadata` cannot mint
+/// OIDC tokens.
 fn read_command(program: str, args: Vec<str>, dir: str, what: str) -> str needs { std.sys.Env, std.sys.Process } fails { Local } {
     let c = std.sys.command(program)
     c.args = args.clone()
     c.cwd = dir.clone()
-    if std.sys.Env.var_bytes("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_some()
-        || std.sys.Env.var_bytes("ACTIONS_ID_TOKEN_REQUEST_URL").is_some()
+    if ci_proxy_active()
+        && (std.sys.Env.var_bytes("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_some()
+            || std.sys.Env.var_bytes("ACTIONS_ID_TOKEN_REQUEST_URL").is_some())
     {
         c.env = .Some(merge_child_env([]))
     }

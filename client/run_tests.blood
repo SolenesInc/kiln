@@ -236,6 +236,58 @@ test "merge_child_env preserves inherited env and lets package variables beat fo
     }
 }
 
+test "merge_child_env strips OIDC vars only when KILN_CI_PROXY is non-empty" {
+    let base: Vec<(str, str)> = [
+        ("KEEP", "1")
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "tok-secret")
+        ("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.example.test/token")
+    ]
+
+    // Unset KILN_CI_PROXY preserves OIDC variables.
+    provide { MapEnv(base.clone()) } {
+        let m = env_to_map(merge_child_env([]))
+        assert m.lookup("KEEP") == .Some("1")
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_TOKEN") == .Some("tok-secret")
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_URL") == .Some("https://oidc.example.test/token")
+    }
+
+    // Empty KILN_CI_PROXY preserves OIDC variables (matching bin/cargo).
+    let with_empty = base.clone()
+    with_empty.push(("KILN_CI_PROXY", ""))
+    provide { MapEnv(with_empty) } {
+        let m = env_to_map(merge_child_env([]))
+        assert m.lookup("KEEP") == .Some("1")
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_TOKEN") == .Some("tok-secret")
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_URL") == .Some("https://oidc.example.test/token")
+    }
+
+    // Non-empty KILN_CI_PROXY strips OIDC variables while preserving other env vars.
+    let with_proxy = base.clone()
+    with_proxy.push(("KILN_CI_PROXY", "https://ci.example.com"))
+    provide { MapEnv(with_proxy) } {
+        let m = env_to_map(merge_child_env(["EXTRA=ok"]))
+        assert m.lookup("KEEP") == .Some("1")
+        assert m.lookup("EXTRA") == .Some("ok")
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_TOKEN") is .None
+        assert m.lookup("ACTIONS_ID_TOKEN_REQUEST_URL") is .None
+    }
+}
+
+test "oidc_env_vars_to_strip matches KILN_CI_PROXY non-empty gate" {
+    provide { MapEnv([]) } {
+        assert oidc_env_vars_to_strip().is_empty()
+    }
+    provide { MapEnv([("KILN_CI_PROXY", "")]) } {
+        assert oidc_env_vars_to_strip().is_empty()
+    }
+    provide { MapEnv([("KILN_CI_PROXY", "https://ci.example.com")]) } {
+        let vars = oidc_env_vars_to_strip()
+        assert vars.len() == 2
+        assert vars.contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        assert vars.contains("ACTIONS_ID_TOKEN_REQUEST_URL")
+    }
+}
+
 test "become_with_env returns 127 on missing executable without mutating process env" {
     provide { std.sys.Host } {
         provide { kiln.machine.Native } {

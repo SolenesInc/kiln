@@ -669,9 +669,24 @@ grep -qF "https://" "$T/out"
 [ "$(./target/debug/demo)" = "ci-proxy-v1" ]
 ok "P2-5: non-loopback http:// KILN_CI_PROXY refused cleanly and fell back to local Cargo"
 
-# P2-3 (part A): local Cargo fallback strips ACTIONS_ID_TOKEN_REQUEST_* so build.rs cannot read them.
-BP="$T/oidc-strip-project"; mkdir -p "$BP/src"
+# P2-3: OIDC env stripping is gated on KILN_CI_PROXY being non-empty (matching bin/cargo).
+# With KILN_CI_PROXY set, cargo metadata/read_command, local fallback (build.rs), cargo run, and
+# cargo test all strip ACTIONS_ID_TOKEN_REQUEST_*; without KILN_CI_PROXY (or when empty), normal
+# cargo runs preserve them.
+BP="$T/oidc-strip-project"; mkdir -p "$BP/src" "$T/probe-bin"
+real_cargo="$(PATH="$plain_path" command -v cargo)"
+cat >"$T/probe-bin/cargo" <<SH
+#!/bin/sh
+if [ "\${1:-}" = metadata ] && [ -n "\${META_PROBE_LOG:-}" ]; then
+  if [ -n "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}" ]; then t=true; else t=false; fi
+  if [ -n "\${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ]; then u=true; else u=false; fi
+  printf 'META_OIDC_TOKEN_PRESENT=%s\nMETA_OIDC_URL_PRESENT=%s\n' "\$t" "\$u" >"\$META_PROBE_LOG"
+fi
+exec "$real_cargo" "\$@"
+SH
+chmod +x "$T/probe-bin/cargo"
 printf 'image = "ubuntu-24.04"\n' >"$BP/kiln.toml"
+printf '/target/\n' >"$BP/.gitignore"
 printf '[package]\nname = "stripcheck"\nversion = "0.1.0"\nedition = "2021"\n' >"$BP/Cargo.toml"
 cat >"$BP/build.rs" <<'RS'
 fn main() {
@@ -679,21 +694,100 @@ fn main() {
     println!("cargo:warning=OIDC_URL_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some());
 }
 RS
-printf 'fn main() {}\n' >"$BP/src/main.rs"
+cat >"$BP/src/main.rs" <<'RS'
+fn main() {
+    println!("RUN_OIDC_TOKEN_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_some());
+    println!("RUN_OIDC_URL_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some());
+}
+#[test]
+fn check_oidc() {
+    println!("TEST_OIDC_TOKEN_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_TOKEN").is_some());
+    println!("TEST_OIDC_URL_PRESENT={}", std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some());
+}
+RS
 (
   cd "$BP"
   git init -q .
-  KILN_HOME="$T/ci-client" \
+  # (a) With KILN_CI_PROXY set, cargo metadata and local fallback strip OIDC vars from build.rs.
+  META_PROBE_LOG="$T/strip-meta" \
+    KILN_HOME="$T/ci-client" \
     KILN_CI_PROXY="http://127.0.0.1:$stopped_port" \
     KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
     ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
     ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
-    PATH="$T/bin:$plain_path" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
     cargo build >"$T/strip-out" 2>&1
+  # (b1) Without KILN_CI_PROXY, local fallback preserves OIDC vars for build.rs.
+  rm -rf target
+  KILN_HOME="$T/ci-client" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo build >"$T/preserve-local-out" 2>&1
+  # (b2) With empty KILN_CI_PROXY="", local fallback preserves OIDC vars (matching bin/cargo).
+  rm -rf target
+  KILN_HOME="$T/ci-client" \
+    KILN_CI_PROXY="" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo build >"$T/preserve-empty-out" 2>&1
+  # (b3) Without KILN_CI_PROXY, normal remote kiln cargo metadata, cargo run & cargo test preserve OIDC vars.
+  rm -rf target
+  META_PROBE_LOG="$T/preserve-meta" \
+    KILN=remote \
+    KILN_HOME="$T/client" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo run >"$T/preserve-run-out" 2>&1
+  KILN=remote \
+    KILN_HOME="$T/client" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo test -- --nocapture >"$T/preserve-test-out" 2>&1
+  # (c) With KILN_CI_PROXY set, cached CI proxy cargo run & cargo test strip OIDC vars.
+  rm -rf target
+  KILN_HOME="$T/ci-client" \
+    KILN_CI_PROXY="$PROXY_URL" \
+    KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo run >"$T/strip-run-out" 2>&1
+  rm -rf target
+  KILN_HOME="$T/ci-client" \
+    KILN_CI_PROXY="$PROXY_URL" \
+    KILN_CI_VERIFY_KEYS="$WORKER_SIGNING_KEY" \
+    ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$oidc_port/token" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="mock-oidc-secret" \
+    PATH="$T/bin:$T/probe-bin:$plain_path" \
+    cargo test -- --nocapture >"$T/strip-test-out" 2>&1
 )
+grep -qF "META_OIDC_TOKEN_PRESENT=false" "$T/strip-meta"
+grep -qF "META_OIDC_URL_PRESENT=false" "$T/strip-meta"
 grep -qF "OIDC_TOKEN_PRESENT=false" "$T/strip-out"
 grep -qF "OIDC_URL_PRESENT=false" "$T/strip-out"
-ok "P2-3: local Cargo fallback strips ACTIONS_ID_TOKEN_REQUEST_TOKEN and ACTIONS_ID_TOKEN_REQUEST_URL from build.rs"
+grep -qF "OIDC_TOKEN_PRESENT=true" "$T/preserve-local-out"
+grep -qF "OIDC_URL_PRESENT=true" "$T/preserve-local-out"
+grep -qF "OIDC_TOKEN_PRESENT=true" "$T/preserve-empty-out"
+grep -qF "OIDC_URL_PRESENT=true" "$T/preserve-empty-out"
+grep -qF "META_OIDC_TOKEN_PRESENT=true" "$T/preserve-meta"
+grep -qF "META_OIDC_URL_PRESENT=true" "$T/preserve-meta"
+grep -qF "        Kiln Building on box" "$T/preserve-run-out"
+grep -qF "RUN_OIDC_TOKEN_PRESENT=true" "$T/preserve-run-out"
+grep -qF "RUN_OIDC_URL_PRESENT=true" "$T/preserve-run-out"
+grep -qF "        Kiln Building on box" "$T/preserve-test-out"
+grep -qF "TEST_OIDC_TOKEN_PRESENT=true" "$T/preserve-test-out"
+grep -qF "TEST_OIDC_URL_PRESENT=true" "$T/preserve-test-out"
+grep -qF "        Kiln Using cached build from box" "$T/strip-run-out"
+grep -qF "RUN_OIDC_TOKEN_PRESENT=false" "$T/strip-run-out"
+grep -qF "RUN_OIDC_URL_PRESENT=false" "$T/strip-run-out"
+grep -qF "        Kiln Using cached build from box" "$T/strip-test-out"
+grep -qF "TEST_OIDC_TOKEN_PRESENT=false" "$T/strip-test-out"
+grep -qF "TEST_OIDC_URL_PRESENT=false" "$T/strip-test-out"
+ok "P2-3: OIDC env vars are stripped when KILN_CI_PROXY is non-empty and preserved when unset or empty"
 
 # 7. C60: with the door stopped, answering nonsense, or slow, the same cargo command finishes by compiling locally!
 # 7a. Stopped door (connection refused).
