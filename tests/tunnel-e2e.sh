@@ -302,9 +302,10 @@ in_ns "$ns_s" env KILN_SERVER="$SRV_URL" KILN_ADMIN_TOKEN="$admin" "$T/bin/kiln"
 import json, sys
 runs = json.load(open(sys.argv[1]))["runs"]
 assert len(runs) >= 2
-# First build must be direct; cached build must be direct (never private/empty).
+# The build lasts long enough to move to the direct path. A tunnel starts relayed and moves when the direct
+# path is ready, so a cached fetch (20 MB in 137-184 ms here) can finish first: it must only use the tunnel.
 assert runs[-2]["worker"] == "den" and runs[-2]["took"]["path"] == "direct", f"bad build run: {runs[-2]}"
-assert runs[-1]["worker"] == "den" and runs[-1]["took"]["path"] == "direct", f"bad cached run: {runs[-1]}"
+assert runs[-1]["worker"] == "den" and runs[-1]["took"]["path"] in ("direct", "relayed"), f"bad cached run: {runs[-1]}"
 PY
 
 # Even after den holds the cached result, plain-lap MUST STILL never be offered den!
