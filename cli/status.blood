@@ -298,11 +298,16 @@ fn render_workers_verbose(s: kiln.wire.Status, views: Vec<WorkerView>, o: Option
         }
         out.push("    Speed: $speed_text\n")
         let rusts = if w.beat.rusts.is_empty() { "none" } else { safe_text(std.text.join(w.beat.rusts, ", ")) }
+        let rust_line = if w.beat.rust_from.is_empty() {
+            rusts
+        } else {
+            "$rusts (downloads others from ${safe_text(w.beat.rust_from)})"
+        }
         let tgt_labels: Vec<str> = []
         for t in w.beat.targets { tgt_labels.push(format_target(t)) }
         let targets = if tgt_labels.is_empty() { "none" } else { std.text.join(tgt_labels, ", ") }
         out.push("    Image: ${safe_text(w.beat.image)}\n")
-        out.push("    Rust: $rusts · Targets: $targets\n")
+        out.push("    Rust: $rust_line · Targets: $targets\n")
     }
     out
 }

@@ -81,7 +81,9 @@ sequenceDiagram
 
 - `held`: the worker has the result. After restoring programs and verifying pieces, the client prints
   `Kiln Using cached build from <worker>` and replays any cached warnings.
-- `yours`: the worker builds. The client prints `Kiln Building on <worker>`.
+- `yours`: the worker builds. The client prints `Kiln Building on <worker>`. If the worker must download a
+  stable Rust release first, it reports `Progress.doing` and the client prints
+  `Kiln <worker> is downloading Rust <version> (once for each worker)` once before Cargo starts.
 - `waiting`: the client prints `Kiln Waiting for <worker>. ...` (using `Turn.why` when set, such as
   `"A matching warm build is already running"` for coalesced asks, or `<N> build(s) ahead`) and polls until
   the turn resolves.
@@ -92,8 +94,10 @@ sequenceDiagram
   sends `POST /v1/asks/{ask}/lost`, and goes on with the worker that the answer names (printing a new route line
   when the next worker takes over). The person who typed the command does nothing. See "Another worker" below.
 - `failed`: cargo ended with an error. The client exits with cargo's status. Only successful builds are kept.
-- `broken`: the worker could not run the build, for example because a crate could not be downloaded. The
-  client explains why and builds locally.
+- `broken`: the worker could not run the build, for example because a crate could not be downloaded or because a
+  Mac cross-build's build script failed with Clang's `fatal error: ... not found` while Cargo recorded no Rust
+  compile error (ordinary Rust errors and C syntax errors still end as `failed`). The client explains why and
+  builds locally.
 
 Every kiln-owned Cargo status line uses the Cargo status format (`Kiln` padded to 12 columns, bold green when
 color is enabled, suppressed by `--quiet`). `Kiln Building on <worker>` and `Kiln Using cached build from <worker>`
@@ -204,12 +208,33 @@ still catching out-of-band modifications.
 
 1. A build whose result a worker has, or that a worker does now, goes there (preferring the asking machine's own
    worker when several hold a result).
-2. A build stays at its home, however busy that is.
-3. It leaves the home when that takes no builds, or when it would wait there for longer than it takes from
-   nothing and another machine should finish it sooner.
-4. A build without a home goes where it should be finished first. When two machines are equal in this, the less busy
-   one gets it: load divided by cores, plus one for each build that the machine got and does not show in its load yet.
-   The load is an average over a minute, so a build counts beside it for a minute.
+2. A build stays at its home when that home already has the build's Rust version, however busy that is.
+3. It leaves the home when that takes no builds, lacks the Rust version, or would wait there for longer than it takes
+   from nothing and another machine should finish it sooner.
+4. A build without a home goes where it should be finished first. Between workers, one that must download the Rust
+   release counts as finishing 20 s later (measured: 153–163 MB downloads and unpacks in ~4–5 s on a fast link, ~16 s
+   at 100 Mbit/s, and up to 19 s on a cold CDN). Against the asking machine itself, that 20 s does not count, so a
+   worker still fetches the release for the team instead of stranding the build locally. When two machines are equal in
+   expected finish, the less busy one gets it: load divided by cores, plus one for each build that the machine got and
+   does not show in its load yet. The load is an average over a minute, so a build counts beside it for a minute.
+
+A worker's heartbeat carries `Beat.rusts` (all versions currently on disk, read fresh on every beat), `Beat.rust_from`
+(the oldest stable release it downloads on demand, currently `"1.70.0"`, or `""` for older workers), and
+`Beat.rust_failed` (releases it could not provide in the last 5 minutes, with reasons). `refusal` rejects a worker
+that lacks the requested Rust version when:
+
+- `rust_from` is empty (`"<worker> does not have Rust <X>"`);
+- `<X>` is not a stable `1.<minor>.<patch>` release (`"<worker> does not have Rust <X>, and downloads only stable releases"`);
+- `<X>` is older than `rust_from` (`"<worker> does not have Rust <X>, and downloads 1.70.0 and later"`); or
+- `<X>` is in `rust_failed` (`"<worker> could not get Rust <X>: <why>"`).
+
+`kiln status --verbose` appends `(downloads others from <rust_from>)` to the worker's `Rust:` line when `rust_from`
+is non-empty. If a download, verification, or self-check fails during a build, the worker records the failure for
+5 minutes and ends the build as `moved` (`could not get Rust <X>: <why>`) so the server reassigns it to another worker
+or falls back locally with the reason. Warm builds end as `broken` instead so they do not loop on one worker.
+
+Compiled crate history in `server/log.blood` keys `compiled.mode` as `<mode>@<rust>` (while `"files"` stays
+version-independent) so switching Rust versions marks crates uncompiled without changing `TABLES = 6`.
 
 When the asking machine also runs a worker that answers (matching the client's machine name), "this machine" means that
 worker: no separate unsandboxed client choice is added, so every build handled by kiln runs in a worker sandbox and its
@@ -289,6 +314,9 @@ The server keeps a `warm_refs` table of `(repo, ref, dir, command, target, env, 
    when its pinned worker is closed or down.
 5. The worker checks out the commit, discovers `kiln.toml` upward from `checkout / dir` bounded by `checkout_real`
    (supporting per-workspace `kiln.toml` files that set relative `root = ".."` to mount the repo root at `/src`),
+   resolves `rust-toolchain(.toml)` (exact `1.<minor>.<patch>` releases >= 1.70.0 are downloaded if absent; `1.<minor>`
+   uses the newest local `1.<minor>.*` or verifies `channel-rust-1.<minor>.toml` and downloads its release; `stable` or
+   unspecified uses the newest local toolchain),
    runs `cargo metadata --no-deps` (sandboxed), filters active `[[fetch]]` entries by `target` and excludes their
    destinations from `Request.files`, and builds the exact same canonical `/src` `Request` and `key` as a pushing
    client (`core/project.blood`). Before compiling, if the worker does not already hold `key` locally, it reports
@@ -332,6 +360,7 @@ The server has no timer. It brings the queue up to date at the start of every re
 | 30 s without a poll | A waiting client has left the queue. |
 | 30 s between a turn and the first call to the worker | The next build gets the turn. |
 | 30 s without a question about progress | The worker stops the build. A client that is stopped with Ctrl-C says so at once. |
+| 5 minutes after a failed Rust download | The worker stops reporting that release in `rust_failed`, so it may be tried again. |
 
 Two clients that ask for the same address share one build.
 
@@ -361,6 +390,35 @@ A worker's results are the files in `zones/<zone>/results/<image>/<key>`. A resu
 after all its pieces. The worker reports every result when it starts, so the server's index follows the disk.
 The worker removes the pieces that were unused longest when they pass `--results-gb`, then the results that
 miss a piece. It removes the homes that were unused longest when they pass `--homes-gb`.
+Downloaded Rust toolchains live in `<worker>/toolchains/<image>/rust-<version>` (committed atomically by one rename
+after signature verification, SHA-256 verification, sandboxed `rust-toolchain` preparation, and an empty-crate check for
+both Linux and Apple silicon), with a `rust-<version>.used` timestamp file beside each folder. Concurrent builds
+requesting the same release share one download via `FetchLocks`; if the downloading build is cancelled, the next waiter
+takes over without recording a failure. Past the 10 GB budget (~12 releases at 0.78 GB each), the worker evicts the
+least-recently-used toolchain while never removing one whose in-memory active-user count is non-zero (renaming away
+under the same lock that tracks users). On worker restart, `.tmp-*`, `*.gone`, orphaned `.used` files, and folders for
+older images are removed.
+
+### On-demand Rust downloads and trust
+
+A worker downloads missing stable releases (`1.<minor>.<patch>` >= 1.70.0) from `https://static.rust-lang.org` (or an
+`https://` / loopback `http://` mirror named by `KILN_RUST_SERVER`). The worker parses `Request.rust` into two integers
+(`kiln.rust_release.Release`) independently of the server's `Ask` check before constructing any URL or path, rejecting
+non-stable, pre-1.70, and malformed strings with zero network requests.
+
+| Who | Can | Cannot |
+| --- | --- | --- |
+| Someone on the network, or a bad mirror | stop or delay a download | give a worker another toolchain: the signature, the version and the checksums stop it |
+| An approved client | make workers download real Rust releases from 1.70, about 60 of them, and push unused ones out | cause any other download, name a path, or choose the server |
+| A project's build | run with the toolchain it asked for | change that toolchain, which is mounted read-only and prepared before any project code runs |
+| Someone with Rust's signing key and server | give everybody a bad compiler | more than the same person can do through rustup |
+
+`curl` (with stall detection: `--connect-timeout 15 --speed-limit 1024 --speed-time 30`, no fixed `--max-time`), `xz`,
+and reading the manifest run outside the sandbox. `gpgv` (against Rust's public key `image/bin/rust-key.gpg`,
+fingerprint `108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE`), `tar`, and `image/bin/rust-toolchain` run inside the
+image's network-free sandbox. No downloaded byte reaches `xz` or the manifest parser before its GPG signature or
+SHA-256 checksum is verified, and `pkg.rustc.version` must match the requested release so a genuine manifest for another
+version cannot be replayed under a different name.
 The worker keeps a bounded (10,000-entry) in-memory stat cache of hashed collected artifacts and kit inputs
 (keyed by zone, device, inode, size and mtime; re-hashing anything modified within the last 2 s and verifying
 every cached piece still exists in the zone's piece store with `has`).
@@ -388,7 +446,8 @@ Linux `cpu` weight controller enabled at equal `CPUWeight=100`, `SCHED_IDLE` doe
 
 | Inside | From | Build may write |
 | --- | --- | --- |
-| `/usr`, `/etc`, `/opt` | the build image (includes `libfontconfig1-dev`, `libssl-dev`, `libwayland-dev`, `libxkbcommon-dev`) | no |
+| `/usr`, `/etc` | the build image (includes `libfontconfig1-dev`, `libssl-dev`, `libwayland-dev`, `libxkbcommon-dev`) | no |
+| `/opt` | tmpfs remounted read-only, with `/opt/kiln`, `/opt/zig`, and only the build's selected `/opt/rust-<version>` (from the image or `<worker>/toolchains/<image>/rust-<version>`) bound read-only | no |
 | `/src` | the request's files, and nothing else | no |
 | `/src/<dest>` | hash-verified `[[fetch]]` cache (`<worker>/fetches/<sha256>-s<strip_components>`) | no |
 | `/target` | the home | yes |
@@ -420,7 +479,8 @@ key and `/mbx` cache.
 - Declarative `[[fetch]]` assets: for each active `Fetch` in `Request.fetches`, the worker checks its shared cache at
   `<worker>/fetches/<sha256>-s<strip_components>` (or `<sha256>-file` for non-archive files, deduplicated across
   concurrent builds). On a miss, it downloads the URL with
-  `curl -fsSLg --retry 3 --max-time 120 --proto =https --proto-redir =https` (or `=http,https` for loopback when
+  `curl -fsSLg --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --proto =https --proto-redir =https`
+  (or `=http,https` for loopback when
   `KILN_ALLOW_HTTP_FETCH=1`), verifies the SHA-256 byte-for-byte before unpacking, inspects raw tar headers for
   `.tar.gz`/`.tgz`/`.tar.xz`/`.tar` archives first (rejecting absolute paths, `..`, devices/FIFOs, header/payload
   desyncs, and escaping symlinks/hardlinks), extracts with `--no-same-owner --no-same-permissions --exclude=._*`
@@ -469,11 +529,13 @@ After the sandbox exits, the worker still refuses any symlink or path outside th
 and sweeps abandoned `.tmp.*` files and unreferenced pool files (`nlink == 1`) after verifying `.pool` itself
 is a plain directory inside the home's kits folder. The result names the kit's pieces.
 
-For stripped builds, `image/build.sh` inspects each Rust toolchain's host `rust-objcopy` with `readelf -d`. When its
-loader path misses a required `libLLVM` library that sits in the toolchain's top-level `lib/` folder, `image/build.sh`
+For stripped builds, `image/bin/rust-toolchain` (called inside the image sandbox by `image/build.sh` to unpack and
+prepare each Rust toolchain) inspects the toolchain's host `rust-objcopy` with `readelf -d` when present (Rust 1.84+;
+older releases lack `rust-objcopy` and are accepted without error). When its
+loader path misses a required `libLLVM` library that sits in the toolchain's top-level `lib/` folder, `rust-toolchain`
 creates a relative symlink inside that toolchain's `rustlib/<host>/lib/` folder so `rust-objcopy` runs under
 `--clearenv` without a global `LD_LIBRARY_PATH`, leaving already-working layouts untouched. Because `rustc` invokes
-`rust-objcopy` after `mac-link` on the 41-byte `KILNKIT <id>` placeholder, `image/build.sh` moves the binary to
+`rust-objcopy` after `mac-link` on the 41-byte `KILNKIT <id>` placeholder, `rust-toolchain` moves the binary to
 `rust-objcopy.real` and installs `image/bin/rust-objcopy-wrapper` at `rust-objcopy`. For an exact `KILNKIT <id>`
 placeholder with an existing kit under `KILN_KITS`, the wrapper appends `-Xlinker -S` (`--strip-debug`) or
 `-Xlinker -S -Xlinker -x` (`--strip-all`) to `$KILN_KITS/<id>/args` so the Mac's own linker strips the final binary.
@@ -486,8 +548,12 @@ and re-verified within 2 s so corrupted files are re-unpacked from the piece sto
 under 5 GB with a 60 s grace window), validates every kit argument against the strict allowlist in
 `core/mac_link.blood`, rewrites `IN/<name>` and `FILELIST/<name>` arguments to local unpacked paths, and links
 multiple programs in parallel (up to `clamp(cores / 2, 1, 8)`) with the Mac's own `cc`. C and C++ code are
-compiled by zig (`image/bin/mac-cc` and `image/bin/mac-cxx`, isolating `--version` probes in `/tmp` and
-defining `_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=1` for C++), without Apple's headers.
+compiled by zig (`image/bin/mac-cc` and `image/bin/mac-cxx`, isolating `--version` probes in `/tmp`, passing
+`-idirafter /opt/kiln/mac-include` for compatibility stubs such as a minimal `<sys/syscall.h>` used by `jemalloc`
+after disabling deprecated macOS `syscall(2)`, and defining `_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=1` for
+C++), without Apple's headers. When a Mac build script fails with Clang's `fatal error: ... not found` (and Cargo
+recorded no Rust compile error), the worker reports `broken` with that line so the Mac client falls back to local
+Cargo cleanly.
 
 **Allowed Mac linker options (`core/mac_link.blood`).** The client never passes unknown options, compiler flags,
 `-L`/`-F` search paths, raw host paths, `@response` files, or non-object source files (`IN/*.c`, etc.) to `cc`.

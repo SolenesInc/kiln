@@ -1,21 +1,45 @@
-# kiln
+# ![kiln](docs/banner.webp)
 
-kiln lets a team share Rust builds. Keep typing `cargo` in projects with a `kiln.toml` file. An x86-64 Linux worker compiles your code inside a sandbox, caches the result, and returns binaries (or link kits on Apple silicon Macs). When somebody already built the same revision and configuration, kiln returns the cached result without recompiling.
+kiln lets a team share Rust builds, and the machines that build them.
+
+You and your agents still type `cargo`. In projects with a `kiln.toml` file, kiln takes over: it checks whether one of your machines, or a teammate's, already built the same thing. If so, you get that result without compiling. If not, kiln finds the machine that should finish the build first and builds it there.
+
+Builds run in a sandbox on x86-64 Linux workers, which build for both Linux and Apple silicon Macs.
+
+[![Building nushell on a MacBook Air M5. Already built once: cargo 3 minutes, mbx 1 minute 14 seconds, kiln 1.2 seconds, or 3.9 seconds on a teammate's Mac that never built it. The very first build: cargo 3 minutes, mbx 3 minutes 4 seconds, kiln 2 minutes 22 seconds. Changing one line: cargo 3.2 seconds, mbx 3.6 seconds, kiln 8.9 seconds.](docs/benchmark.svg)](docs/benchmarks.md)
+
+[How we measured this](docs/benchmarks.md), with every number and the cases where kiln is slower.
 
 Joining an existing team server? Start with [Set up kiln on your machine](docs/client-setup.md).
 
-## Supported platforms and toolchains
+## How it works
 
-This release is the **Linux-worker baseline**. Workers run on x86-64 Linux only. The macOS archive provides the client and Cargo wrapper and cannot host a worker.
+![Your computer asks the kiln server where to build. It then sends the changed source files straight to the chosen Linux worker and gets the finished build back. Workers share compiled crates and report their status to the server. If kiln cannot build something, your own Cargo does.](docs/architecture.svg)
 
-| Role | Supported platform | Requirements |
+1. The client asks the server where to build. The server picks a worker that already has the result, or else the one that should finish the build first.
+2. If the result is cached, the client downloads it. Otherwise it sends the worker the source files that the worker is missing, and the worker compiles them in a sandbox.
+3. The client puts the result in your `target` folder.
+
+**One set of Linux workers builds for both Linux and Mac.** On an Apple silicon Mac, plain `cargo build` gives you a Mac program: a Linux worker compiles it, and your Mac does only the final link, with its own Apple SDK. Add `--target x86_64-unknown-linux-gnu` and the same Mac gets a finished Linux program. See [Connect a Mac and a Linux host](#connect-a-mac-and-a-linux-host).
+
+**Your computer and the workers must be on the same private network,** such as a Tailscale tailnet, and able to reach each other. Source files and binaries go straight between them, never through the server.
+
+If kiln cannot build something, your own Cargo does.
+
+## What you need to run kiln
+
+These are the requirements for the released binaries. To build kiln itself, see [Work on kiln](#work-on-kiln).
+
+| Machine | System | Also needs |
 | --- | --- | --- |
-| **Linux client** | x86-64 Linux (any baseline SSE2 processor), glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39, Arch, or newer) | POSIX `sh`, local Rust and Cargo in `PATH` matching a Rust version in the worker image (`1.100.0` in the current `ubuntu-24.04` image; check `kiln status --verbose`). Binaries fail to start on Ubuntu 22.04 (glibc 2.35). |
-| **Linux worker** | Same x86-64 Linux floor as Linux client | `bwrap` (bubblewrap) with working unprivileged user namespaces, cgroup v2 (`systemd-run --user --scope` or a systemd service), `curl`, `tar`, `xz`, and `chrt` from `util-linux` (recommended for `SCHED_IDLE`; falls back to `nice -n 19`). |
-| **macOS client** | Apple silicon (`arm64`), macOS 15 or newer | Xcode Command Line Tools (`cc` and Apple SDK for local Mac linking), local Rust and Cargo in `PATH` matching a Rust version in the worker image (`1.100.0` in the current `ubuntu-24.04` image). |
-| **Server** | x86-64 Linux (or macOS arm64 for local testing) | Persistent folder for `kiln.sqlite` and a generated `KILN_ADMIN_TOKEN` (at least 32 characters). |
+| **Your computer, Linux** | x86-64, glibc 2.38 or newer (such as Ubuntu 24.04, Debian 13 or Fedora 39) | Rust and Cargo |
+| **Your computer, Mac** | Apple silicon, macOS 15 or newer | Rust and Cargo, Xcode Command Line Tools |
+| **Worker** | x86-64 Linux, glibc 2.38 or newer | `bwrap` with unprivileged user namespaces, cgroup v2 with systemd, `curl`, `tar`, `xz`, access to `static.rust-lang.org` (or a mirror named by `KILN_RUST_SERVER`). `chrt` is recommended. |
+| **Server** | x86-64 Linux, glibc 2.38 or newer (a Mac works for local testing) | A folder that persists, and an admin token of at least 32 characters |
 
-**macOS signing note:** macOS release archives are ad-hoc signed, not notarized. Archives downloaded with `curl` or `kiln update` start directly. Archives downloaded in a browser carry `com.apple.quarantine` and need `xattr -d com.apple.quarantine` on the extracted bootstrap binary before first launch. See [Set up kiln on your machine](docs/client-setup.md).
+kiln builds with the same Rust version as your computer, so a build never changes compiler behind your back. Any stable Rust release from `1.70.0` onward works. The first build on a worker that lacks that release waits while the worker downloads about 160 MB and verifies it against Rust's release key. Beta, nightly, custom toolchains, and releases before `1.70.0` build locally with your own Cargo. Each downloaded toolchain includes `rustc`, `cargo`, `clippy`, and the Linux and Apple silicon standard libraries. A `rust-toolchain.toml` in the project keeps the whole team on one version.
+
+**Downloading kiln on a Mac:** kiln's macOS binary is signed with Developer ID and notarized by Apple, so browser downloads start without a Gatekeeper block. Because a plain binary inside a `.tar.gz` archive cannot carry a stapled ticket, macOS checks the notarization online the first time a browser download runs. On an offline Mac, install from a `curl` download or clear the quarantine mark as [Set up kiln on your machine](docs/client-setup.md) shows.
 
 ## Try kiln on one Linux computer
 
@@ -23,19 +47,11 @@ This walkthrough starts from an x86-64 Linux host with no kiln server, no build 
 
 ### 1. Install kiln and its Cargo wrapper
 
-Download the latest Linux release archive and its `SHA256SUMS`, verify the checksum, and install from the verified archive:
-
 ```sh
-mkdir -p /tmp/kiln-download && cd /tmp/kiln-download
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/kiln-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-mkdir -p /tmp/kiln-bootstrap
-tar -xzf kiln-linux-x86_64.tar.gz -C /tmp/kiln-bootstrap
-/tmp/kiln-bootstrap/bin/kiln update --from "file://$PWD/kiln-linux-x86_64.tar.gz"
-cd "$HOME"
-rm -rf /tmp/kiln-bootstrap /tmp/kiln-download
+curl -fsSL https://github.com/SolenesInc/kiln/releases/latest/download/install.sh | sh
 ```
+
+This downloads the latest release for your computer, checks it against its checksum, and installs it in `~/.local/share/kiln`. It needs no `sudo` and changes nothing else. You can [read the script](install.sh) first.
 
 Put `~/.local/share/kiln/bin` ahead of Cargo in `PATH`:
 
@@ -155,7 +171,7 @@ Run kiln status --verbose for client access and worker details.
 
 ### 5. Run a worker build and a cache hit
 
-In terminal 2, create a minimal git-tracked Rust project with a `kiln.toml`. Your local `cargo -vV` Rust version must match a toolchain installed in the worker image (run `kiln status --verbose` to check `Rust:`; the current `ubuntu-24.04` image ships `1.100.0`, which you can select with `rust-toolchain.toml` or `rustup`):
+In terminal 2, create a minimal git-tracked Rust project with a `kiln.toml`. Any stable Rust release from `1.70.0` onward works. If your local `cargo -vV` release is not yet on the worker, the first build waits while the worker downloads it (about 160 MB):
 
 ```sh
 mkdir -p /tmp/kiln-demo/app/src && cd /tmp/kiln-demo/app
@@ -188,6 +204,8 @@ Expected output includes:
         Kiln Building on lab
 hello from kiln
 ```
+
+If the worker does not have your Rust release yet, kiln also prints `Kiln lab is downloading Rust <version> (once for each worker)` before Cargo starts.
 
 Run the same command again without editing any files:
 
@@ -257,7 +275,7 @@ Where a worker runs and what output target you ask for are separate choices:
 On an Apple silicon Mac, two workflows work out of the box against a Linux worker:
 
 1. **Native macOS build (`cargo build`, `cargo check`, `cargo run`, `cargo test`):** the Linux worker compiles Rust and C/C++ crates for `aarch64-apple-darwin` without an Apple SDK and returns a link kit. Your Mac validates every linker argument against a strict allowlist and links the final binary locally with its own Apple `cc` and SDK.
-   - **Strip note:** with `strip = "symbols"`, kiln removes all debug entries while leaving some local symbols that a native Mac `strip` removes (355 symbols versus 72 in a measured binary). With `strip = "debuginfo"`, both match.
+   - **Strip note:** Stripping a Mac program (`strip` in the Cargo profile) needs Rust `1.84.0` or newer. With older releases the program links and runs, but is not stripped. With `strip = "symbols"`, kiln removes all debug entries while leaving some local symbols that a native Mac `strip` removes (355 symbols versus 72 in a measured binary). With `strip = "debuginfo"`, both match.
    - **Client-only Mach-O sections:** set `KILN_MAC_LINK_SECTCREATE="<bin>:<segment>:<section>:<abs_path>"` (or `"<segment>:<section>:<abs_path>"`) to pass `-sectcreate` during the Mac's final `cc` link without uploading that file or changing the remote cache key. If the build cannot finish through kiln or the value is invalid, kiln fails with an error instead of silently falling back to local Cargo without the embedded section.
 2. **Cross-build a Linux binary from a Mac:**
 
@@ -334,6 +352,8 @@ Worker flags:
 - `--jobs N`: parallel compiler jobs per build (default: `cores`).
 - `--least-cores N`: free cores required to accept remote and warm builds (default: `cores / 6`; reopens after `2 * least-cores` free cores for 60 s). Own-machine and `landing` builds still run under CPU load and pause only on low memory (< 1 GB free) or low disk (< 5 GB free).
 - `--results-gb N` / `--homes-gb N`: disk budgets for cached results (default: 50 GB) and incremental build folders (default: 100 GB).
+
+Downloaded Rust toolchains: a worker downloads missing stable releases (`1.70.0` and later) from `https://static.rust-lang.org`, verifies them against Rust's release key, and keeps up to 10 GB on disk. When that budget is full, it removes the oldest unused release. If your workers reach a mirror instead of `static.rust-lang.org`, set `KILN_RUST_SERVER` to its `https://` URL, or to a loopback `http://` URL for local tests.
 
 ### Partial crate reuse between workers
 

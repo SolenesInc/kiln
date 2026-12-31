@@ -1,0 +1,786 @@
+namespace kiln.worker
+
+/// 10 GB: ~12–13 releases at 0.75–0.78 GB each (measured on 30 December 2026, 24-core x86-64
+/// Linux: Rust 1.95.0 = 749,537,042 bytes / 716 MiB on disk across 3 fresh runs, 1.99.1 = 0.78 GB),
+/// holding roughly a year and a half of Rust releases before evicting the least-recently-used one.
+pub const DEFAULT_TOOLCHAINS_LIMIT: u64 = 10_000_000_000
+
+/// 5 minutes: matches `UNREACHED_MS` in `server/store.blood`; avoids retrying a failed Rust
+/// release on every build during an outage while recovering automatically once upstream returns.
+pub const RUST_FAILED_MS: i64 = 300_000
+
+/// 100 ms poll when forwarding `stop()` to parallel download/decompression subtasks; matches
+/// `FETCH_WAIT_MS` in `worker/fetch.blood` (< 3% of a 4.6–6.0 s toolchain install).
+const PARALLEL_POLL_MS: i64 = 100
+
+/// One ready Rust toolchain (either baked into the build image or downloaded into the worker's
+/// toolchains folder).
+@derive(Eq, Show)
+pub struct Toolchain {
+    pub version: str
+    pub dir: str
+    /// True for downloaded toolchains whose active-user count is tracked in `ToolchainsState`.
+    pub managed: bool = false
+}
+
+fn empty_toolchain() -> Toolchain { Toolchain { version: "", dir: "", managed: false } }
+
+struct FailedRelease {
+    why: str
+    at: i64
+}
+
+/// Shared in-memory state for downloaded toolchains: active build users and recent failures.
+/// Protected by one mutex together with folder rename-away during pruning so an in-use toolchain
+/// can never be removed.
+pub struct ToolchainsState {
+    users: Map<str, u64>
+    failures: Map<str, FailedRelease>
+}
+
+pub fn ToolchainsState.new() -> ToolchainsState {
+    ToolchainsState { users: Map.new(), failures: Map.new() }
+}
+
+/// One component tarball extracted from a verified Rust release manifest.
+@derive(Eq, Show)
+pub struct ToolchainPart {
+    pub name: str
+    pub url: str
+    pub sha256: str
+}
+
+fn toolchains_dir(s: Setup) -> str { "${s.folder}/toolchains/${s.image_id}" }
+
+/// Removes abandoned `.tmp-*` staging folders, `*.gone` eviction folders, orphaned `.used`
+/// markers, and toolchain folders belonging to older build images on worker startup.
+pub fn clean_toolchains(s: Setup) needs { std.sys.Fs, std.sys.Process } {
+    let base = "${s.folder}/toolchains"
+    let top = (try std.sys.Fs.list(base)).ok() ?? []
+    for e in top {
+        if e.name != s.image_id {
+            let full = "$base/${e.name}"
+            make_owner_accessible(full)
+            let _ = try std.sys.Fs.remove_tree(full)
+        }
+    }
+    let dir = toolchains_dir(s)
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    let present_dirs: Set<str> = Set.new()
+    for e in entries {
+        let full = "$dir/${e.name}"
+        if e.name.starts_with(".tmp-") || e.name.ends_with(".gone") {
+            make_owner_accessible(full)
+            let _ = try std.sys.Fs.remove_tree(full)
+        } else if e.name.starts_with("rust-") && !e.name.ends_with(".used") {
+            if (try std.sys.Fs.lstat(full)).ok() is .Some(st) && st.kind == .Dir {
+                let _ = present_dirs.insert(e.name.clone())
+            }
+        }
+    }
+    for e in entries {
+        if e.name.starts_with("rust-") && e.name.ends_with(".used") {
+            let stem = e.name[0..e.name.len() - 5].clone()
+            if !present_dirs.contains(stem) {
+                let _ = try std.sys.Fs.remove("$dir/${e.name}")
+            }
+        }
+    }
+}
+
+/// Lists every Rust version currently ready on disk (baked into the image plus downloaded for
+/// this image), sorted numerically so `1.95.0` comes before `1.100.0`.
+pub fn available_rusts(s: Setup) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for r in s.rusts {
+        if seen.insert(r.clone()) { out.push(r.clone()) }
+    }
+    let dir = toolchains_dir(s)
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if !e.name.starts_with("rust-") || e.name.ends_with(".used") || e.name.ends_with(".gone") { continue }
+        let ver = e.name[5..e.name.len()].clone()
+        let .Some(rel) = kiln.rust_release.parse(ver) else { continue }
+        if (try std.sys.Fs.lstat("$dir/${e.name}")).ok() is .Some(st) && st.kind == .Dir {
+            let text = rel.text()
+            if seen.insert(text.clone()) { out.push(text) }
+        }
+    }
+    out.sort_by { a, b => kiln.rust_release.version_cmp(a, b) }
+    out
+}
+
+/// Returns releases that failed to download/verify/prepare within `RUST_FAILED_MS` and drops
+/// expired entries.
+pub fn recent_failures(tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, now: i64) -> Vec<kiln.wire.RustFailed> {
+    std.sync.Shared.with_mutex(tc_state, { mut st =>
+        let expired: Vec<str> = []
+        let out: Vec<kiln.wire.RustFailed> = []
+        st.failures.for_each { rust, f =>
+            if now - f.at >= RUST_FAILED_MS {
+                expired.push(rust.clone())
+            } else {
+                out.push(kiln.wire.RustFailed { rust: rust.clone(), why: f.why.clone() })
+            }
+        }
+        for k in expired { let _ = st.failures.remove(k) }
+        out.sort_by { a, b => kiln.rust_release.version_cmp(a.rust, b.rust) }
+        out
+    })
+}
+
+fn recent_failure_for(tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, rust: str, now: i64) -> Option<str> {
+    std.sync.Shared.with_mutex(tc_state, { mut st =>
+        if st.failures.lookup(rust) is .Some(f) {
+            if now - f.at < RUST_FAILED_MS {
+                return .Some(f.why.clone())
+            }
+            let _ = st.failures.remove(rust)
+        }
+        .None
+    })
+}
+
+fn record_failure(tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, rust: str, why: str, now: i64) {
+    std.sync.Shared.with_mutex(tc_state, { mut st =>
+        st.failures.insert(rust.clone(), FailedRelease { why: why.clone(), at: now })
+    })
+}
+
+/// Checks whether the build image contains `gpgv`, Rust's bundled public key, and the shared
+/// `rust-toolchain` script needed to verify and prepare downloaded releases. An upgraded worker
+/// running against an older image reports `rust_from = ""` until the image is rebuilt.
+pub fn image_can_download_rust(image: str) -> bool needs { std.sys.Fs } {
+    let ok_gpgv = (try std.sys.Fs.exists("$image/usr/bin/gpgv")).ok() ?? false
+    let ok_key = (try std.sys.Fs.exists("$image/opt/kiln/bin/rust-key.gpg")).ok() ?? false
+    let ok_script = (try std.sys.Fs.exists("$image/opt/kiln/bin/rust-toolchain")).ok() ?? false
+    ok_gpgv && ok_key && ok_script
+}
+
+/// Checks whether the worker can provide `raw_rust` (either baked into the image or a valid
+/// stable release >= 1.70.0 when the image supports downloads). Enforces D3/F11 before any
+/// network request is made.
+pub fn can_provide_rust(s: Setup, raw_rust: str) -> Result<(), str> {
+    if s.rusts.contains(raw_rust) { return .Ok(()) }
+    if !s.can_download_rust {
+        return .Err("worker does not have Rust $raw_rust")
+    }
+    let .Some(rel) = kiln.rust_release.parse(raw_rust) else {
+        return .Err("worker does not have Rust $raw_rust, and downloads only stable releases")
+    }
+    if !rel.is_at_least(kiln.rust_release.oldest()) {
+        return .Err("worker does not have Rust ${rel.text()}, and downloads ${kiln.rust_release.OLDEST_TEXT} and later")
+    }
+    .Ok(())
+}
+
+/// Acquires an already-installed toolchain (image or downloaded). For downloaded toolchains,
+/// increments the active-user reference count and touches `<dir>.used` under the `ToolchainsState`
+/// lock so concurrent pruning cannot evict it.
+fn try_acquire_existing(
+    s: Setup
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+    raw_rust: str
+) -> Option<Toolchain> needs { std.sys.Fs } {
+    if s.rusts.contains(raw_rust) {
+        return .Some(Toolchain { version: raw_rust.clone(), dir: "${s.image}/opt/rust-$raw_rust", managed: false })
+    }
+    let .Some(rel) = kiln.rust_release.parse(raw_rust) else { return .None }
+    let dir = "${toolchains_dir(s)}/${rel.folder_name()}"
+    let text = rel.text()
+    std.sync.Shared.with_mutex(tc_state, { mut st =>
+        if (try std.sys.Fs.lstat(dir)).ok() is .Some(st_dir) && st_dir.kind == .Dir {
+            let prev = st.users.lookup(text) ?? 0
+            st.users.insert(text.clone(), prev + 1)
+            let _ = st.failures.remove(text)
+            let _ = try std.sys.write_text("$dir.used", "")
+            return .Some(Toolchain { version: text.clone(), dir: dir.clone(), managed: true })
+        }
+        .None
+    })
+}
+
+/// Decrements the active-user count for a managed toolchain when a build finishes.
+pub fn release_toolchain(tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, tc: Toolchain) {
+    if !tc.managed || tc.version.is_empty() { return }
+    std.sync.Shared.with_mutex(tc_state, { mut st =>
+        let prev = st.users.lookup(tc.version) ?? 0
+        if prev <= 1 {
+            let _ = st.users.remove(tc.version)
+        } else {
+            st.users.insert(tc.version.clone(), prev - 1)
+        }
+    })
+}
+
+/// Runs `gpgv` inside the build image's network-free sandbox against Rust's bundled public key.
+/// No byte of `manifest.toml` is parsed by kiln before `gpgv` exits 0.
+fn verify_manifest_sig(
+    s: Setup
+    manifest_dir: str
+    log_path: str
+    stop: () -> bool from { stop }
+) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd: Vec<str> = [
+        "bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"
+        "--ro-bind", "${s.image}/usr", "/usr"
+        "--ro-bind", "${s.image}/etc", "/etc"
+        "--ro-bind", "${s.image}/opt/kiln", "/opt/kiln"
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin"
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"
+        "--ro-bind", manifest_dir.clone(), "/m"
+        "--setenv", "HOME", "/tmp"
+        "--setenv", "PATH", "/usr/bin"
+        "/usr/bin/gpgv", "--keyring", "/opt/kiln/bin/rust-key.gpg", "/m/manifest.toml.asc", "/m/manifest.toml"
+    ]
+    let rc = run_until(cmd, log_path, log_path, stop)?
+    let .Some(code) = rc else { return .Stopped }
+    if code != 0 {
+        return .Broken("manifest signature check failed (gpgv exit $code)")
+    }
+    .Done
+}
+
+/// Extracts the first whitespace-separated version token from `pkg.rustc.version`
+/// (e.g. `"1.95.0 (hash date)"` -> `"1.95.0"`).
+fn manifest_rustc_version(doc: toml.Value) -> Option<str> {
+    let pkg = doc.get("pkg")?
+    let rustc = pkg.get("rustc")?
+    let ver = rustc.get_str("version")?
+    let words = std.text.split_whitespace(ver)
+    if words.is_empty() { .None } else { .Some(words[0].clone()) }
+}
+
+/// Rewrites an upstream `https://static.rust-lang.org/...` component URL to `rust_server`.
+fn rewrite_rust_url(raw_url: str, rust_server: str, allow_http: bool) -> Result<str, str> {
+    let prefix = "${kiln.rust_release.DEFAULT_RUST_SERVER}/"
+    if !raw_url.starts_with(prefix) {
+        return .Err("manifest URL does not point to ${kiln.rust_release.DEFAULT_RUST_SERVER}")
+    }
+    let tail = raw_url[kiln.rust_release.DEFAULT_RUST_SERVER.len()..raw_url.len()].clone()
+    let rewritten = "$rust_server$tail"
+    if !kiln.wire.is_valid_fetch_url(rewritten, allow_http) {
+        return .Err("manifest component URL is not allowed")
+    }
+    .Ok(rewritten)
+}
+
+/// Parses a signature-verified Rust release manifest, checks that `pkg.rustc.version` matches the
+/// requested `Release` (preventing cross-version replay of another signed manifest, F2), and
+/// returns the 5 required component archives with their SHA-256 hashes and URLs.
+pub fn parse_manifest_parts(
+    text: str
+    rel: kiln.rust_release.Release
+    rust_server: str
+    allow_http: bool
+) -> Result<Vec<ToolchainPart>, str> {
+    let doc = try { toml.parse(text)? } catch { _ => return .Err("manifest is not valid TOML") }
+    let .Some(got_ver) = manifest_rustc_version(doc) else {
+        return .Err("manifest is missing pkg.rustc.version")
+    }
+    if got_ver != rel.text() {
+        return .Err("manifest is for Rust $got_ver, not ${rel.text()}")
+    }
+    let .Some(pkgs) = doc.get("pkg") else { return .Err("manifest is missing [pkg]") }
+    let specs: Vec<(str, str)> = [
+        ("rustc", "x86_64-unknown-linux-gnu")
+        ("cargo", "x86_64-unknown-linux-gnu")
+        ("clippy-preview", "x86_64-unknown-linux-gnu")
+        ("rust-std", "x86_64-unknown-linux-gnu")
+        ("rust-std", "aarch64-apple-darwin")
+    ]
+    let out: Vec<ToolchainPart> = []
+    for (comp, triple) in specs {
+        let .Some(c_tbl) = pkgs.get(comp) else { return .Err("manifest is missing pkg.$comp") }
+        let .Some(targets) = c_tbl.get("target") else { return .Err("manifest is missing pkg.$comp.target") }
+        let .Some(t_tbl) = targets.get(triple) else { return .Err("manifest is missing $comp for $triple") }
+        if t_tbl.get_bool("available") == .Some(false) {
+            return .Err("$comp is not available for $triple in Rust ${rel.text()}")
+        }
+        let .Some(raw_url) = t_tbl.get_str("xz_url") else { return .Err("manifest is missing xz_url for $comp ($triple)") }
+        let .Some(sha) = t_tbl.get_str("xz_hash") else { return .Err("manifest is missing xz_hash for $comp ($triple)") }
+        if !kiln.wire.is_sum(sha) {
+            return .Err("manifest has an invalid sha256 for $comp ($triple)")
+        }
+        let url = match rewrite_rust_url(raw_url, rust_server, allow_http) {
+            .Ok(u) => u
+            .Err(why) => return .Err(why)
+        }
+        out.push(ToolchainPart { name: "$comp-$triple", url, sha256: sha })
+    }
+    .Ok(out)
+}
+
+/// Resolves a minor channel (`1.<minor>`, e.g. `1.95`) for warm builds by downloading and
+/// GPG-verifying `channel-rust-1.<minor>.toml` and reading its `pkg.rustc.version`.
+pub fn resolve_minor_channel(
+    s: Setup
+    ch: kiln.rust_release.MinorChannel
+    stop: () -> bool from { stop }
+) -> (End, Option<kiln.rust_release.Release>) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if ch.minor() < kiln.rust_release.OLDEST_MINOR {
+        return (.Broken("worker does not have Rust ${ch.text()}, and downloads ${kiln.rust_release.OLDEST_TEXT} and later"), .None)
+    }
+    let dir = toolchains_dir(s)
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("minor")
+    let stage = "$dir/.tmp-minor-${ch.text()}-$pid-$nonce"
+    let mdir = "$stage/manifest"
+    std.sys.Fs.make_dir_all(mdir)?
+    defer {
+        make_owner_accessible(stage)
+        let _ = try std.sys.Fs.remove_tree(stage)
+    }
+
+    let base = s.rust_server
+    let allow_http = base.starts_with("http://")
+    let m_url = "$base/dist/${ch.manifest_name()}"
+    let asc_url = "$m_url.asc"
+
+    let e1 = curl_download(m_url, allow_http, "$mdir/manifest.toml", "$stage/m.log", stop)?
+    if e1 != .Done { return (e1, .None) }
+    let e2 = curl_download(asc_url, allow_http, "$mdir/manifest.toml.asc", "$stage/asc.log", stop)?
+    if e2 != .Done { return (e2, .None) }
+    let sig_end = verify_manifest_sig(s, mdir, "$stage/gpgv.log", stop)?
+    if sig_end != .Done { return (sig_end, .None) }
+    let text = try { std.sys.Fs.read_text("$mdir/manifest.toml")? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        _ => return (.Broken("manifest is not valid UTF-8"), .None)
+    }
+    let doc = try { toml.parse(text)? } catch { _ => return (.Broken("manifest is not valid TOML"), .None) }
+    let .Some(ver_str) = manifest_rustc_version(doc) else {
+        return (.Broken("manifest is missing pkg.rustc.version"), .None)
+    }
+    let .Some(rel) = kiln.rust_release.parse(ver_str) else {
+        return (.Broken("channel ${ch.text()} did not resolve to a stable release ($ver_str)"), .None)
+    }
+    if rel.minor() != ch.minor() || !rel.is_at_least(kiln.rust_release.oldest()) {
+        return (.Broken("channel ${ch.text()} manifest named Rust ${rel.text()}"), .None)
+    }
+    (.Done, .Some(rel))
+}
+
+/// Runs `rust-toolchain` inside the build image's network-free sandbox to unpack all 5 verified
+/// `.tar` archives and repair/wrap `rust-objcopy` identically to `image/build.sh`.
+fn unpack_and_prepare(
+    s: Setup
+    rel: kiln.rust_release.Release
+    tars_dir: str
+    out_dir: str
+    count: u64
+    log_path: str
+    stop: () -> bool from { stop }
+) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let inside_tc = "/opt/${rel.folder_name()}"
+    let cmd: Vec<str> = [
+        "bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"
+        "--ro-bind", "${s.image}/usr", "/usr"
+        "--ro-bind", "${s.image}/etc", "/etc"
+        "--ro-bind", "${s.image}/opt/kiln", "/opt/kiln"
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin"
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"
+        "--ro-bind", tars_dir.clone(), "/tars"
+        "--bind", out_dir.clone(), inside_tc.clone()
+        "--setenv", "HOME", "/tmp"
+        "--setenv", "PATH", "/usr/bin:/usr/sbin"
+        "/opt/kiln/bin/rust-toolchain", inside_tc
+    ]
+    for i in 0..count { cmd.push("/tars/$i.tar") }
+    let rc = run_until(cmd, log_path, log_path, stop)?
+    let .Some(code) = rc else { return .Stopped }
+    if code != 0 {
+        let why = last_line((try std.sys.Fs.read_text(log_path)).ok() ?? "")
+        return .Broken("could not unpack and prepare toolchain (exit $code): $why")
+    }
+    .Done
+}
+
+/// Truncates an error string to at most 160 bytes without splitting a multibyte UTF-8 sequence.
+fn trim_err(raw: str) -> str {
+    if raw.len() <= 160 { return raw.clone() }
+    let end = raw.floor_char_boundary(160)
+    raw[0..end].clone()
+}
+
+/// Condenses a curl failure line into a short reason. Only applied to curl errors (and matches
+/// curl's actual HTTP 404 wording rather than bare "404", so ports like 14040 are never misread).
+pub fn summarize_curl_err(raw: str) -> str {
+    if raw.contains("returned error: 404") || raw.contains("404 Not Found") { return "HTTP 404" }
+    if raw.contains("Could not resolve host") { return "could not resolve host" }
+    if raw.contains("Operation too slow") { return "download stalled" }
+    if raw.contains("timed out") { return "connection timed out" }
+    trim_err(raw)
+}
+
+/// Picks the aggregate `End` from parallel subtasks: if the caller's `stop()` fired, returns
+/// `.Stopped`; otherwise returns the first concrete failure (`.Broken` etc.) BEFORE any
+/// sibling's `.Stopped` caused by internal `cancelled` fan-out.
+fn combine_parallel_ends(outcomes: Vec<End>, expected: u64, stopped: bool, fallback: str) -> End {
+    if stopped { return .Stopped }
+    for r in outcomes {
+        if r != .Done && r != .Stopped { return r.clone() }
+    }
+    if outcomes.len() != expected { return .Broken(fallback.clone()) }
+    for r in outcomes {
+        if r != .Done { return r.clone() }
+    }
+    .Done
+}
+
+fn download_one_part(
+    url: str
+    allow_http: bool
+    out_file: str
+    log_file: str
+    cancelled: std.sync.Shared<std.sync.Mutex<bool>>
+) -> Result<End, std.tasks.NoError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let res = try {
+        curl_download(url, allow_http, out_file, log_file, { =>
+            std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(cancelled, { mut c => c })
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => End.Broken("disk error at $path ($kind)")
+    }
+    if res != .Done {
+        std.sync.Shared.with_mutex(cancelled, { mut c => c = true })
+    }
+    Result.Ok(res)
+}
+
+/// Runs all 5 component downloads in parallel, propagating `stop()` cancellation to all tasks.
+fn download_parts_parallel(
+    parts: Vec<ToolchainPart>
+    allow_http: bool
+    dl_dir: str
+    stop: () -> bool from { stop }
+) -> End needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if parts.is_empty() { return .Done }
+    let cancelled = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move cancelled)
+    let outcomes: Vec<End> = []
+    scope {
+        let work = fork {
+            std.tasks.all_n<End, std.tasks.NoError>(parts.len(), parts.len(), { i =>
+                download_one_part(parts[i].url, allow_http, "$dl_dir/$i.tar.xz", "$dl_dir/$i.curl.log", cancelled)
+            })
+        }
+        while !std.tasks.Task.is_finished(work) {
+            if stop() {
+                std.sync.Shared.with_mutex(cancelled, { mut c => c = true })
+            }
+            std.sys.Clock.sleep(std.time.millis(PARALLEL_POLL_MS))
+        }
+        if std.tasks.Task.join_ok(move work) is .Ok(vs) { outcomes = vs }
+    }
+    combine_parallel_ends(outcomes, parts.len(), stop(), "component download task ended unexpectedly")
+}
+
+fn decompress_one_part(
+    src: str
+    dst: str
+    log: str
+    cancelled: std.sync.Shared<std.sync.Mutex<bool>>
+) -> Result<End, std.tasks.NoError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let res = try {
+        decompress_to_tar(.TarXz, src, dst, log, { =>
+            std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(cancelled, { mut c => c })
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => End.Broken("disk error at $path ($kind)")
+    }
+    if res != .Done {
+        std.sync.Shared.with_mutex(cancelled, { mut c => c = true })
+    }
+    Result.Ok(res)
+}
+
+/// Decompresses all 5 checksum-verified `.tar.xz` files to `.tar` in parallel using `xz -dc`,
+/// propagating `stop()` cancellation to all tasks.
+fn decompress_parts_parallel(
+    count: u64
+    dl_dir: str
+    tars_dir: str
+    stop: () -> bool from { stop }
+) -> End needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if count == 0 { return .Done }
+    let cancelled = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move cancelled)
+    let outcomes: Vec<End> = []
+    scope {
+        let work = fork {
+            std.tasks.all_n<End, std.tasks.NoError>(count, count, { i =>
+                decompress_one_part("$dl_dir/$i.tar.xz", "$tars_dir/$i.tar", "$tars_dir/$i.xz.log", cancelled)
+            })
+        }
+        while !std.tasks.Task.is_finished(work) {
+            if stop() {
+                std.sync.Shared.with_mutex(cancelled, { mut c => c = true })
+            }
+            std.sys.Clock.sleep(std.time.millis(PARALLEL_POLL_MS))
+        }
+        if std.tasks.Task.join_ok(move work) is .Ok(vs) { outcomes = vs }
+    }
+    combine_parallel_ends(outcomes, count, stop(), "decompression task ended unexpectedly")
+}
+
+fn fail_release_provide(
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+    ver: str
+    why: str
+) -> (End, Toolchain) needs { std.sys.Clock, std.sys.Stdio } {
+    let clean = trim_err(why)
+    record_failure(tc_state, ver, clean, now_ms())
+    say("could not get Rust $ver: $clean")
+    (End.Moved("could not get Rust $ver: $clean"), empty_toolchain())
+}
+
+/// Ensures `raw_rust` is ready on this worker and returns an acquired `Toolchain` (caller must
+/// call `release_toolchain` when done). Downloads, verifies, prepares, self-checks, and atomically
+/// commits the release on a miss, sharing one download across concurrent builds.
+pub fn provide_toolchain(
+    s: Setup
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+    fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    raw_rust: str
+    stop: () -> bool from { stop }
+    tell: (str) -> () from { tell }
+) -> (End, Toolchain) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if try_acquire_existing(s, tc_state, raw_rust) is .Some(tc) {
+        return (.Done, tc)
+    }
+
+    // D3 / F11: parse into Release numbers independently of the server's Ask check.
+    if !s.can_download_rust {
+        return (.Broken("worker does not have Rust $raw_rust"), empty_toolchain())
+    }
+    let .Some(rel) = kiln.rust_release.parse(raw_rust) else {
+        return (.Broken("worker does not have Rust $raw_rust, and downloads only stable releases"), empty_toolchain())
+    }
+    if !rel.is_at_least(kiln.rust_release.oldest()) {
+        return (.Broken("worker does not have Rust ${rel.text()}, and downloads ${kiln.rust_release.OLDEST_TEXT} and later"), empty_toolchain())
+    }
+    let ver = rel.text()
+
+    if recent_failure_for(tc_state, ver, now_ms()) is .Some(why) {
+        return (.Moved("could not get Rust $ver: $why"), empty_toolchain())
+    }
+
+    tell("downloading Rust $ver (once for each worker)")
+    defer tell("")
+
+    let lock_key = "rust-$ver"
+    if !acquire_fetch_lock(fetch_locks, lock_key, stop) {
+        return (.Stopped, empty_toolchain())
+    }
+    defer release_fetch_lock(fetch_locks, lock_key)
+
+    // Re-check after acquiring the download slot: another build may have just installed or failed it.
+    if try_acquire_existing(s, tc_state, ver) is .Some(tc) {
+        return (.Done, tc)
+    }
+    if recent_failure_for(tc_state, ver, now_ms()) is .Some(why) {
+        return (.Moved("could not get Rust $ver: $why"), empty_toolchain())
+    }
+
+    let dir = toolchains_dir(s)
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("rust")
+    let stage = "$dir/.tmp-${rel.folder_name()}-$pid-$nonce"
+    let mdir = "$stage/manifest"
+    let dl_dir = "$stage/dl"
+    let tars_dir = "$stage/tars"
+    let tc_stage = "$stage/tc"
+    let check_dir = "$stage/check"
+    for d in [mdir.clone(), dl_dir.clone(), tars_dir.clone(), tc_stage.clone()] { std.sys.Fs.make_dir_all(d)? }
+    defer {
+        make_owner_accessible(stage)
+        let _ = try std.sys.Fs.remove_tree(stage)
+    }
+
+    let base = s.rust_server
+    let allow_http = base.starts_with("http://")
+    let m_url = "$base/dist/${rel.manifest_name()}"
+    let asc_url = "$m_url.asc"
+
+    let t0 = now_ms()
+    let m_end = curl_download(m_url, allow_http, "$mdir/manifest.toml", "$stage/m.log", stop)?
+    match m_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, summarize_curl_err(w))
+        _ => return fail_release_provide(tc_state, ver, "manifest download failed")
+    }
+    let asc_end = curl_download(asc_url, allow_http, "$mdir/manifest.toml.asc", "$stage/asc.log", stop)?
+    match asc_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, summarize_curl_err(w))
+        _ => return fail_release_provide(tc_state, ver, "manifest signature download failed")
+    }
+
+    let sig_end = verify_manifest_sig(s, mdir, "$stage/gpgv.log", stop)?
+    match sig_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, w)
+        _ => return fail_release_provide(tc_state, ver, "manifest signature check failed")
+    }
+
+    let manifest_text = try { std.sys.Fs.read_text("$mdir/manifest.toml")? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        _ => return fail_release_provide(tc_state, ver, "manifest is not valid UTF-8")
+    }
+    let parts = match parse_manifest_parts(manifest_text, rel, base, allow_http) {
+        .Ok(ps) => ps
+        .Err(why) => return fail_release_provide(tc_state, ver, why)
+    }
+
+    let dl_end = download_parts_parallel(parts, allow_http, dl_dir, stop)
+    match dl_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, summarize_curl_err(w))
+        _ => return fail_release_provide(tc_state, ver, "component download failed")
+    }
+    let t_dl = now_ms()
+
+    // Verify SHA-256 of every downloaded archive BEFORE xz sees a single byte.
+    for i in 0..parts.len() {
+        if stop() { return (.Stopped, empty_toolchain()) }
+        let got_sha = kiln.pieces.sha256_file("$dl_dir/$i.tar.xz")?
+        if got_sha != parts[i].sha256 {
+            return fail_release_provide(tc_state, ver, "checksum mismatch for ${parts[i].name}")
+        }
+    }
+
+    let t_unpack0 = now_ms()
+    let xz_end = decompress_parts_parallel(parts.len(), dl_dir, tars_dir, stop)
+    match xz_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, w)
+        _ => return fail_release_provide(tc_state, ver, "failed to decompress toolchain archive")
+    }
+    let _ = try std.sys.Fs.remove_tree(dl_dir)
+
+    let prep_end = unpack_and_prepare(s, rel, tars_dir, tc_stage, parts.len(), "$stage/prep.log", stop)?
+    match prep_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, w)
+        _ => return fail_release_provide(tc_state, ver, "failed to prepare toolchain")
+    }
+    let _ = try std.sys.Fs.remove_tree(tars_dir)
+    let t_unpack1 = now_ms()
+
+    // Self-check an empty crate for both Linux and macOS targets before committing the toolchain.
+    let staged_tc = Toolchain { version: ver.clone(), dir: tc_stage.clone(), managed: false }
+    let check_end = check_empty_crate(s, check_dir, staged_tc, ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"], stop)?
+    match check_end {
+        .Done => {}
+        .Stopped => return (.Stopped, empty_toolchain())
+        .Broken(w) => return fail_release_provide(tc_state, ver, w)
+        _ => return fail_release_provide(tc_state, ver, "toolchain self-check failed")
+    }
+    let t_check = now_ms()
+
+    // Atomically commit into place and record active user under the ToolchainsState lock.
+    let final_dir = "$dir/${rel.folder_name()}"
+    let committed: Result<Toolchain, std.sys.IoError> = std.sync.Shared.with_mutex(tc_state, { mut st =>
+        if (try std.sys.Fs.lstat(final_dir)).ok() is .Some(st_dir) && st_dir.kind == .Dir {
+            let prev = st.users.lookup(ver) ?? 0
+            st.users.insert(ver.clone(), prev + 1)
+            let _ = st.failures.remove(ver)
+            let _ = try std.sys.write_text("$final_dir.used", "")
+            return Result.Ok(Toolchain { version: ver.clone(), dir: final_dir.clone(), managed: true })
+        }
+        match try std.sys.Fs.rename(tc_stage, final_dir) {
+            .Ok(_) => {
+                let prev = st.users.lookup(ver) ?? 0
+                st.users.insert(ver.clone(), prev + 1)
+                let _ = st.failures.remove(ver)
+                let _ = try std.sys.write_text("$final_dir.used", "")
+                Result.Ok(Toolchain { version: ver.clone(), dir: final_dir.clone(), managed: true })
+            }
+            .Err(e) => Result.Err(e)
+        }
+    })
+    let tc = match committed {
+        .Ok(t) => t
+        .Err(e) => fail e
+    }
+    say("installed Rust $ver in ${t_check - t0} ms (download ${t_dl - t0} ms, unpack ${t_unpack1 - t_unpack0} ms, check ${t_check - t_unpack1} ms)")
+    (.Done, tc)
+}
+
+struct ToolchainEntry {
+    ver: str
+    folder: str
+    used: i64
+    size: u64
+}
+
+/// Removes least-recently-used downloaded toolchains in `dir` when total disk usage of installed
+/// `rust-<version>` folders exceeds `limit`, never removing a toolchain whose active-user count
+/// is non-zero and never counting `.tmp-*` staging directories toward the limit.
+pub fn prune_toolchains_in(
+    dir: str
+    limit: u64
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    let all: Vec<ToolchainEntry> = []
+    let total: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".gone") {
+            let full = "$dir/${e.name}"
+            make_owner_accessible(full)
+            std.sys.Fs.remove_tree(full)?
+            continue
+        }
+        if !e.name.starts_with("rust-") || e.name.ends_with(".used") { continue }
+        let full = "$dir/${e.name}"
+        if (try std.sys.Fs.lstat(full)).ok() is .Some(st_dir) && st_dir.kind == .Dir {
+            let ver = e.name[5..e.name.len()].clone()
+            let used_file = "$full.used"
+            let used = if std.sys.Fs.exists(used_file)? {
+                std.sys.Fs.stat(used_file)?.modified.ns
+            } else {
+                st_dir.modified.ns
+            }
+            let size = disk_use(full)?
+            total += size
+            all.push(ToolchainEntry { ver, folder: e.name.clone(), used, size })
+        }
+    }
+    if total <= limit { return }
+    all.sort_by { a, b => a.used.cmp(b.used) }
+    for entry in all {
+        if total <= limit { return }
+        let renamed = std.sync.Shared.with_mutex(tc_state, { mut st =>
+            if (st.users.lookup(entry.ver) ?? 0) > 0 { return false }
+            let src = "$dir/${entry.folder}"
+            let gone = "$src.gone"
+            if (try std.sys.Fs.rename(src, gone)).is_ok() {
+                let _ = try std.sys.Fs.remove("$src.used")
+                true
+            } else {
+                false
+            }
+        })
+        if renamed {
+            total = if entry.size >= total { 0 } else { total - entry.size }
+            let gone = "$dir/${entry.folder}.gone"
+            make_owner_accessible(gone)
+            std.sys.Fs.remove_tree(gone)?
+        }
+    }
+}
+
+pub fn prune_toolchains(
+    s: Setup
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    prune_toolchains_in(toolchains_dir(s), s.toolchains_limit, tc_state)?
+}

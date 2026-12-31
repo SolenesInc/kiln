@@ -1,0 +1,31 @@
+namespace kiln.worker
+
+const MAC_TARGET: str = "aarch64-apple-darwin"
+const LINUX_TARGET: str = "x86_64-unknown-linux-gnu"
+
+fn rust_err_msg(text: str) -> str {
+    "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"$text\"}}"
+}
+
+test "classify_build_failure falls back on missing Mac headers and keeps genuine errors Failed" {
+    let hdr_log = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: failed to run custom build command for `apple-sys v0.1.0`\n\nCaused by:\n  --- stdout\n  cargo:warning=src/mac.c:1:10: fatal error: 'CoreFoundation/CoreFoundation.h' file not found\n"
+    assert classify_build_failure(MAC_TARGET, 101, hdr_log, "")
+        == .Broken("Mac cross-build has no Apple SDK: fatal error: 'CoreFoundation/CoreFoundation.h' file not found")
+
+    let mod_log = "error: failed to run custom build command for `app v0.1.0`\n  --- stderr\n  src/at.m:1:9: fatal error: module 'Foundation' not found\n"
+    assert classify_build_failure(MAC_TARGET, 101, mod_log, "")
+        == .Broken("Mac cross-build has no Apple SDK: fatal error: module 'Foundation' not found")
+
+    // Genuine C syntax error stays Failed, even with trailing probe warnings from a parallel crate.
+    let c_err = "error: failed to run custom build command for `bad v0.1.0`\n  --- stderr\n  src/bad.c:1:1: error: unknown type name 'not_a_type'\nwarning: probe@0.1.0: src/p.c:1:10: fatal error: 'CoreFoundation/CoreFoundation.h' file not found\n"
+    assert classify_build_failure(MAC_TARGET, 101, c_err, "") == .Failed(101)
+
+    // Rust compile errors and Linux failures stay Failed.
+    assert classify_build_failure(MAC_TARGET, 101, hdr_log, rust_err_msg("mismatched types")) == .Failed(101)
+    assert classify_build_failure(MAC_TARGET, 101, "error: could not compile `app`\n$hdr_log", "") == .Failed(101)
+    assert classify_build_failure(LINUX_TARGET, 101, hdr_log, "") == .Failed(101)
+
+    // Sandbox startup errors stay Broken.
+    assert classify_build_failure(LINUX_TARGET, 1, "bwrap: setting up uid map: Permission denied\n", "")
+        == .Broken("sandbox failed to start: bwrap: setting up uid map: Permission denied")
+}

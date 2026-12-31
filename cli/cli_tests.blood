@@ -354,6 +354,26 @@ test "status renders idle, busy/offline/closed/queue/problems, empty, verbose gr
     let out_empty = render_status_with(empty, false, Options { width: 100, tty: false, color: false })
     assert out_empty.contains("No workers registered.")
     assert out_empty.contains("kiln worker join")
+
+    // Verbose status shows download capability when rust_from is set, and omits it for older workers.
+    let dl_beat = sample_beat(2, "", "")
+    dl_beat.rusts = ["1.95.0", "1.100.0"]
+    dl_beat.rust_from = "1.70.0"
+    let old_beat = sample_beat(2, "", "")
+    old_beat.rusts = ["1.100.0"]
+    let rust_status = kiln.wire.Status {
+        workers: [
+            kiln.wire.WorkerLine { name: "box", answers: true, beat: dl_beat, results: 3, speed: 1.0 }
+            kiln.wire.WorkerLine { name: "legacy", answers: true, beat: old_beat, results: 1, speed: 1.0 }
+        ]
+        builds: []
+        homes: []
+        machines: []
+        warm: []
+    }
+    let out_rust_v = render_status_with(rust_status, true, Options { width: 120, tty: false, color: false })
+    assert out_rust_v.contains("Rust: 1.95.0, 1.100.0 (downloads others from 1.70.0)")
+    assert out_rust_v.contains("Rust: 1.100.0 · Targets:")
 }
 
 test "log shows newest first, explicit missing timing, local choice, and verbose details" {

@@ -96,3 +96,9 @@ jobs:
             --out "$RUNNER_TEMP/dist/macos"
           tar -tzvf "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz"
           cat "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz.sha256"
+
+      - name: Test install.sh and kiln update
+        run: |
+          mkdir "$RUNNER_TEMP/packed"
+          tar -xzf "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz" -C "$RUNNER_TEMP/packed"
+          bash tests/update-contract.sh "$RUNNER_TEMP/packed/bin/kiln"

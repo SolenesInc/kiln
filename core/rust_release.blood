@@ -1,0 +1,124 @@
+namespace kiln.rust_release
+
+/// Oldest stable Rust release that workers download on demand (1.70.0).
+/// Releases before 1.70.0 clone the crates.io git index on `cargo fetch` (> 60 s timeout,
+/// measured on 30 December 2026 across 1.49.0, 1.56.0, 1.60.0, 1.64.0, and 1.68.0).
+pub const OLDEST_MINOR: u64 = 70
+pub const OLDEST_TEXT: str = "1.70.0"
+
+/// Default upstream server for official Rust release manifests and component archives.
+pub const DEFAULT_RUST_SERVER: str = "https://static.rust-lang.org"
+
+/// A parsed stable Rust release `1.<minor>.<patch>`.
+/// Only `parse()` creates values of this type, so URLs and toolchain folders are always
+/// built from validated numbers rather than raw client strings.
+@derive(Copy, Eq, Show)
+pub struct Release {
+    priv minor_num: u64
+    priv patch_num: u64
+}
+
+pub fn oldest() -> Release { Release { minor_num: OLDEST_MINOR, patch_num: 0 } }
+
+pub fn Release.minor(r: Release) -> u64 { r.minor_num }
+
+pub fn Release.patch(r: Release) -> u64 { r.patch_num }
+
+pub fn Release.text(r: Release) -> str { "1.${r.minor_num}.${r.patch_num}" }
+
+pub fn Release.folder_name(r: Release) -> str { "rust-1.${r.minor_num}.${r.patch_num}" }
+
+pub fn Release.manifest_name(r: Release) -> str { "channel-rust-1.${r.minor_num}.${r.patch_num}.toml" }
+
+pub fn Release.cmp(a: Release, b: Release) -> std.Ordering {
+    let m = a.minor_num.cmp(b.minor_num)
+    if m != .Equal { m } else { a.patch_num.cmp(b.patch_num) }
+}
+
+pub fn Release.is_at_least(r: Release, min: Release) -> bool {
+    r.cmp(min) != .Less
+}
+
+/// A parsed two-part stable minor channel `1.<minor>` (used by warm builds whose
+/// `rust-toolchain.toml` pins a minor channel like `channel = "1.95"`).
+@derive(Copy, Eq, Show)
+pub struct MinorChannel {
+    priv minor_num: u64
+}
+
+pub fn MinorChannel.minor(c: MinorChannel) -> u64 { c.minor_num }
+
+pub fn MinorChannel.text(c: MinorChannel) -> str { "1.${c.minor_num}" }
+
+pub fn MinorChannel.manifest_name(c: MinorChannel) -> str { "channel-rust-1.${c.minor_num}.toml" }
+
+/// Parses a non-negative ASCII decimal component with no leading zeros (except `"0"` itself)
+/// and at most 9 digits.
+fn parse_part(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 9 { return .None }
+    if s.len() > 1 && s.byte(0) == '0' { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+/// Strictly parses a stable Rust release written `1.<minor>.<patch>`.
+/// Rejects prereleases (`-beta.1`, `-nightly`), build metadata, channels (`stable`, `1.95`),
+/// other major versions, leading zeros, whitespace, and path traversal tokens.
+pub fn parse(raw: str) -> Option<Release> {
+    let parts = raw.split(".")
+    if parts.len() != 3 || parts[0] != "1" { return .None }
+    let .Some(minor_num) = parse_part(parts[1]) else { return .None }
+    let .Some(patch_num) = parse_part(parts[2]) else { return .None }
+    .Some(Release { minor_num, patch_num })
+}
+
+/// Strictly parses a two-part stable minor channel written `1.<minor>`.
+pub fn parse_minor_channel(raw: str) -> Option<MinorChannel> {
+    let parts = raw.split(".")
+    if parts.len() != 2 || parts[0] != "1" { return .None }
+    let .Some(minor_num) = parse_part(parts[1]) else { return .None }
+    .Some(MinorChannel { minor_num })
+}
+
+/// Orders version strings numerically when both parse as `Release`, falling back to dotted numeric
+/// comparison so `1.95.0` sorts before `1.100.0`.
+pub fn version_cmp(a: str, b: str) -> std.Ordering {
+    match (parse(a), parse(b)) {
+        (.Some(ra), .Some(rb)) => ra.cmp(rb)
+        _ => {
+            let pa = a.split(".")
+            let pb = b.split(".")
+            let n = std.num.max(pa.len(), pb.len())
+            for i in 0..n {
+                let sa = pa.get_cloned(i) ?? "0"
+                let sb = pb.get_cloned(i) ?? "0"
+                let na: Option<u64> = try std.num.parse_u64(sa)
+                let nb: Option<u64> = try std.num.parse_u64(sb)
+                let ord = match (na, nb) {
+                    (.Some(x), .Some(y)) => x.cmp(y)
+                    _ => std.text.cmp(sa, sb)
+                }
+                if ord != .Equal { return ord }
+            }
+            .Equal
+        }
+    }
+}
+
+/// Validates and normalizes `KILN_RUST_SERVER`. Empty means `https://static.rust-lang.org`.
+/// Allows `https://...`, or `http://127.0.0.1:<port>...` / `http://localhost:<port>...` on loopback.
+/// Rejects embedded credentials (`@`), queries (`?`), fragments (`#`), whitespace, and other schemes.
+pub fn parse_rust_server(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(DEFAULT_RUST_SERVER.clone()) }
+    if trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("@") { return .None }
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let clean = trimmed[0..end].clone()
+    if !kiln.wire.is_valid_fetch_url(clean, true) { return .None }
+    .Some(clean)
+}

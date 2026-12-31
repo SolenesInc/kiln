@@ -1,0 +1,207 @@
+namespace kiln.worker
+
+fn sample_manifest(version_str: str, url_base: str, avail: bool) -> str {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let avail_s = if avail { "true" } else { "false" }
+    """
+manifest-version = "2"
+date = "2026-04-16"
+
+[pkg.rustc]
+version = "$version_str (deadbeef 2026-04-16)"
+[pkg.rustc.target.x86_64-unknown-linux-gnu]
+available = $avail_s
+xz_url = "$url_base/dist/2026-04-16/rustc-$version_str-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "$h"
+
+[pkg.cargo]
+version = "$version_str (deadbeef 2026-04-16)"
+[pkg.cargo.target.x86_64-unknown-linux-gnu]
+available = true
+xz_url = "$url_base/dist/2026-04-16/cargo-$version_str-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "$h"
+
+[pkg.clippy-preview]
+version = "$version_str (deadbeef 2026-04-16)"
+[pkg.clippy-preview.target.x86_64-unknown-linux-gnu]
+available = true
+xz_url = "$url_base/dist/2026-04-16/clippy-$version_str-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "$h"
+
+[pkg.rust-std]
+version = "$version_str (deadbeef 2026-04-16)"
+[pkg.rust-std.target.x86_64-unknown-linux-gnu]
+available = true
+xz_url = "$url_base/dist/2026-04-16/rust-std-$version_str-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "$h"
+
+[pkg.rust-std.target.aarch64-apple-darwin]
+available = true
+xz_url = "$url_base/dist/2026-04-16/rust-std-$version_str-aarch64-apple-darwin.tar.xz"
+xz_hash = "$h"
+"""
+}
+
+test "parse_manifest_parts checks version match, rewrites mirror URLs, and rejects mismatched or invalid manifests" {
+    let .Some(r95) = kiln.rust_release.parse("1.95.0") else { assert false; return }
+    let good = sample_manifest("1.95.0", "https://static.rust-lang.org", true)
+
+    // Default server keeps upstream URLs.
+    match parse_manifest_parts(good, r95, "https://static.rust-lang.org", false) {
+        .Ok(parts) => {
+            assert parts.len() == 5
+            assert parts[0].url == "https://static.rust-lang.org/dist/2026-04-16/rustc-1.95.0-x86_64-unknown-linux-gnu.tar.xz"
+            assert parts[4].name == "rust-std-aarch64-apple-darwin"
+        }
+        .Err(_) => assert false
+    }
+
+    // Custom mirror (including loopback http) rewrites static.rust-lang.org prefix.
+    match parse_manifest_parts(good, r95, "http://127.0.0.1:18080", true) {
+        .Ok(parts) => {
+            assert parts.len() == 5
+            assert parts[0].url == "http://127.0.0.1:18080/dist/2026-04-16/rustc-1.95.0-x86_64-unknown-linux-gnu.tar.xz"
+        }
+        .Err(_) => assert false
+    }
+
+    // F2: genuine manifest of 1.85.0 served under the name of 1.95.0 MUST be refused.
+    let wrong_ver = sample_manifest("1.85.0", "https://static.rust-lang.org", true)
+    assert parse_manifest_parts(wrong_ver, r95, "https://static.rust-lang.org", false).is_err()
+
+    // Non-rust-lang host inside manifest is refused.
+    let evil_url = sample_manifest("1.95.0", "https://evil.example", true)
+    assert parse_manifest_parts(evil_url, r95, "https://static.rust-lang.org", false).is_err()
+
+    // Unavailable component is refused.
+    let unavail = sample_manifest("1.95.0", "https://static.rust-lang.org", false)
+    assert parse_manifest_parts(unavail, r95, "https://static.rust-lang.org", false).is_err()
+}
+
+fn touch_at(path: str, when: str) needs { std.sys.Process } {
+    let c = std.sys.command("touch")
+    c.args = ["-d", when.clone(), path.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+test "prune_toolchains_in keeps in-use toolchains and removes the least-recently-used unused one" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-tc-prune-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Create three fake toolchains (~64 KB each so du -sk sees >60 KB each, ~200 KB total),
+        // plus a large .tmp-* staging folder (~256 KB) that must neither be counted nor removed.
+        let payload = Vec.filled<u8>(65_536, 'x')
+        for ver in ["1.90.0", "1.95.0", "1.99.1"] {
+            let _ = try std.sys.Fs.make_dir_all("$dir/rust-$ver")
+            let _ = try std.sys.Fs.write("$dir/rust-$ver/blob", payload.clone())
+            let _ = try std.sys.write_text("$dir/rust-$ver.used", "")
+        }
+        let staging_payload = Vec.filled<u8>(262_144, 's')
+        let _ = try std.sys.Fs.make_dir_all("$dir/.tmp-rust-1.98.0-123-456")
+        let _ = try std.sys.Fs.write("$dir/.tmp-rust-1.98.0-123-456/blob", staging_payload)
+
+        // Set explicit distinct mtimes on .used files via `touch -d` so order is deterministic:
+        // 1.90.0 (oldest) < 1.95.0 (middle) < 1.99.1 (newest).
+        touch_at("$dir/rust-1.90.0.used", "2026-01-01 00:00:00 UTC")
+        touch_at("$dir/rust-1.95.0.used", "2026-06-01 00:00:00 UTC")
+        touch_at("$dir/rust-1.99.1.used", "2026-12-01 00:00:00 UTC")
+
+        let tc_state = std.sync.Shared.new_mutex(ToolchainsState.new())
+        defer std.sync.Shared.release_mutex(move tc_state)
+
+        // Pin the oldest toolchain (1.90.0) as in-use by a running build.
+        std.sync.Shared.with_mutex(tc_state, { mut st => st.users.insert("1.90.0", 1) })
+
+        // Limit ~145 KB (holds 2 of the 3 toolchains): 1.90.0 MUST survive (in use), 1.95.0 (oldest unused)
+        // MUST be removed, 1.99.1 MUST survive (proving the 256 KB .tmp-* folder was NOT counted), and .tmp-* stays!
+        let _ = try prune_toolchains_in(dir, 145_000, tc_state)
+        assert std.sys.Fs.exists("$dir/rust-1.90.0") ?? false
+        assert !(std.sys.Fs.exists("$dir/rust-1.95.0") ?? true)
+        assert !(std.sys.Fs.exists("$dir/rust-1.95.0.used") ?? true)
+        assert std.sys.Fs.exists("$dir/rust-1.99.1") ?? false
+        assert std.sys.Fs.exists("$dir/.tmp-rust-1.98.0-123-456/blob") ?? false
+
+        // Now release 1.90.0 and tighten limit to ~80 KB (holds 1): 1.90.0 (now unused and oldest) is removed, 1.99.1 stays!
+        release_toolchain(tc_state, Toolchain { version: "1.90.0", dir: "$dir/rust-1.90.0", managed: true })
+        let _ = try prune_toolchains_in(dir, 80_000, tc_state)
+        assert !(std.sys.Fs.exists("$dir/rust-1.90.0") ?? true)
+        assert std.sys.Fs.exists("$dir/rust-1.99.1") ?? false
+        assert std.sys.Fs.exists("$dir/.tmp-rust-1.98.0-123-456/blob") ?? false
+    }
+}
+
+test "recent_failures expires entries after 5 minutes and available_rusts sorts numerically" {
+    provide { std.sys.Host } {
+        let tc_state = std.sync.Shared.new_mutex(ToolchainsState.new())
+        defer std.sync.Shared.release_mutex(move tc_state)
+
+        record_failure(tc_state, "1.95.0", "HTTP 404", 1_000_000)
+        record_failure(tc_state, "1.99.1", "bad sig", 1_200_000)
+
+        let f1 = recent_failures(tc_state, 1_250_000)
+        assert f1.len() == 2 && f1[0].rust == "1.95.0" && f1[1].rust == "1.99.1"
+
+        // At 1_300_000 (5 minutes after 1_000_000), 1.95.0 expires while 1.99.1 remains.
+        let f2 = recent_failures(tc_state, 1_300_000)
+        assert f2.len() == 1 && f2[0].rust == "1.99.1"
+
+        // available_rusts merges image + downloaded toolchains and sorts numerically (1.95.0 < 1.100.0).
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-avail-rusts-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = Setup {
+            folder: tmp.path()
+            image: "/img"
+            image_id: "ubuntu-24.04-abc"
+            rusts: ["1.100.0"]
+            jobs: 4
+            places: 1
+            least_cores: 0.0
+            results_limit: 0
+            homes_limit: 0
+        }
+        let _ = try std.sys.Fs.make_dir_all("${tmp.path()}/toolchains/ubuntu-24.04-abc/rust-1.95.0")
+        let _ = try std.sys.Fs.make_dir_all("${tmp.path()}/toolchains/ubuntu-24.04-abc/.tmp-rust-1.94.0")
+        let _ = try std.sys.Fs.make_dir_all("${tmp.path()}/toolchains/ubuntu-24.04-abc/rust-1.93.0.gone")
+        let got = available_rusts(s)
+        assert got == ["1.95.0", "1.100.0"]
+    }
+}
+
+test "combine_parallel_ends returns concrete subtask failure ahead of cancelled sibling Stopped" {
+    // Part 0 (rustc) was aborted by cancelled=true when part 2 failed -> must report Broken, NOT Stopped!
+    let mixed: Vec<End> = [End.Stopped, End.Done, End.Broken("fetch failed (curl exit 22)"), End.Stopped, End.Done]
+    assert combine_parallel_ends(mixed, 5, false, "fallback") == End.Broken("fetch failed (curl exit 22)")
+    // When caller stop() fired, Stopped wins.
+    let mixed2: Vec<End> = [End.Stopped, End.Broken("curl aborted")]
+    assert combine_parallel_ends(mixed2, 2, true, "fallback") == End.Stopped
+    // Short outcomes list never silently returns Done.
+    assert combine_parallel_ends([], 5, false, "task ended unexpectedly") == End.Broken("task ended unexpectedly")
+}
+
+test "summarize_curl_err avoids false 404 on ports and truncates multibyte UTF-8 safely" {
+    assert summarize_curl_err("fetch http://127.0.0.1:14040/dist/x failed (curl exit 7): Failed to connect") != "HTTP 404"
+    assert summarize_curl_err("fetch https://static.rust-lang.org/dist/x failed (curl exit 22): curl: (22) The requested URL returned error: 404") == "HTTP 404"
+    // Multibyte UTF-8 character straddling byte 160 must not trap.
+    let wide = "${std.text.repeat("a", 159)}éééé"
+    let trimmed = trim_err(wide)
+    assert trimmed.len() == 159
+}
+
+test "can_provide_rust respects can_download_rust gate for older images" {
+    let s = Setup {
+        folder: "/tmp"
+        image: "/img"
+        image_id: "ubuntu-24.04-old"
+        rusts: ["1.100.0"]
+        jobs: 4
+        places: 1
+        least_cores: 0.0
+        results_limit: 0
+        homes_limit: 0
+        can_download_rust: false
+    }
+    assert can_provide_rust(s, "1.100.0").is_ok()
+    assert can_provide_rust(s, "1.95.0") == .Err("worker does not have Rust 1.95.0")
+}

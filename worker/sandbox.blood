@@ -8,6 +8,8 @@ pub struct Mount { pub outside: str, pub inside: str }
 pub struct Places {
     pub image: str
     pub rust: str
+    /// Host path to the selected Rust toolchain folder, or "" to use `${image}/opt/rust-${rust}`.
+    pub rust_dir: str = ""
     /// The project's files, and the folder that shows them inside.
     pub source: str
     pub root: str
@@ -32,8 +34,15 @@ fn sandbox(p: Places, priority: SandboxPriority) -> Vec<str> {
     }
     let head = ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv"]
     for h in head { a.push(h.clone()) }
+    let rust_outside = if p.rust_dir.is_empty() { "${p.image}/opt/rust-${p.rust}" } else { p.rust_dir.clone() }
     let rest = [
-        "--ro-bind", "${p.image}/usr", "/usr", "--ro-bind", "${p.image}/etc", "/etc", "--ro-bind", "${p.image}/opt", "/opt"
+        "--ro-bind", "${p.image}/usr", "/usr"
+        "--ro-bind", "${p.image}/etc", "/etc"
+        "--tmpfs", "/opt"
+        "--ro-bind", "${p.image}/opt/kiln", "/opt/kiln"
+        "--ro-bind", "${p.image}/opt/zig", "/opt/zig"
+        "--ro-bind", rust_outside, "/opt/rust-${p.rust}"
+        "--remount-ro", "/opt"
         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin"
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"
         "--ro-bind", p.source.clone(), p.root.clone()

@@ -15,8 +15,34 @@ const MAX_SYMLINK_HOPS: u64 = 40
 /// `run_cmd_until`'s 200 ms `stop()` cadence so preempted builds wake promptly.
 const FETCH_WAIT_MS: i64 = 100
 
+/// Stall detection thresholds for `curl_download`: replaces a fixed wall-clock `--max-time 120`
+/// cap (which cut off slow links on 80 MB `rustc` tarballs; measured on 30 December 2026, 24-core
+/// x86-64 Linux: a full Rust release is 153–163 MB, downloading in 1.5–2.9 s on a fast link and
+/// ~65 s at 20 Mbit/s). Matches `update/source.blood`: any moving transfer finishes while stalled
+/// transfers abort after 30 s below 1 KiB/s.
+const FETCH_CONNECT_TIMEOUT_SECS: str = "15"
+const FETCH_SPEED_LIMIT_BPS: str = "1024"
+const FETCH_SPEED_TIME_SECS: str = "30"
+
 @derive(Copy, Eq, Show)
-enum ArchiveKind { Plain, Tar, TarGz, TarXz }
+pub enum ArchiveKind { Plain, Tar, TarGz, TarXz }
+
+/// Acquires an exclusive in-worker download slot for `key` in `locks`, polling `stop()` while
+/// waiting. Returns `true` when acquired, or `false` when `stop()` triggered first.
+pub fn acquire_fetch_lock(locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, key: str, stop: () -> bool from { stop }) -> bool needs { std.sys.Clock } {
+    loop {
+        if stop() { return false }
+        let acquired = std.sync.Shared.with_mutex(locks, { mut fl =>
+            if fl.active.contains(key) { false } else { let _ = fl.active.insert(key.clone()); true }
+        })
+        if acquired { return true }
+        std.sys.Clock.sleep(std.time.millis(FETCH_WAIT_MS))
+    }
+}
+
+pub fn release_fetch_lock(locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, key: str) {
+    std.sync.Shared.with_mutex(locks, { mut fl => let _ = fl.active.remove(key) })
+}
 
 fn url_path_only(url: str) -> str {
     let end = url.len()
@@ -35,7 +61,7 @@ fn archive_kind_of(url: str) -> ArchiveKind {
 
 /// Ensures owner read/write/execute permissions on `dir` so read-only (`0555`/`0000`) directories
 /// extracted from tarballs can always be inspected and cleaned up without leaking `.tmp-*` trees.
-fn make_owner_accessible(dir: str) needs { std.sys.Process } {
+pub fn make_owner_accessible(dir: str) needs { std.sys.Process } {
     let c = std.sys.command("chmod")
     c.args = ["-R", "u+rwX", "--", dir.clone()]
     c.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
@@ -218,7 +244,7 @@ fn verify_unpacked_tree(unpack_real: str, rel_parts: Vec<str>) needs { std.sys.F
     }
 }
 
-fn decompress_to_tar(kind: ArchiveKind, src: str, dst: str, log: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+pub fn decompress_to_tar(kind: ArchiveKind, src: str, dst: str, log: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let prog = match kind { .TarGz => "gzip", .TarXz => "xz", _ => return .Done }
     let c = std.sys.command(prog)
     c.args = ["-dc", "--", src.clone()]
@@ -255,19 +281,22 @@ fn extract_tar_file(tar_path: str, dest_dir: str, strip_components: u64, log: st
     .Done
 }
 
-fn curl_download(url: str, allow_http: bool, out_path: str, log_path: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+pub fn curl_download(url: str, allow_http: bool, out_path: str, log_path: str, stop: () -> bool from { stop }) -> End needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let proto = if allow_http && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
         "=http,https"
     } else {
         "=https"
     }
     let c = std.sys.command("curl")
-    // `--retry 3 --max-time 120`: specified for prebuilt archive fetches (13-22 MB GitHub release assets
-    // download in 1-5 s on healthy links; 120 s bounds hung transfers across retries). `-g` disables URL globbing.
+    // Stall detection (`--connect-timeout 15 --speed-limit 1024 --speed-time 30`) lets slow healthy
+    // links finish large archives (e.g. 80 MB `rustc` tarballs) while aborting hung transfers cleanly.
+    // `-g` disables URL globbing.
     c.args = [
         "-fsSLg"
         "--retry", "3"
-        "--max-time", "120"
+        "--connect-timeout", FETCH_CONNECT_TIMEOUT_SECS.clone()
+        "--speed-limit", FETCH_SPEED_LIMIT_BPS.clone()
+        "--speed-time", FETCH_SPEED_TIME_SECS.clone()
         "--proto", proto.clone()
         "--proto-redir", proto
         "--output", out_path.clone()
@@ -315,15 +344,8 @@ pub fn ensure_fetch_entry(
     std.sys.Fs.make_dir_all(fetches_dir)?
 
     // Serialize concurrent fetches of the same cache key inside this worker while still honoring stop().
-    loop {
-        if stop() { return (.Stopped, "") }
-        let acquired = std.sync.Shared.with_mutex(locks, { mut fl =>
-            if fl.active.contains(key) { false } else { let _ = fl.active.insert(key.clone()); true }
-        })
-        if acquired { break }
-        std.sys.Clock.sleep(std.time.millis(FETCH_WAIT_MS))
-    }
-    defer { std.sync.Shared.with_mutex(locks, { mut fl => let _ = fl.active.remove(key) }) }
+    if !acquire_fetch_lock(locks, key, stop) { return (.Stopped, "") }
+    defer release_fetch_lock(locks, key)
 
     // Re-check after acquiring slot in case another build just committed it.
     if has_cached_fetch(cache_path, kind) { return (.Done, cache_path) }

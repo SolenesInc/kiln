@@ -2,13 +2,17 @@
 # Assemble, verify, and aggregate native kiln release archives from pinned inputs.
 #
 # Subcommands:
-#   validate-tag   --tag vX.Y.Z [--package package.blood]
-#   package        --os <linux|macos> --arch <x86_64|arm64> --out <dir>
-#                  [--tag vX.Y.Z] [--source <dir>] [--blood <bin>] [--cc <clang>] [--skip-tests]
-#   verify-archive --archive <tar.gz> --os <linux|macos> --arch <x86_64|arm64> --version <X.Y.Z>
-#                  [--checksum-file <file>] [--repo-root <dir>] [--expected-image-id <id>] [--execute]
-#   aggregate      --dir <artifacts-dir> --version <X.Y.Z> --out <dir>
-#                  [--repo-root <dir>] [--expected-image-id <id>]
+#   validate-tag     --tag vX.Y.Z [--package package.blood]
+#   package          --os <linux|macos> --arch <x86_64|arm64> --out <dir>
+#                    [--tag vX.Y.Z] [--source <dir>] [--blood <bin>] [--cc <clang>] [--skip-tests]
+#                    [--sign-identity <Developer ID>] [--sign-keychain <keychain>]
+#   verify-archive   --archive <tar.gz> --os <linux|macos> --arch <x86_64|arm64> --version <X.Y.Z>
+#                    [--checksum-file <file>] [--repo-root <dir>] [--expected-image-id <id>]
+#                    [--execute] [--require-developer-id]
+#   notarize-archive --archive <tar.gz> --notary-key <p8> --notary-key-id <id> --notary-issuer <uuid>
+#                    [--checksum-file <file>] [--info-file <file>]
+#   aggregate        --dir <artifacts-dir> --version <X.Y.Z> --out <dir>
+#                    [--repo-root <dir>] [--expected-image-id <id>]
 set -euo pipefail
 export LC_ALL=C
 export COPYFILE_DISABLE=1
@@ -164,7 +168,9 @@ image/bin/mac-ar 0755
 image/bin/mac-cc 0755
 image/bin/mac-cxx 0755
 image/bin/mac-link 0755
+image/bin/rust-key.gpg 0644
 image/bin/rust-objcopy-wrapper 0755
+image/bin/rust-toolchain 0755
 image/build.sh 0755
 image/ubuntu-24.04.lock 0644
 EOF
@@ -275,8 +281,92 @@ print(actual_sha)
 PY
 }
 
+verify_macos_codesign() {
+  local bin="$1" require_dev_id="${2:-0}"
+  need_cmd codesign
+  need_cmd python3
+
+  codesign --verify --strict --verbose=2 "$bin"
+  local sig_out
+  sig_out="$(codesign -dvv "$bin" 2>&1)"
+  printf 'Codesign info:\n'
+  printf '%s\n' "$sig_out" | grep -E '^(Identifier|Format|Authority|Timestamp|Signed Time|TeamIdentifier|Runtime Version|CDHash)=|^(CodeDirectory|Signature)([ =]|$)' || true
+
+  python3 - "$sig_out" "$require_dev_id" <<'PY'
+import re, sys
+
+sig_out, req = sys.argv[1], sys.argv[2] == "1"
+
+signature = ""
+team = ""
+timestamp = ""
+signed_time = ""
+authorities = []
+cd_flags = []
+
+for line in sig_out.splitlines():
+    if line.startswith("Signature="):
+        signature = line.split("=", 1)[1].strip()
+    elif line.startswith("TeamIdentifier="):
+        team = line.split("=", 1)[1].strip()
+    elif line.startswith("Timestamp="):
+        timestamp = line.split("=", 1)[1].strip()
+    elif line.startswith("Signed Time="):
+        signed_time = line.split("=", 1)[1].strip()
+    elif line.startswith("Authority="):
+        authorities.append(line.split("=", 1)[1].strip())
+    elif line.startswith("CodeDirectory "):
+        m = re.search(r"flags=0x[0-9a-fA-F]+\(([^)]*)\)", line)
+        if m:
+            cd_flags = [f.strip() for f in m.group(1).split(",") if f.strip()]
+
+leaf_auth = authorities[0] if authorities else ""
+dev_id_auth = leaf_auth if leaf_auth.startswith("Developer ID Application: ") else ""
+has_apple_chain = (
+    "Developer ID Certification Authority" in authorities
+    and "Apple Root CA" in authorities
+)
+is_adhoc = signature == "adhoc" or "adhoc" in cd_flags
+has_runtime = "runtime" in cd_flags
+has_timestamp = bool(timestamp) and timestamp.lower() != "none"
+
+if req:
+    errors = []
+    if is_adhoc:
+        errors.append("binary is ad-hoc signed; Developer ID Application signature is required")
+    if not dev_id_auth:
+        got = leaf_auth or signature or "none"
+        errors.append(f"leaf authority is not 'Developer ID Application:' (got: {got})")
+    elif not has_apple_chain:
+        errors.append(f"missing Apple Developer ID certificate chain (authorities={authorities})")
+    if team in ("", "not set"):
+        errors.append("missing TeamIdentifier")
+    if not has_runtime:
+        errors.append(f"missing hardened runtime flag in CodeDirectory (flags={','.join(cd_flags) or 'none'})")
+    if not has_timestamp:
+        if signed_time:
+            errors.append(f"missing secure Timestamp (found only Signed Time={signed_time}; sign with --timestamp)")
+        else:
+            errors.append("missing secure Timestamp (sign with --timestamp)")
+    if errors:
+        sys.exit("release.sh: macOS Developer ID signature check failed: " + "; ".join(errors))
+    print(f"Signing mode: Developer ID ({dev_id_auth}, team={team}, flags={','.join(cd_flags)}, timestamp={timestamp})")
+else:
+    if dev_id_auth and has_apple_chain and not is_adhoc and team not in ("", "not set") and has_runtime and has_timestamp:
+        print(f"Signing mode: Developer ID ({dev_id_auth}, team={team}, flags={','.join(cd_flags)}, timestamp={timestamp})")
+    elif is_adhoc:
+        print("Signing mode: ad-hoc (not signed with Developer ID; not notarized)")
+    else:
+        auth = leaf_auth or signature or "unknown"
+        print(
+            f"Signing mode: non-release ({auth}, team={team or 'none'}, "
+            f"flags={','.join(cd_flags) or 'none'}, timestamp={timestamp or 'none'})"
+        )
+PY
+}
+
 inspect_binary_floor() {
-  local bin="$1" os="$2" arch="$3"
+  local bin="$1" os="$2" arch="$3" require_dev_id="${4:-0}"
   printf '== Binary inspection (%s/%s) ==\n' "$os" "$arch"
   file "$bin"
   if [ "$os" = "linux" ]; then
@@ -364,14 +454,12 @@ inspect_binary_floor() {
       show && /ntools/ { show=0 }
     '
 
-    codesign --verify --verbose=2 "$bin"
-    printf 'Codesign info:\n'
-    codesign -dvv "$bin" 2>&1 | grep -E '^(Format|CodeDirectory|Signature|CDHash|Flags)=' || true
+    verify_macos_codesign "$bin" "$require_dev_id"
   fi
 }
 
 cmd_verify_archive() {
-  local archive="" os="" arch="" version="" checksum_file="" repo_root="" expected_image_id="" execute=0
+  local archive="" os="" arch="" version="" checksum_file="" repo_root="" expected_image_id="" execute=0 require_dev_id=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --archive) archive="${2:-}"; shift 2 ;;
@@ -382,6 +470,7 @@ cmd_verify_archive() {
       --repo-root) repo_root="${2:-}"; shift 2 ;;
       --expected-image-id) expected_image_id="${2:-}"; shift 2 ;;
       --execute) execute=1; shift ;;
+      --require-developer-id) require_dev_id=1; shift ;;
       *) die "verify-archive: unknown argument '$1'" ;;
     esac
   done
@@ -389,6 +478,10 @@ cmd_verify_archive() {
   [ -n "$os" ] && [ -n "$arch" ] || die "verify-archive: --os and --arch are required"
   validate_target "$os" "$arch"
   is_stable_version "$version" || die "verify-archive: invalid version '$version'"
+  if [ "$require_dev_id" = 1 ]; then
+    [ "$os" = "macos" ] || die "verify-archive: --require-developer-id is only valid for --os macos"
+    [ "$execute" = 1 ] || die "verify-archive: --require-developer-id requires --execute on macOS"
+  fi
 
   local actual_sha
   actual_sha="$(inspect_tar_and_checksum "$archive" "$os" "$arch" "$version" "$checksum_file")"
@@ -438,7 +531,7 @@ cmd_verify_archive() {
     read -r host_os host_arch <<< "$(detect_host_target)"
     [ "$host_os" = "$os" ] && [ "$host_arch" = "$arch" ] || die "--execute target $os/$arch does not match native host $host_os/$host_arch"
 
-    inspect_binary_floor "$work/extract/bin/kiln" "$os" "$arch"
+    inspect_binary_floor "$work/extract/bin/kiln" "$os" "$arch" "$require_dev_id"
 
     # Offline --version check in a clean nonexistent KILN_HOME.
     local clean_home="$work/clean-home"
@@ -492,6 +585,7 @@ STUB
 
 cmd_package() {
   local os="" arch="" out="" tag="" source_dir="" blood_bin="blood" cc_bin="" skip_tests=0
+  local sign_identity="" sign_identity_set=0 sign_keychain="" sign_keychain_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --os) os="${2:-}"; shift 2 ;;
@@ -502,11 +596,28 @@ cmd_package() {
       --blood) blood_bin="${2:-}"; shift 2 ;;
       --cc) cc_bin="${2:-}"; shift 2 ;;
       --skip-tests) skip_tests=1; shift ;;
+      --sign-identity) sign_identity="${2:-}"; sign_identity_set=1; shift 2 ;;
+      --sign-keychain) sign_keychain="${2:-}"; sign_keychain_set=1; shift 2 ;;
       *) die "package: unknown argument '$1'" ;;
     esac
   done
   [ -n "$os" ] && [ -n "$arch" ] && [ -n "$out" ] || die "package: --os, --arch, and --out are required"
   validate_target "$os" "$arch"
+
+  if [ "$sign_identity_set" = 1 ]; then
+    [ "$os" = "macos" ] || die "package: --sign-identity is only valid for --os macos"
+    [ -n "$sign_identity" ] || die "package: --sign-identity cannot be empty (refusing ad hoc fallback)"
+    [ "$sign_identity" != "-" ] || die "package: refusing ad hoc --sign-identity '-'; omit --sign-identity for ad hoc local packaging"
+    case "$sign_identity" in
+      "Developer ID Application: "*) ;;
+      *) die "package: --sign-identity must name a 'Developer ID Application:' identity (got '$sign_identity')" ;;
+    esac
+  fi
+  if [ "$sign_keychain_set" = 1 ]; then
+    [ "$os" = "macos" ] || die "package: --sign-keychain is only valid for --os macos"
+    [ "$sign_identity_set" = 1 ] || die "package: --sign-keychain requires --sign-identity"
+    [ -n "$sign_keychain" ] && [ -f "$sign_keychain" ] || die "package: missing signing keychain file: '$sign_keychain'"
+  fi
 
   local host_os host_arch
   read -r host_os host_arch <<< "$(detect_host_target)"
@@ -636,8 +747,18 @@ EOF
   chmod 0755 "$work/kiln"
   if [ "$os" = "macos" ]; then
     strip -x "$work/kiln"
-    codesign --force --sign - --timestamp=none "$work/kiln"
-    codesign --verify --verbose=2 "$work/kiln"
+    if [ "$sign_identity_set" = 1 ]; then
+      local sign_cmd=(codesign --force --sign "$sign_identity" --options runtime --timestamp)
+      if [ -n "$sign_keychain" ]; then
+        sign_cmd+=(--keychain "$sign_keychain")
+      fi
+      "${sign_cmd[@]}" "$work/kiln"
+      verify_macos_codesign "$work/kiln" 1
+    else
+      codesign --force --sign - --timestamp=none "$work/kiln"
+      verify_macos_codesign "$work/kiln" 0
+      printf 'release.sh: signed macOS binary ad hoc (not signed with Developer ID; not notarized)\n' >&2
+    fi
   else
     strip -x "$work/kiln"
   fi
@@ -664,10 +785,12 @@ EOF
     chmod 0755 "$work/stage/image/build.sh"
     cp "$source_dir/image/ubuntu-24.04.lock" "$work/stage/image/ubuntu-24.04.lock"
     chmod 0644 "$work/stage/image/ubuntu-24.04.lock"
-    for f in mac-ar mac-cc mac-cxx mac-link rust-objcopy-wrapper; do
+    for f in mac-ar mac-cc mac-cxx mac-link rust-objcopy-wrapper rust-toolchain; do
       cp "$source_dir/image/bin/$f" "$work/stage/image/bin/$f"
       chmod 0755 "$work/stage/image/bin/$f"
     done
+    cp "$source_dir/image/bin/rust-key.gpg" "$work/stage/image/bin/rust-key.gpg"
+    chmod 0644 "$work/stage/image/bin/rust-key.gpg"
   fi
 
   local members=()
@@ -709,6 +832,13 @@ EOF
     if [ -n "$expected_img_id" ]; then
       printf 'image_id: %s\n' "$expected_img_id"
     fi
+    if [ "$os" = "macos" ]; then
+      if [ "$sign_identity_set" = 1 ]; then
+        printf 'signing: developer-id (%s)\n' "$sign_identity"
+      else
+        printf 'signing: ad-hoc (not signed with Developer ID; not notarized)\n'
+      fi
+    fi
   } > "$info_file"
 
   cat "$info_file"
@@ -725,8 +855,110 @@ EOF
   if [ -n "$expected_img_id" ]; then
     verify_args+=(--expected-image-id "$expected_img_id")
   fi
+  if [ "$sign_identity_set" = 1 ]; then
+    verify_args+=(--require-developer-id)
+  fi
   cmd_verify_archive "${verify_args[@]}" > "$work/verify.out"
   cat "$work/verify.out" | tee -a "$info_file"
+}
+
+cmd_notarize_archive() {
+  local archive="" checksum_file="" notary_key="" notary_key_id="" notary_issuer="" info_file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --archive) archive="${2:-}"; shift 2 ;;
+      --checksum-file) checksum_file="${2:-}"; shift 2 ;;
+      --notary-key) notary_key="${2:-}"; shift 2 ;;
+      --notary-key-id) notary_key_id="${2:-}"; shift 2 ;;
+      --notary-issuer) notary_issuer="${2:-}"; shift 2 ;;
+      --info-file) info_file="${2:-}"; shift 2 ;;
+      *) die "notarize-archive: unknown argument '$1'" ;;
+    esac
+  done
+  [ -n "$archive" ] || die "notarize-archive: --archive is required"
+  [ -f "$archive" ] && [ ! -L "$archive" ] || die "notarize-archive: missing regular archive file: $archive"
+  [ -n "$notary_key" ] || die "notarize-archive: --notary-key is required"
+  [ -f "$notary_key" ] && [ -s "$notary_key" ] || die "notarize-archive: missing or empty notary key file: $notary_key"
+  [ -n "$notary_key_id" ] || die "notarize-archive: --notary-key-id is required"
+  [ -n "$notary_issuer" ] || die "notarize-archive: --notary-issuer is required"
+
+  need_cmd tar
+  need_cmd codesign
+  need_cmd ditto
+  need_cmd xcrun
+  need_cmd python3
+
+  if [ -n "$checksum_file" ]; then
+    [ -f "$checksum_file" ] && [ ! -L "$checksum_file" ] || die "notarize-archive: missing checksum file: $checksum_file"
+    local actual_sha expected_sha basename_archive
+    actual_sha="$(sha256_of "$archive")"
+    basename_archive="$(basename "$archive")"
+    expected_sha="$(awk -v name="$basename_archive" '$2 == name { print tolower($1); c++ } END { if (c != 1) exit 2 }' "$checksum_file")" \
+      || die "notarize-archive: expected exactly 1 checksum entry for $basename_archive in $checksum_file"
+    [ "$actual_sha" = "$expected_sha" ] || die "notarize-archive: checksum mismatch for $basename_archive: expected $expected_sha, got $actual_sha"
+  fi
+
+  local work
+  mktemp_dir work kiln-notarize
+
+  mkdir -p "$work/extract" "$work/zip-stage"
+  tar -xzf "$archive" -C "$work/extract" bin/kiln
+  local bin="$work/extract/bin/kiln"
+  [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] || die "notarize-archive: archive missing executable regular file bin/kiln"
+
+  # Refuse to submit an ad-hoc, untimestamped, or non-hardened binary to Apple.
+  verify_macos_codesign "$bin" 1
+
+  cp "$bin" "$work/zip-stage/kiln"
+  chmod 0755 "$work/zip-stage/kiln"
+  local zip_path="$work/kiln-notarize.zip"
+  ditto -c -k --norsrc "$work/zip-stage" "$zip_path"
+
+  # 15m tripwire: single CLI binary notarization takes 1-3m normally, well under the 30m job limit.
+  local submit_out="" submit_rc=0
+  submit_out="$(xcrun notarytool submit "$zip_path" \
+    --key "$notary_key" \
+    --key-id "$notary_key_id" \
+    --issuer "$notary_issuer" \
+    --wait \
+    --timeout 15m \
+    --output-format json)" || submit_rc=$?
+
+  local parsed="" status="" sub_id=""
+  if [ -n "$submit_out" ]; then
+    parsed="$(python3 - "$submit_out" <<'PY' 2>/dev/null || true
+import json, sys
+data = json.loads(sys.argv[1])
+if isinstance(data, dict):
+    print(str(data.get("status", "")).strip())
+    print(str(data.get("id", "")).strip())
+PY
+    )"
+    status="$(printf '%s\n' "$parsed" | sed -n '1p')"
+    sub_id="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  fi
+
+  if [ "$submit_rc" -ne 0 ] || [ "$status" != "Accepted" ] || [ -z "$sub_id" ]; then
+    if [ -n "$submit_out" ]; then
+      printf 'notarytool output: %s\n' "$submit_out" >&2
+    fi
+    if [ -n "$sub_id" ]; then
+      xcrun notarytool log "$sub_id" \
+        --key "$notary_key" \
+        --key-id "$notary_key_id" \
+        --issuer "$notary_issuer" >&2 || true
+    fi
+    if [ "$submit_rc" -ne 0 ]; then
+      die "notarize-archive: xcrun notarytool submit failed (exit=$submit_rc, status=${status:-unknown}, submission=${sub_id:-unknown})"
+    fi
+    die "notarize-archive: Apple notarization failed (status=${status:-unknown}, submission=${sub_id:-unknown})"
+  fi
+
+  local notary_line="notarization: Accepted (submission $sub_id)"
+  printf '%s\n' "$notary_line"
+  if [ -n "$info_file" ]; then
+    printf '%s\n' "$notary_line" >> "$info_file"
+  fi
 }
 
 cmd_aggregate() {
@@ -783,9 +1015,10 @@ cmd_aggregate() {
 
   mkdir -p "$out"
   out="$(CDPATH= cd -- "$out" && pwd)"
-  rm -f "$out/$linux_asset" "$out/$macos_asset" "$out/SHA256SUMS"
+  rm -f "$out/$linux_asset" "$out/$macos_asset" "$out/SHA256SUMS" "$out/install.sh"
   cp "${linux_files[0]}" "$out/$linux_asset"
   cp "${macos_files[0]}" "$out/$macos_asset"
+  cp "$(dirname -- "$0")/../install.sh" "$out/install.sh"
 
   local sha_linux sha_macos
   sha_linux="$(sha256_of "$out/$linux_asset")"
@@ -806,16 +1039,17 @@ cmd_aggregate() {
       shasum -a 256 -c SHA256SUMS
     fi
   )
-  printf 'aggregate ok: v%s -> %s (2 archives + SHA256SUMS)\n' "$version" "$out"
+  printf 'aggregate ok: v%s -> %s (2 archives + SHA256SUMS + install.sh)\n' "$version" "$out"
 }
 
 subcmd="${1:-}"
-[ -n "$subcmd" ] || die "usage: scripts/release.sh <validate-tag|package|verify-archive|aggregate> [options]"
+[ -n "$subcmd" ] || die "usage: scripts/release.sh <validate-tag|package|verify-archive|notarize-archive|aggregate> [options]"
 shift
 case "$subcmd" in
   validate-tag) cmd_validate_tag "$@" ;;
   package) cmd_package "$@" ;;
   verify-archive) cmd_verify_archive "$@" ;;
+  notarize-archive) cmd_notarize_archive "$@" ;;
   aggregate) cmd_aggregate "$@" ;;
-  *) die "unknown subcommand '$subcmd' (expected validate-tag, package, verify-archive, or aggregate)" ;;
+  *) die "unknown subcommand '$subcmd' (expected validate-tag, package, verify-archive, notarize-archive, or aggregate)" ;;
 esac

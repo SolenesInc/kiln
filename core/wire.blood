@@ -237,12 +237,23 @@ pub struct RefSeen {
     pub error: str = ""
 }
 
+/// A stable Rust release that a worker could not provide recently, and why.
+@derive(std.Json, Eq, Show)
+pub struct RustFailed {
+    pub rust: str
+    pub why: str
+}
+
 /// A worker's report, every few seconds and after each build.
 @derive(std.Json, Eq, Show)
 pub struct Beat {
     pub url: str
     pub image: str
     pub rusts: Vec<str>
+    /// The oldest stable release that it downloads when a build asks for it, or "" when it downloads none.
+    pub rust_from: str = ""
+    /// Releases that it could not provide in the last 5 minutes, and why.
+    pub rust_failed: Vec<RustFailed> = []
     pub targets: Vec<str>
     pub cores: u64
     /// How many builds it does at once.
@@ -348,6 +359,8 @@ pub struct Progress {
     pub messages_next: u64 = 0
     pub code: u8 = 0
     pub why: str = ""
+    /// What the worker does before cargo starts, for the client to print once (e.g. downloading a Rust release).
+    pub doing: str = ""
 }
 
 // What `kiln status` shows.
@@ -742,6 +755,23 @@ pub fn rewrite_sandbox_paths(text: str, root: str, target_dir: str) -> str {
         i += 1
     }
     out.to_str() ?? text.clone()
+}
+
+/// Strips ANSI CSI escape sequences (`\x1b[...<alpha>`).
+pub fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 27 && i + 1 < text.len() && text.byte(i + 1) == '[' {
+            i += 2
+            while i < text.len() && !std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
+            i += 1
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
 }
 
 /// Rewrites a program's sandbox metadata paths back to the asking client's worktree.

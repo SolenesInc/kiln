@@ -17,7 +17,7 @@ free_port() { "$python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1
 server_port="$(free_port)"; worker_port="$(free_port)"; den_port="$(free_port)"
 export KILN_SERVER="http://127.0.0.1:$server_port"
 admin="$(head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1)"
-image_id="$(cd "$here/image" && sha256sum build.sh ubuntu-24.04.lock bin/* | sha256sum | cut -c1-16)"
+image_id="$(cd "$here/image" && LC_ALL=C && sha256sum build.sh ubuntu-24.04.lock bin/* | sha256sum | cut -c1-16)"
 if [ -d "$images/ubuntu-24.04-$image_id" ]; then image="$images/ubuntu-24.04-$image_id"; else image="$(echo "$images"/ubuntu-*)"; fi
 rust="$(echo "$image"/opt/rust-*)"
 
@@ -46,11 +46,11 @@ comes_up() {
   reported "$1" "$2"
 }
 # The worker "box" has one place and never gives way to other work on this machine, unless a test says so.
-start_worker() { set -- "$(reports "$T/worker.log")" "${1:-0}"; SECRET_TOKEN=x KILN_ALLOW_HTTP_FETCH="${KILN_ALLOW_HTTP_FETCH:-}" KILN_HOME="$T/worker" "$kiln" worker join "$KILN_SERVER" --name box --listen "127.0.0.1:$worker_port" --jobs 4 --places 1 --least-cores "$2" 2>>"$T/worker.log" & worker=$!; pids+=("$worker"); until_true comes_up "$T/worker.log" "$1"; }
+start_worker() { set -- "$(reports "$T/worker.log")" "${1:-0}"; SECRET_TOKEN=x KILN_ALLOW_HTTP_FETCH="${KILN_ALLOW_HTTP_FETCH:-}" KILN_RUST_SERVER="${KILN_RUST_SERVER:-}" KILN_HOME="$T/worker" "$kiln" worker join "$KILN_SERVER" --name box --listen "127.0.0.1:$worker_port" --jobs 4 --places 1 --least-cores "$2" 2>>"$T/worker.log" & worker=$!; pids+=("$worker"); until_true comes_up "$T/worker.log" "$1"; }
 worker_answers() { COLUMNS= KILN_ADMIN_TOKEN="$admin" "$kiln" status | grep -qE "^${1:-box}[[:space:]]+[0-9]+ of [0-9]+"; }
 takes_builds() { local out; out="$(COLUMNS= KILN_ADMIN_TOKEN="$admin" "$kiln" status)"; printf '%s\n' "$out" | grep -qE "^box[[:space:]]+[0-9]+ of [0-9]+" && ! printf '%s\n' "$out" | grep -qE "^box[[:space:]].*(Busy|Low |Starting|Offline|Full)"; }
 # A second one, with two places.
-start_den() { set -- "$(reports "$T/den.log")"; KILN_HOME="$T/den" "$kiln" worker join "$KILN_SERVER" --name den --listen "127.0.0.1:$den_port" --jobs 3 --places 2 --least-cores 0 2>>"$T/den.log" & den=$!; pids+=("$den"); until_true comes_up "$T/den.log" "$1"; }
+start_den() { set -- "$(reports "$T/den.log")"; KILN_RUST_SERVER="${KILN_RUST_SERVER:-}" KILN_HOME="$T/den" "$kiln" worker join "$KILN_SERVER" --name den --listen "127.0.0.1:$den_port" --jobs 3 --places 2 --least-cores 0 2>>"$T/den.log" & den=$!; pids+=("$den"); until_true comes_up "$T/den.log" "$1"; }
 approve() { KILN_ADMIN_TOKEN="$admin" "$kiln" approve "$(KILN_HOME="$1" "$kiln" join client --name "$2" | sed -n 's/.*kiln approve //p' | tail -n 1)" >/dev/null; }
 warm_block() { KILN_ADMIN_TOKEN="$admin" "$kiln" warm list | awk -v id="#$1" '$1==id{p=1} p&&NF==0{exit} p{print}'; }
 # A command as a person types it, with everything it prints in $T/out.
@@ -145,7 +145,7 @@ mkdir -p "$T/mac-bin"
 cat >"$T/mac-bin/cargo" <<E
 #!/bin/sh
 if [ "\$1" = "-vV" ]; then "$rust/bin/cargo" -vV | sed 's/^host: .*/host: aarch64-apple-darwin/'; exit 0; fi
-exec "$rust/bin/cargo" "\$@"
+exec env PATH="$plain_path" "$rust/bin/cargo" "\$@"
 E
 chmod +x "$T/mac-bin/cargo"
 cat >"$T/mac-bin/cc" <<E
@@ -508,6 +508,124 @@ E
 rm -rf "$T/cc-args"
 ok "rust-objcopy runs under cleared env, strips real debug info, and translates Mac link-kit strip modes"
 
+# Mac project depending on tikv-jemalloc-sys compiles through a worker (needs <sys/syscall.h> stub in /opt/kiln/mac-include).
+JEM_P="$T/mac-jemalloc"
+mkdir -p "$JEM_P/src" "$T/cc-args"
+(
+  cd "$JEM_P"; git init -q .
+  printf '/target/\n' >.gitignore
+  printf 'image = "ubuntu-24.04"\n' >kiln.toml
+  cat >Cargo.toml <<'E'
+[package]
+name = "macjem"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tikv-jemalloc-sys = "0.6"
+E
+  cat >src/main.rs <<'E'
+fn main() {
+    unsafe {
+        let p = tikv_jemalloc_sys::malloc(64);
+        assert!(!p.is_null());
+        tikv_jemalloc_sys::free(p);
+    }
+}
+E
+  cargo_mac build --bin macjem
+)
+has "Building on box"; lacks "Building locally."
+"$python" - "$T/cc-args/macjem.json" <<'E'
+import json, struct, sys
+argv = json.load(open(sys.argv[1]))
+rlibs = [a for a in argv if "tikv_jemalloc_sys" in a and a.endswith(".rlib")]
+assert len(rlibs) == 1, f"expected tikv_jemalloc_sys rlib in cc argv, got {rlibs}"
+data = open(rlibs[0], "rb").read()
+pos = 8; defined = set()
+while pos + 60 <= len(data):
+    hdr = data[pos:pos+60]
+    name = hdr[0:16].decode("latin1").strip()
+    size = int(hdr[48:58].decode("latin1").strip())
+    body = data[pos+60:pos+60+size]
+    pos += 60 + size + (size & 1)
+    if name.startswith("#1/"):
+        body = body[int(name[3:]):]
+    if len(body) >= 32 and struct.unpack_from("<I", body, 0)[0] == 0xFEEDFACF:
+        ncmds = struct.unpack_from("<I", body, 16)[0]
+        off = 32
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<II", body, off)
+            if cmd == 0x2:
+                symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", body, off + 8)
+                strtab = body[stroff:stroff+strsize]
+                for s in range(nsyms):
+                    n_strx, n_type = struct.unpack_from("<IB", body, symoff + s * 16)
+                    if n_type & 0xE0: continue
+                    if (n_type & 0x0E) != 0:
+                        defined.add(strtab[n_strx:strtab.find(b"\x00", n_strx)].decode("latin1"))
+            off += cmdsize
+assert "__rjem_malloc" in defined, f"expected __rjem_malloc in tikv_jemalloc_sys rlib, saw {sorted(s for s in defined if 'malloc' in s)[:10]}"
+E
+rm -rf "$JEM_P" "$T/cc-args"
+ok "Mac project depending on tikv-jemalloc-sys compiles through a worker"
+
+# Missing Apple SDK header on a Mac cross-build falls back to local Cargo with a clear reason,
+# while ordinary Rust errors, C syntax errors, and logged header probes fail at once.
+APPLE_P="$T/mac-apple-hdr"
+mkdir -p "$APPLE_P/src"
+(
+  cd "$APPLE_P"; git init -q .
+  printf '/target/\n' >.gitignore
+  printf 'image = "ubuntu-24.04"\n' >kiln.toml
+  printf '[package]\nname = "applehdr"\nversion = "0.1.0"\nedition = "2021"\n' >Cargo.toml
+  cat >build.rs <<'E'
+use std::{env, path::PathBuf, process::Command};
+fn main() {
+    if env::var("TARGET").unwrap() != "aarch64-apple-darwin" { return; }
+    let cc = env::var("CC_aarch64_apple_darwin").unwrap();
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("need_apple.o");
+    let st = Command::new(&cc).args(["-c", "src/need_apple.c", "-o"]).arg(&out).status().unwrap();
+    assert!(st.success(), "mac-cc failed");
+}
+E
+  printf '#include <CoreFoundation/CoreFoundation.h>\nint need_apple(void) { return 1; }\n' >src/need_apple.c
+  printf 'fn main() { println!("local-ok"); }\n' >src/main.rs
+  cargo_mac build --bin applehdr
+)
+has "Building on box"; has "Building locally."; has "CoreFoundation/CoreFoundation.h"; has "Apple SDK"
+
+# Ordinary C syntax error in build script -> fails at once without local fallback.
+printf 'not_a_type broken = ;\n' >"$APPLE_P/src/need_apple.c"
+fails bash -c 'cd "$1" && KILN_HOME="$2" PATH="$3" cargo build --bin applehdr >"$4" 2>&1' _ "$APPLE_P" "$T/client" "$T/bin:$T/mac-bin:$plain_path" "$T/out"
+has "Building on box"; lacks "Building locally."
+
+# Failing Apple header probe that build.rs logs as warnings and ignores + ordinary Rust compile error -> fails at once.
+cat >"$APPLE_P/build.rs" <<'E'
+use std::{env, path::PathBuf, process::Command};
+fn main() {
+    if env::var("TARGET").unwrap() != "aarch64-apple-darwin" { return; }
+    let cc = env::var("CC_aarch64_apple_darwin").unwrap();
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("probe.o");
+    let res = Command::new(&cc).args(["-c", "src/need_apple.c", "-o"]).arg(&out).output().unwrap();
+    for line in String::from_utf8_lossy(&res.stderr).lines() {
+        println!("cargo::warning={line}");
+    }
+}
+E
+printf '#include <CoreFoundation/CoreFoundation.h>\nint probe(void) { return 1; }\n' >"$APPLE_P/src/need_apple.c"
+printf 'fn main() { let x: i32 = "not-an-int"; println!("{}", x); }\n' >"$APPLE_P/src/main.rs"
+fails bash -c 'cd "$1" && KILN_HOME="$2" PATH="$3" cargo build --bin applehdr >"$4" 2>&1' _ "$APPLE_P" "$T/client" "$T/bin:$T/mac-bin:$plain_path" "$T/out"
+has "Building on box"; has "CoreFoundation/CoreFoundation.h"; lacks "Building locally."
+
+# Ordinary Rust compile error mentioning a missing Apple header -> fails at once without local fallback.
+printf 'fn main() {}\n' >"$APPLE_P/build.rs"
+printf 'compile_error!("fatal error: '\''CoreFoundation/CoreFoundation.h'\'' file not found");\nfn main() {}\n' >"$APPLE_P/src/main.rs"
+fails bash -c 'cd "$1" && KILN_HOME="$2" PATH="$3" cargo build --bin applehdr >"$4" 2>&1' _ "$APPLE_P" "$T/client" "$T/bin:$T/mac-bin:$plain_path" "$T/out"
+has "Building on box"; has "CoreFoundation/CoreFoundation.h"; lacks "Building locally."
+rm -rf "$APPLE_P"
+ok "missing Apple SDK header falls back to local Cargo with a clear reason while ordinary project errors fail at once"
+
 # Client-local KILN_MAC_LINK_SECTCREATE: never sent in Request, re-links locally from Kept kit when section file changes, fails loudly when missing.
 printf 'sync-v1\n' >"$T/sync.section"
 rm -f "$T/cc-peaks"
@@ -729,6 +847,7 @@ fn main() {
     say("a writable project", fs::write("src/new.rs", "").is_ok());
     say("a writable crate store", fs::write("/cargo/x", "").is_ok());
     say("a writable image", fs::write("/usr/x", "").is_ok());
+    say("a writable /opt", fs::write("/opt/x", "").is_ok());
     extern "C" { fn unshare(flags: i32) -> i32; }
     const CLONE_NEWUSER: i32 = 0x10000000;
     let userns_ok = unsafe { unshare(CLONE_NEWUSER) } == 0;
@@ -739,7 +858,7 @@ E
 sed -i "s|KILN_DIR|$T|g; s/SERVER_PORT/$server_port/" words/build.rs
 mkdir -p "$HOME/.ssh"; echo secret >"$HOME/.ssh/id_test"
 SECRET_TOKEN=x cargo_here build
-has "probe project: FOUND"; has "probe nested user namespace: none"; [ "$(grep -c 'probe .*: none' "$T/out")" = 17 ] || { cat "$T/out"; exit 1; }
+has "probe project: FOUND"; has "probe nested user namespace: none"; [ "$(grep -c 'probe .*: none' "$T/out")" = 18 ] || { cat "$T/out"; exit 1; }
 [ "$(grep -c 'probe .*: FOUND' "$T/out")" = 1 ] || { cat "$T/out"; exit 1; }
 rm words/build.rs
 ok "a build finds no home folder, no secret, no network, no nested user namespaces, and nothing to change outside its target folder"
@@ -1663,13 +1782,296 @@ fails "$here/scripts/stamp-release.sh" "$T/stamp-stage" 2>"$T/out"
 rm -rf "$T/stamp-stage"
 ok "version wire contract and malformed reply diagnosis work end to end"
 
-bash "$here/tests/release-contract.sh" >"$T/out"
+PATH="$(dirname "$python"):$PATH" bash "$here/tests/release-contract.sh" >"$T/out"
 ok "release packaging contract and negative guards work"
 
-bash "$here/tests/update-contract.sh" "$kiln" >"$T/out"
+PATH="$(dirname "$python"):$PATH" bash "$here/tests/update-contract.sh" "$kiln" >"$T/out"
 ok "verified installer, update, rollback, launcher swap, and interruption guards work"
 
-KILN_ADMIN_TOKEN="$admin" "$kiln" revoke den >/dev/null; KILN_ADMIN_TOKEN="$admin" "$kiln" revoke box >/dev/null
+# On-demand stable Rust downloads (C2, C4, C6, C7): stand-in Rust server caching real files in $images/rust-cache.
+rust_srv_port="$(free_port)"
+vault_port="$(free_port)"
+mkdir -p "$images/rust-cache" "$T/rust-ver-bin" "$T/vault/images"
+ln -s "$image" "$T/vault/images/"
+printf '{"mode":"normal"}\n' >"$T/rust-srv-state.json"
+: >"$T/rust-srv-requests.log"
+"$python" - "$rust_srv_port" "$images/rust-cache" "$T/rust-srv-state.json" "$T/rust-srv-requests.log" "$T/wrong-key.asc" 2>"$T/rust-srv.log" <<'PY' &
+import hashlib, http.server, json, os, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+
+port = int(sys.argv[1])
+cache_dir = sys.argv[2]
+state_file = sys.argv[3]
+log_file = sys.argv[4]
+wrong_sig_path = sys.argv[5]
+lock = threading.Lock()
+dl_locks = {}
+
+def fetch_cached(rel_path):
+    clean = rel_path.lstrip("/")
+    if ".." in clean.split("/"):
+        return None
+    full = os.path.join(cache_dir, clean)
+    if os.path.isfile(full):
+        return full
+    with lock:
+        ev = dl_locks.get(clean)
+        if ev is None:
+            ev = threading.Lock()
+            dl_locks[clean] = ev
+    with ev:
+        if os.path.isfile(full):
+            return full
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        url = "https://static.rust-lang.org/" + clean
+        tmp = f"{full}.part.{os.getpid()}.{threading.get_ident()}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "kiln-e2e"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+                while True:
+                    chunk = r.read(262144)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            os.replace(tmp, full)
+            return full
+        except urllib.error.HTTPError as e:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            if e.code == 404:
+                return None
+            raise
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+def ensure_wrong_sig(manifest_bytes):
+    if os.path.isfile(wrong_sig_path):
+        return open(wrong_sig_path, "rb").read()
+    with tempfile.TemporaryDirectory() as ghome:
+        os.chmod(ghome, 0o700)
+        env = dict(os.environ, GNUPGHOME=ghome)
+        subprocess.run(
+            ["gpg", "--batch", "--passphrase", "", "--quick-generate-key", "kiln-wrong-key <wrong@example.test>", "default", "default", "never"],
+            env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        mpath = os.path.join(ghome, "m.toml")
+        with open(mpath, "wb") as f:
+            f.write(manifest_bytes)
+        subprocess.run(
+            ["gpg", "--batch", "--yes", "--armor", "--detach-sign", "--output", wrong_sig_path, mpath],
+            env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    return open(wrong_sig_path, "rb").read()
+
+class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        with lock:
+            with open(log_file, "a") as lf:
+                lf.write(path + "\n")
+        mode = json.load(open(state_file)).get("mode", "normal")
+        if mode == "http_404":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if mode == "slow_manifest" and path.endswith(".toml"):
+            time.sleep(0.6)
+        target_path = path
+        if mode == "wrong_version_manifest":
+            if path == "/dist/channel-rust-1.95.0.toml":
+                target_path = "/dist/channel-rust-1.85.0.toml"
+            elif path == "/dist/channel-rust-1.95.0.toml.asc":
+                target_path = "/dist/channel-rust-1.85.0.toml.asc"
+        cached = fetch_cached(target_path)
+        if cached is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = open(cached, "rb").read()
+        if mode == "tamper_manifest" and path.endswith(".toml"):
+            data = data + b"\n# tampered\n"
+        elif mode == "wrong_key_sig" and path.endswith(".toml.asc"):
+            m_cached = fetch_cached(path[:-4])
+            data = ensure_wrong_sig(open(m_cached, "rb").read())
+        elif mode == "tamper_file" and path.endswith(".tar.xz"):
+            b = bytearray(data)
+            b[-1] ^= 0xFF
+            data = bytes(b)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args): pass
+
+ThreadingServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+rust_srv=$!; pids+=("$rust_srv")
+until_true curl -sf "http://127.0.0.1:$rust_srv_port/health"
+
+cat >"$T/rust-ver-bin/cargo" <<E
+#!/bin/sh
+if [ "\$1" = "-vV" ]; then "$rust/bin/cargo" -vV | sed "s/^release: .*/release: \$FAKE_RUST_VER/"; exit 0; fi
+exec "$rust/bin/cargo" "\$@"
+E
+chmod +x "$T/rust-ver-bin/cargo"
+cargo_as_rust() {
+  local ver="$1" kh="$2"; shift 2
+  FAKE_RUST_VER="$ver" KILN_HOME="$kh" PATH="$T/bin:$T/rust-ver-bin:$plain_path" cargo "$@" >"$T/out" 2>&1
+}
+
+export KILN_RUST_SERVER="http://127.0.0.1:$rust_srv_port"
+kill "$den"; wait "$den" 2>/dev/null || true
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke den >/dev/null
+kill "$worker"; wait "$worker" 2>/dev/null || true
+start_worker
+until_true takes_builds
+
+# C7: non-stable and pre-1.70 toolchains refuse locally with zero Rust-server requests.
+: >"$T/rust-srv-requests.log"
+cargo_as_rust 1.102.0-nightly "$T/client" check -p words
+has "        Kiln Building locally. box does not have Rust 1.102.0-nightly, and downloads only stable releases. Result is not cached."
+cargo_as_rust 1.69.0 "$T/client" check -p words
+has "        Kiln Building locally. box does not have Rust 1.69.0, and downloads 1.70.0 and later. Result is not cached."
+[ "$(wc -l < "$T/rust-srv-requests.log")" = 0 ]
+
+# C7: unavailable release moves the build and records the failure for 5 minutes.
+printf '{"mode":"http_404"}\n' >"$T/rust-srv-state.json"
+: >"$T/rust-srv-requests.log"
+cargo_as_rust 1.99.99 "$T/client" check -p words
+has "        Kiln Leaving box: could not get Rust 1.99.99: HTTP 404. Reassigning."
+has "        Kiln Building locally."
+: >"$T/rust-srv-requests.log"
+until_true bash -c "curl -sf -H 'Authorization: Bearer $admin' '$KILN_SERVER/v1/status' | grep -q '\"1.99.99\"'"
+cargo_as_rust 1.99.99 "$T/client" check -p words
+has "        Kiln Building locally. box could not get Rust 1.99.99: HTTP 404. Result is not cached."
+[ "$(wc -l < "$T/rust-srv-requests.log")" = 0 ]
+ok "non-stable, pre-1.70, and unavailable Rust releases show clear reasons and skip repeat failures"
+
+# C2: Rust 1.95.0 (not in the image) downloads once on box, builds, runs, caches for a second client, and appears in status --verbose.
+printf '{"mode":"normal"}\n' >"$T/rust-srv-state.json"
+: >"$T/rust-srv-requests.log"
+cargo_as_rust 1.95.0 "$T/client" run -p app -- one
+has "        Kiln Building on box"
+has "        Kiln box is downloading Rust 1.95.0 (once for each worker)"
+has "hi there 2"
+[ "$(grep -c '/dist/channel-rust-1.95.0.toml$' "$T/rust-srv-requests.log")" = 1 ]
+[ "$(grep -c '\.tar\.xz$' "$T/rust-srv-requests.log")" = 5 ]
+approve "$T/client2" laptop2
+: >"$T/rust-srv-requests.log"
+cargo_as_rust 1.95.0 "$T/client2" run -p app -- two
+has "        Kiln Using cached build from box"
+lacks "Compiling"
+lacks "downloading Rust"
+has "hi there 2"
+[ "$(wc -l < "$T/rust-srv-requests.log")" = 0 ]
+KILN_ADMIN_TOKEN="$admin" "$kiln" status --verbose >"$T/out"
+has "Rust: 1.95.0, ${rust##*/rust-} (downloads others from 1.70.0)"
+ok "a project on 1.95.0 downloads on demand, builds on the worker, caches for a second client, and shows in status --verbose"
+
+# C6: two concurrent builds asking for 1.95.0 on a worker without it cause one download and both finish.
+kill "$worker"; wait "$worker" 2>/dev/null || true
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke box >/dev/null
+rm -rf "$T/den/toolchains"
+start_den
+until_true worker_answers den
+printf '{"mode":"slow_manifest"}\n' >"$T/rust-srv-state.json"
+: >"$T/rust-srv-requests.log"
+FAKE_RUST_VER=1.95.0 KILN_HOME="$T/client" PATH="$T/bin:$T/rust-ver-bin:$plain_path" cargo check -p words >"$T/c6-1.out" 2>&1 &
+c6_p1=$!
+FAKE_RUST_VER=1.95.0 KILN_HOME="$T/client2" PATH="$T/bin:$T/rust-ver-bin:$plain_path" cargo build --release -p app >"$T/c6-2.out" 2>&1 &
+c6_p2=$!
+wait "$c6_p1"
+wait "$c6_p2"
+cp "$T/c6-1.out" "$T/out"; has "        Kiln Building on den"
+cp "$T/c6-2.out" "$T/out"; has "        Kiln Building on den"
+[ "$(grep -c '/dist/channel-rust-1.95.0.toml$' "$T/rust-srv-requests.log")" = 1 ]
+[ "$(grep -c '\.tar\.xz$' "$T/rust-srv-requests.log")" = 5 ]
+ok "two concurrent builds asking for 1.95.0 share one download and both finish"
+
+# C4 (F11): client asks server for 1.100.0 (which den has) while Request.rust names traversal or nightly -> refused with 0 Rust-server requests.
+printf '{"mode":"normal"}\n' >"$T/rust-srv-state.json"
+: >"$T/rust-srv-requests.log"
+"$python" - "$KILN_SERVER" "$(cat "$T/client/key")" "$P" "${rust##*/rust-}" <<'PY'
+import hashlib, json, sys, urllib.error, urllib.request
+srv, cli_key, root, good_rust = sys.argv[1:5]
+def post_json(url, token, payload_bytes):
+    req = urllib.request.Request(url, data=payload_bytes, method="POST", headers={
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+for bad_rust in ["../../x", "1.95.0/../..", "nightly"]:
+    req_obj = {
+        "root": "/src", "dir": "/src", "workspace": "/src", "target_dir": "/target",
+        "target": "x86_64-unknown-linux-gnu", "rust": bad_rust,
+        "args": ["check"], "env": [], "files": [],
+    }
+    req_bytes = json.dumps(req_obj).encode()
+    req_key = hashlib.sha256(b"kiln request 3\n" + req_bytes).hexdigest()
+    ask_obj = {
+        "key": req_key, "worktree": root, "profile": "dev",
+        "target": "x86_64-unknown-linux-gnu", "image": "ubuntu-24.04",
+        "rust": good_rust, "command": "cargo check", "here": False, "cores": 1, "load": 0.0,
+    }
+    st, body = post_json(srv + "/v1/asks", cli_key, json.dumps(ask_obj).encode())
+    assert st == 200, f"ask failed for {bad_rust}: {st} {body}"
+    turn = json.loads(body)
+    assert turn["state"] == "yours", f"expected yours for {bad_rust}: {turn}"
+    wst, wbody = post_json(turn["url"] + "/w1/build", turn["ticket"], req_bytes)
+    assert wst == 400, f"worker did not refuse {bad_rust}: {wst} {wbody}"
+    urllib.request.urlopen(urllib.request.Request(
+        f"{srv}/v1/asks/{turn['ask']}", method="DELETE", headers={"Authorization": "Bearer " + cli_key}
+    ), timeout=10).read()
+PY
+[ "$(wc -l < "$T/rust-srv-requests.log")" = 0 ]
+
+# C4 (tampered manifest, wrong signing key, cross-version signed manifest replay F2, tampered file): each refused.
+kill "$den"; wait "$den" 2>/dev/null || true
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke den >/dev/null
+start_vault() {
+  set -- "$(reports "$T/vault.log")"
+  KILN_RUST_SERVER="$KILN_RUST_SERVER" KILN_HOME="$T/vault" "$kiln" worker join "$KILN_SERVER" --name vault --listen "127.0.0.1:$vault_port" --jobs 4 --places 1 --least-cores 0 2>>"$T/vault.log" &
+  vault=$!; pids+=("$vault")
+  until_true comes_up "$T/vault.log" "$1"
+}
+for spec in \
+  "tamper_manifest:manifest signature check failed" \
+  "wrong_key_sig:manifest signature check failed" \
+  "wrong_version_manifest:manifest is for Rust 1.85.0, not 1.95.0" \
+  "tamper_file:checksum mismatch"
+do
+  mode="${spec%%:*}"
+  expect_why="${spec#*:}"
+  rm -rf "$T/vault/toolchains"
+  printf '{"mode":"%s"}\n' "$mode" >"$T/rust-srv-state.json"
+  start_vault
+  until_true worker_answers vault
+  cargo_as_rust 1.95.0 "$T/client" check -p words
+  has "        Kiln Leaving vault: could not get Rust 1.95.0:"
+  has "$expect_why"
+  [ ! -e "$T/vault/toolchains/$(basename "$image")/rust-1.95.0" ]
+  kill "$vault"; wait "$vault" 2>/dev/null || true
+done
+KILN_ADMIN_TOKEN="$admin" "$kiln" revoke vault >/dev/null
+kill "$rust_srv"; wait "$rust_srv" 2>/dev/null || true
+unset KILN_RUST_SERVER
+ok "tampered manifests, wrong signing keys, cross-version manifest replay, tampered files, and mismatched Request.rust are all refused"
+
 mkdir -p "$T/incr-bin"
 cat >"$T/incr-bin/cargo" <<SH
 #!/bin/sh

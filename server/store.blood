@@ -424,13 +424,25 @@ fn machines_for(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, lo
         let is_own = w.name == machine
         if is_own && w.answers { has_own_worker = true }
         let w_closed = worker_closed_for(w.beat, prio, is_own)
-        let closed = if !w.answers { "does not answer" } else if lost_by.contains(w.name) { "gave this build up" } else if was_unreached(mut db, machine, w.name, now)? { "cannot be reached from this machine" } else { w_closed }
+        let has_rust_failed = false
+        for rf in w.beat.rust_failed { if rf.rust == wants.rust { has_rust_failed = true; break } }
+        let closed = if !w.answers {
+            "does not answer"
+        } else if was_unreached(mut db, machine, w.name, now)? {
+            "cannot be reached from this machine"
+        } else if lost_by.contains(w.name) {
+            if has_rust_failed && !w.beat.rusts.contains(wants.rust) { "" } else { "gave this build up" }
+        } else {
+            w_closed
+        }
         let coming = db.query_params("SELECT count(*) FROM builds WHERE worker = ?1 AND priority <= ?3 AND (state IN ('waiting', 'yours') OR state = 'building' AND since >= ?2)", [t(w.name), n(now - LOAD_MS), n(prio)])?
         out.push(kiln.choose.Machine {
             name: w.name.clone()
             closed
             image: w.beat.image.clone()
             rusts: w.beat.rusts.clone()
+            rust_from: w.beat.rust_from.clone()
+            rust_failed: w.beat.rust_failed.clone()
             targets: w.beat.targets.clone()
             cores: w.beat.cores
             load: w.beat.load
@@ -694,6 +706,8 @@ pub fn beat(mut db: bsqlite.Database, m: Machine, b: kiln.wire.Beat, now: i64) -
         url: b.url.clone()
         image: b.image.clone()
         rusts: b.rusts.clone()
+        rust_from: b.rust_from.clone()
+        rust_failed: b.rust_failed.clone()
         targets: b.targets.clone()
         cores: b.cores
         places: b.places

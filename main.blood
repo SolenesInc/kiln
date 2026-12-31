@@ -210,6 +210,10 @@ fn serve_worker(
     let jobs = jobs_opt ?? cores
     if jobs == 0 { fail kiln.cli.Usage { why: "--jobs must be at least 1" } }
     let default_places = std.num.max(cores / 4, 1)
+    let raw_rust_server = variable("KILN_RUST_SERVER")
+    let .Some(rust_server) = kiln.rust_release.parse_rust_server(raw_rust_server) else {
+        fail CliError { why: "invalid KILN_RUST_SERVER '$raw_rust_server' (use https://..., or http://127.0.0.1:<port> / http://localhost:<port>)" }
+    }
     let setup = kiln.worker.Setup {
         folder
         image: image.clone()
@@ -220,6 +224,8 @@ fn serve_worker(
         least_cores: least_cores_opt ?? kiln.worker.least_cores_of(cores)
         results_limit: results_gb * 1_000_000_000
         homes_limit: homes_gb * 1_000_000_000
+        rust_server
+        can_download_rust: kiln.worker.image_can_download_rust(image)
         allow_http_fetch: variable("KILN_ALLOW_HTTP_FETCH") == "1"
     }
     wait_for_approval(server_arg, name)?

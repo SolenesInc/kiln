@@ -214,3 +214,15 @@ test "optional server_version on Status and Turn preserves compatibility with ol
     }
     assert (try std.json.decode_bytes<Turn>(std.bytes.of_str("{}"))).is_err()
 }
+
+test "Beat and Progress default new Rust-download fields for mixed-version compatibility" {
+    let old_beat = "{\"url\":\"http://127.0.0.1:4380\",\"image\":\"ubuntu-24.04-1\",\"rusts\":[\"1.100.0\"],\"targets\":[\"x86_64-unknown-linux-gnu\"],\"cores\":16,\"places\":4,\"load\":0.5,\"free_cores\":15.5,\"free_memory_gb\":32,\"free_disk_gb\":200,\"closed\":\"\",\"building\":[],\"ended\":[],\"dropped\":[]}"
+    let b = std.json.decode_bytes<Beat>(std.bytes.of_str(old_beat))?
+    assert b.rust_from == ""
+    assert b.rust_failed.is_empty()
+
+    let old_prog = "{\"state\":\"building\",\"output\":\"hi\",\"next\":2}"
+    let p = std.json.decode_bytes<Progress>(std.bytes.of_str(old_prog))?
+    assert p.doing == ""
+    assert p.state == "building"
+}

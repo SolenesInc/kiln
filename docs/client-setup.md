@@ -10,7 +10,7 @@ Check that your machine meets these requirements:
 
 - **Linux (x86-64):** glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39, Arch, or newer) on any x86-64 processor, plus POSIX `sh`. Binaries fail to start on Ubuntu 22.04 (glibc 2.35).
 - **macOS (Apple silicon):** `arm64`, macOS 15 or newer, and Xcode Command Line Tools (`xcode-select --install`) so your Mac can run the final local link with `cc` and its Apple SDK.
-- **Rust and Cargo** installed and on `PATH` (check with `cargo --version`), matching a Rust toolchain version installed in your team's worker image (visible under `Rust:` in `kiln status --verbose`; the current `ubuntu-24.04` image ships `1.100.0`). If your local Rust version does not match any worker, kiln falls back to local Cargo and tells you which version is missing.
+- **Rust and Cargo** installed and on `PATH` (check with `cargo --version`). Any stable Rust release from `1.70.0` onward works. The first build with a release that a worker lacks waits while the worker downloads about 160 MB. Beta, nightly, custom toolchains, and releases before `1.70.0` build locally with your own Cargo. Run `kiln status --verbose` to see which releases each worker already has.
 - **Private network access** (such as Tailscale or another WireGuard overlay using `100.64.0.0/10`) that can reach the kiln server over HTTPS and the Linux workers on their listener port (`4380` by default). Loopback (`127.0.0.1`) on another computer is not reachable over the network.
 - **The server URL** from your team administrator (for example, `https://kiln.example.com`).
 
@@ -20,47 +20,27 @@ Check that your machine meets these requirements:
 
 kiln installs itself and its `cargo` wrapper as one verified pair under `~/.local/share/kiln`.
 
-### Option A: Install from a public release archive (recommended)
+### Option A: Install the public release (recommended)
 
-Download the archive for your platform and its `SHA256SUMS`, verify the checksum, unpack a temporary copy, and run `kiln update --from` to verify and activate it.
-
-**On Linux (x86-64):**
+On Linux and on a Mac:
 
 ```sh
-mkdir -p /tmp/kiln-download && cd /tmp/kiln-download
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/kiln-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-mkdir -p /tmp/kiln-bootstrap
-tar -xzf kiln-linux-x86_64.tar.gz -C /tmp/kiln-bootstrap
-/tmp/kiln-bootstrap/bin/kiln update --from "file://$PWD/kiln-linux-x86_64.tar.gz"
-cd "$HOME"
-rm -rf /tmp/kiln-bootstrap /tmp/kiln-download
+curl -fsSL https://github.com/SolenesInc/kiln/releases/latest/download/install.sh | sh
 ```
 
-**On macOS (Apple silicon):**
+The script downloads the archive for your platform and its `SHA256SUMS`, and stops if they don't match. Then `kiln update --from` checks the archive's contents and activates it. You can [read the script](../install.sh) first.
 
-macOS packages are ad-hoc signed, not notarized. A `curl` download starts directly. If you downloaded the archive in a web browser instead, macOS attaches `com.apple.quarantine` and Gatekeeper blocks the extracted bootstrap binary until you clear quarantine on `/tmp/kiln-bootstrap/bin/kiln`.
+**If you download the archive in a browser instead:** macOS marks the `.tar.gz` file with `com.apple.quarantine` and copies that mark onto the unpacked `bin/kiln` binary and `bin/cargo` script. `bin/kiln` is signed with Developer ID and notarized by Apple, so Gatekeeper checks it online and lets it start without clearing the mark. `bin/cargo` runs as a shell script without a block. Run the unpacked `bin/kiln` with `update --from file:///<path to the archive>`. The installed copy under `~/.local/share/kiln` does not carry the mark. Because a plain binary and a `.tar.gz` archive cannot carry a stapled ticket, an offline Mac cannot check a browser-quarantined binary online. On an offline Mac, clear the mark with `xattr -d com.apple.quarantine <path to the unpacked bin/kiln>` before you run it, or download with `curl` instead.
+
+### Option B: Install from a private mirror or folder
+
+If your team keeps the release archives on an internal server or in a shared folder, with `SHA256SUMS` next to them, tell the script where they are:
 
 ```sh
-mkdir -p /tmp/kiln-download && cd /tmp/kiln-download
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/kiln-macos-arm64.tar.gz
-curl -fsSLO https://github.com/SolenesInc/kiln/releases/latest/download/SHA256SUMS
-shasum -a 256 -c SHA256SUMS --ignore-missing
-mkdir -p /tmp/kiln-bootstrap
-tar -xzf kiln-macos-arm64.tar.gz -C /tmp/kiln-bootstrap
-# If you downloaded the archive in a browser, clear quarantine on the bootstrap binary first:
-# xattr -d com.apple.quarantine /tmp/kiln-bootstrap/bin/kiln
-/tmp/kiln-bootstrap/bin/kiln update --from "file://$PWD/kiln-macos-arm64.tar.gz"
-cd "$HOME"
-rm -rf /tmp/kiln-bootstrap /tmp/kiln-download
+curl -fsSL https://files.example.com/kiln/install.sh | KILN_DOWNLOAD_URL=https://files.example.com/kiln sh
 ```
 
-Installing through `kiln update --from file:///...` extracts the archive directly in-process and does not propagate browser quarantine onto `~/.local/share/kiln`.
-
-### Option B: Install from a private or local archive
-
-If your team mirrors release archives on an internal HTTPS server or shared folder (with `SHA256SUMS` next to the `.tar.gz`), verify the checksum and run the same bootstrap command pointing `--from` at that `file:///...` or `https://...` URL.
+`KILN_DOWNLOAD_URL` also takes a `file:///...` folder.
 
 ### Option C: Build from source
 
@@ -165,6 +145,8 @@ Send `<CODE>` to your administrator over a channel where they can confirm it cam
            Kiln Building on <worker-name>
    ```
 
+   If that worker does not have your Rust release yet, kiln also prints `Kiln <worker-name> is downloading Rust <version> (once for each worker)` before Cargo starts.
+
 3. Run the same command again without editing any files:
 
    ```sh
@@ -179,7 +161,7 @@ Send `<CODE>` to your administrator over a channel where they can confirm it cam
 
 ### macOS notes
 
-- **Native Mac builds (`cargo build`, `cargo run`, `cargo test`):** the Linux worker compiles crates for `aarch64-apple-darwin`, and your Mac links the final binary locally with its Apple SDK (`cc`).
+- **Native Mac builds (`cargo build`, `cargo run`, `cargo test`):** the Linux worker compiles crates for `aarch64-apple-darwin`, and your Mac links the final binary locally with its Apple SDK (`cc`). Stripping a Mac program (`strip` in the Cargo profile) needs Rust `1.84.0` or newer. With older releases the program links and runs, but is not stripped.
 - **Building a Linux binary from your Mac:** run `cargo build --release --target x86_64-unknown-linux-gnu`. The Linux worker compiles and links the ELF executable and returns it to `target/x86_64-unknown-linux-gnu/release/<bin>`, ready to copy and run on x86-64 Linux.
 - **Foreign `run` and `test`:** cross-target `build`, `check`, and `clippy` run on a worker. Foreign-target `run` and `test` fall back to your local Cargo because your Mac cannot natively execute Linux binaries.
 

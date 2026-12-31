@@ -73,9 +73,14 @@ pub fn build(p: Place, real_root: str, body: Vec<u8>, r: kiln.wire.Request, mut 
     let pending_msg = ""
     let seen_rendered: Set<str> = Set.new()
     let deferred: Vec<str> = []
+    let last_doing = ""
     loop {
         check_signals(signals)?
         let now = try { kiln.remote.get<kiln.wire.Progress>("${p.url}/w1/progress/$from?m=$m_from", p.ticket)? } catch { e => fail gone(e) }
+        if !now.doing.is_empty() && now.doing != last_doing {
+            out.kiln("${p.worker} is ${now.doing}")
+            last_doing = now.doing.clone()
+        }
         feed_lines(mut pending_out, now.output, { line => out.show("$line\n") })
         feed_lines(mut pending_msg, now.messages, { line => out.handle_message_line(line, mut seen_rendered, mut deferred, false) })
         from = now.next

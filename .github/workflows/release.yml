@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -13,43 +14,61 @@ concurrency:
 
 jobs:
   prepare:
-    name: Validate release tag
+    name: Validate release trigger
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     timeout-minutes: 10
     outputs:
+      mode: ${{ steps.validate.outputs.mode }}
       tag: ${{ steps.validate.outputs.tag }}
       version: ${{ steps.validate.outputs.version }}
       commit_sha: ${{ steps.validate.outputs.commit_sha }}
     steps:
-      - name: Check out exact tagged commit
+      - name: Check out exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Validate tag format, version match, ref stability, and immutability
+      - name: Validate release trigger, version match, and immutability
         id: validate
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
-          [ "$REF_TYPE" = "tag" ] || { echo "release workflow requires a tag push" >&2; exit 1; }
-          version="$(scripts/release.sh validate-tag --tag "$TAG" --package package.blood)"
-          scripts/publish-release.sh verify-tag-ref --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT_SHA"
-          scripts/publish-release.sh check-unpublished --repo "$GITHUB_REPOSITORY" --tag "$TAG"
-          {
-            echo "tag=$TAG"
-            echo "version=$version"
-            echo "commit_sha=$COMMIT_SHA"
-          } >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "push" ]; then
+            [ "$REF_TYPE" = "tag" ] || { echo "release workflow push trigger requires a tag" >&2; exit 1; }
+            version="$(scripts/release.sh validate-tag --tag "$TAG" --package package.blood)"
+            scripts/publish-release.sh verify-tag-ref --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT_SHA"
+            scripts/publish-release.sh check-unpublished --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+            {
+              echo "mode=release"
+              echo "tag=$TAG"
+              echo "version=$version"
+              echo "commit_sha=$COMMIT_SHA"
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            pkg_ver="$(awk '/^[[:space:]]*version:[[:space:]]*"[^"]*"[[:space:]]*$/ { gsub(/.*version:[[:space:]]*"|"[[:space:]]*$/, ""); print; exit }' package.blood)"
+            version="$(scripts/release.sh validate-tag --tag "v$pkg_ver" --package package.blood)"
+            {
+              echo "mode=dry-run"
+              echo "tag="
+              echo "version=$version"
+              echo "commit_sha=$COMMIT_SHA"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "unsupported trigger event: $EVENT_NAME" >&2
+            exit 1
+          fi
 
   build-linux:
     name: Build Linux x86_64
     needs: prepare
+    if: ${{ needs.prepare.outputs.mode == 'release' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -99,7 +118,7 @@ jobs:
           retention-days: 7
 
   build-macos:
-    name: Build macOS arm64
+    name: Build, sign, and notarize macOS arm64
     needs: prepare
     runs-on: macos-15
     permissions:
@@ -123,20 +142,58 @@ jobs:
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
-      - name: Fetch locked packages
-        run: blood pkg fetch
+      - name: Fetch locked packages, check, and test
+        env:
+          BLOOD_CC: /usr/bin/clang
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
 
-      - name: Test, build, package, and verify macOS arm64
+      - name: Import Apple signing credentials
+        id: signing
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          api-key: ${{ secrets.APPLE_API_KEY }}
+          api-key-p8: ${{ secrets.APPLE_API_KEY_P8 }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Build, sign, package, and verify macOS arm64
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
+          SIGNING_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
         run: |
-          scripts/release.sh package \
-            --os macos \
-            --arch arm64 \
-            --tag "$TAG" \
-            --cc /usr/bin/clang \
+          args=(
+            --os macos
+            --arch arm64
+            --cc /usr/bin/clang
+            --skip-tests
+            --sign-identity "$SIGNING_IDENTITY"
+            --sign-keychain "$SIGNING_KEYCHAIN"
             --out "$RUNNER_TEMP/dist/macos"
+          )
+          if [ -n "$TAG" ]; then
+            args+=(--tag "$TAG")
+          fi
+          scripts/release.sh package "${args[@]}"
           tar -tzvf "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz"
+
+      - name: Notarize macOS archive
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          NOTARY_API_KEY_PATH: ${{ steps.signing.outputs.notary-key-path }}
+        run: |
+          scripts/release.sh notarize-archive \
+            --archive "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz" \
+            --checksum-file "$RUNNER_TEMP/dist/macos/kiln-macos-arm64.tar.gz.sha256" \
+            --notary-key "$NOTARY_API_KEY_PATH" \
+            --notary-key-id "$APPLE_API_KEY" \
+            --notary-issuer "$APPLE_API_ISSUER" \
+            --info-file "$RUNNER_TEMP/dist/macos/build-info-macos-arm64.txt"
 
       - name: Upload verified macOS package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,9 +206,27 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Clean up Apple signing credentials
+        if: always()
+        env:
+          KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          NOTARY_API_KEY_PATH: ${{ steps.signing.outputs.notary-key-path }}
+        run: |
+          if [ -n "${KEYCHAIN:-}" ] && [ -e "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" || rm -f "$KEYCHAIN"
+          fi
+          if [ -e "$RUNNER_TEMP/app-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || rm -f "$RUNNER_TEMP/app-signing.keychain-db"
+          fi
+          rm -f "$RUNNER_TEMP/apple-certificate.p12" "$RUNNER_TEMP/notary-api-key.p8"
+          if [ -n "${NOTARY_API_KEY_PATH:-}" ]; then
+            rm -f "$NOTARY_API_KEY_PATH"
+          fi
+
   publish:
     name: Verify and publish release
     needs: [prepare, build-linux, build-macos]
+    if: ${{ success() && github.event_name == 'push' && needs.prepare.outputs.mode == 'release' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

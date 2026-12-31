@@ -259,6 +259,7 @@ Options:
 
 Environment:
   KILN_HOME           Worker folder (must differ from any client KILN_HOME on this host)
+  KILN_RUST_SERVER    Mirror URL for official Rust releases (default: https://static.rust-lang.org)
 
 Examples:
   KILN_HOME=/var/lib/kiln-worker kiln worker join https://kiln.example.com --name forge

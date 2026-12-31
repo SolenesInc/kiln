@@ -62,24 +62,6 @@ fn run_git_until(args: Vec<str>, cwd: str, log: str, stop: () -> bool from { sto
     run_cmd_until(git_command(args, cwd), log, log, stop)?
 }
 
-fn version_cmp(a: str, b: str) -> std.Ordering {
-    let pa = a.split(".")
-    let pb = b.split(".")
-    let n = std.num.max(pa.len(), pb.len())
-    for i in 0..n {
-        let sa = pa.get_cloned(i) ?? "0"
-        let sb = pb.get_cloned(i) ?? "0"
-        let na: Option<u64> = try std.num.parse_u64(sa)
-        let nb: Option<u64> = try std.num.parse_u64(sb)
-        let ord = match (na, nb) {
-            (.Some(x), .Some(y)) => x.cmp(y)
-            _ => std.text.cmp(sa, sb)
-        }
-        if ord != .Equal { return ord }
-    }
-    .Equal
-}
-
 fn read_toolchain_in(dir: str, boundary: str) -> str needs { std.sys.Fs } {
     let toml_path = "$dir/rust-toolchain.toml"
     if (try std.sys.Fs.resolve(toml_path)).ok() is .Some(real) {
@@ -106,13 +88,21 @@ fn read_toolchain_in(dir: str, boundary: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Picks the installed Rust toolchain matching `rust-toolchain(.toml)` walking from `start_dir`
-/// up to `root` (staying inside `boundary`). Supports exact versions (`1.100.0`), minor channels
-/// (`1.100` -> newest `1.100.*`), and `stable`/unspecified (-> newest installed toolchain).
-fn pick_rust(start_dir: str, root: str, boundary: str, available: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
-    if available.is_empty() { return .Err("worker has no Rust toolchains") }
+/// Picks or resolves the Rust version matching `rust-toolchain(.toml)` walking from `start_dir`
+/// up to `root` (staying inside `boundary`). Supports exact releases (`1.95.0`, downloaded if
+/// absent), minor channels (`1.95` -> newest local `1.95.*`, else `channel-rust-1.95.toml`), and
+/// `stable`/unspecified (-> newest local toolchain).
+fn resolve_warm_rust(
+    s: Setup
+    start_dir: str
+    root: str
+    boundary: str
+    available: Vec<str>
+    stop: () -> bool from { stop }
+) -> (End, str) needs { std.sys.Process, std.sys.Fs } {
+    if available.is_empty() { return (.Broken("worker has no Rust toolchains"), "") }
     let sorted = available.clone()
-    sorted.sort_by { a, b => version_cmp(a, b) }
+    sorted.sort_by { a, b => kiln.rust_release.version_cmp(a, b) }
     let wanted = ""
     let at = start_dir.clone()
     loop {
@@ -121,15 +111,39 @@ fn pick_rust(start_dir: str, root: str, boundary: str, available: Vec<str>) -> R
         if !wanted.is_empty() || at == root || at == boundary { break }
         at = try { std.path.parent(at)? } catch { _ => break }
     }
-    if wanted.is_empty() || wanted == "stable" { return .Ok(sorted[sorted.len() - 1].clone()) }
-    if sorted.contains(wanted) { return .Ok(wanted) }
-    let prefix = "$wanted."
-    let matched = ""
-    for v in sorted {
-        if v.starts_with(prefix) { matched = v.clone() }
+    if wanted.is_empty() || wanted == "stable" { return (.Done, sorted[sorted.len() - 1].clone()) }
+    if sorted.contains(wanted) { return (.Done, wanted) }
+    if !s.can_download_rust {
+        let prefix = "$wanted."
+        let matched = ""
+        for v in sorted { if v.starts_with(prefix) { matched = v.clone() } }
+        if !matched.is_empty() { return (.Done, matched) }
+        return (.Broken("worker does not have Rust $wanted"), "")
     }
-    if !matched.is_empty() { return .Ok(matched) }
-    .Err("worker does not have Rust $wanted")
+    if kiln.rust_release.parse(wanted) is .Some(rel) {
+        if rel.is_at_least(kiln.rust_release.oldest()) {
+            return (.Done, rel.text())
+        }
+        return (.Broken("worker does not have Rust ${rel.text()}, and downloads ${kiln.rust_release.OLDEST_TEXT} and later"), "")
+    }
+    if kiln.rust_release.parse_minor_channel(wanted) is .Some(ch) {
+        let prefix = "${ch.text()}."
+        let matched = ""
+        for v in sorted {
+            if v.starts_with(prefix) { matched = v.clone() }
+        }
+        if !matched.is_empty() { return (.Done, matched) }
+        let res = try { resolve_minor_channel(s, ch, stop)? } catch {
+            std.sys.IoError { path, kind } => return (.Broken("worker disk error at $path ($kind)"), "")
+        }
+        let (end, rel_opt) = res
+        if end != .Done {
+            return (end, "")
+        }
+        if rel_opt is .Some(rel) { return (.Done, rel.text()) }
+        return (.Broken("could not resolve Rust channel ${ch.text()}"), "")
+    }
+    (.Broken("worker does not have Rust $wanted, and downloads only stable releases"), "")
 }
 
 @derive(std.Json)
@@ -153,6 +167,7 @@ pub fn run_warm_job(
     job: kiln.wire.WarmJob
     kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
     fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
     stop: () -> bool from { stop }
 ) -> (End, i64, str) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if !kiln.wire.is_safe_git_arg(job.repo) || !kiln.wire.is_safe_git_arg(job.r#ref) || !kiln.wire.is_git_sha(job.commit) {
@@ -242,15 +257,22 @@ pub fn run_warm_job(
     }
     let active_fetches = kiln.project.select_fetches(project.fetches, job.target)
 
-    let rust = match pick_rust(effective_dir, project.root, checkout_real, s.rusts) {
-        .Ok(r) => r
-        .Err(why) => return (.Broken(why), 0, "")
+    let (r_end, rust) = resolve_warm_rust(s, effective_dir, project.root, checkout_real, available_rusts(s), stop)
+    if r_end != .Done { return (r_end, 0, "") }
+
+    let (tc_end, tc) = try { provide_toolchain(s, tc_state, fetch_locks, rust, stop, { _ => {} })? } catch {
+        std.sys.IoError { path, kind } => return (.Broken("worker disk error at $path ($kind)"), 0, "")
     }
+    if tc_end != .Done {
+        // Warm builds end as broken when a release cannot be fetched so they do not loop on one worker.
+        return (match tc_end { .Moved(why) => .Broken(why), other => other }, 0, "")
+    }
+    defer release_toolchain(tc_state, tc)
 
     // Discover workspace root and target directory inside the read-only, network-free sandbox.
     let meta_out = "$bdir/meta.json"
     let meta_err = "$bdir/meta.err"
-    let meta_places = Places { image: s.image.clone(), rust: rust.clone(), source: project.root.clone(), root: kiln.wire.SANDBOX_ROOT.clone(), cargo: "${zone_dir(s, job.zone)}/cargo" }
+    let meta_places = Places { image: s.image.clone(), rust: tc.version.clone(), rust_dir: tc.dir.clone(), source: project.root.clone(), root: kiln.wire.SANDBOX_ROOT.clone(), cargo: "${zone_dir(s, job.zone)}/cargo" }
     let meta_rc = try { run_until(metadata_command(meta_places, sandbox_dir, extra_manifest_arg, s.idle_priority), meta_out, meta_err, stop)? } catch { _ => return (.Broken("cargo metadata failed"), 0, "") }
     let .Some(mrc) = meta_rc else { return (.Stopped, 0, "") }
     if mrc != 0 {
@@ -315,6 +337,7 @@ pub fn run_warm_job(
         return (.Skipped, 0, key)
     }
     say("warming #${job.build} (${job.commit[0..std.num.min(8, job.commit.len())]}): cargo ${std.text.join(validated.args, " ")} for ${validated.target} in ${validated.dir}")
-    let (end, ms) = build(s, Work { id: job.build, address, home: job.home.clone(), request: validated }, kit_cache, fetch_locks, stop)
+    let (raw_end, ms) = build(s, Work { id: job.build, address, home: job.home.clone(), request: validated }, kit_cache, fetch_locks, tc_state, stop, { _ => {} })
+    let end = match raw_end { .Moved(why) => End.Broken(why), other => other }
     (end, ms, key)
 }

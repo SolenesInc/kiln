@@ -12,19 +12,7 @@ pub struct Output {
 }
 
 pub fn plain(text: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == 27 && i + 1 < text.len() && text.byte(i + 1) == '[' {
-            i += 2
-            while i < text.len() && !std.text.is_ascii_alpha(text.byte(i)) { i += 1 }
-            i += 1
-        } else {
-            out.push_byte(text.byte(i))
-            i += 1
-        }
-    }
-    out.to_str() ?? ""
+    kiln.wire.strip_ansi(text)
 }
 
 /// Strips JSON-escaped ANSI CSI sequences (`\u001b[...<final>`) from a JSON line so

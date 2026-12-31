@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Unpacks a Rust release's component tarballs into <dest> and repairs/wraps host rust-objcopy.
+# Runs inside the build image without a network, called by both image/build.sh and workers so
+# every toolchain with the same image name is prepared identically.
+# usage: rust-toolchain <dest> <tar>...
+set -euo pipefail
+
+if [ "$#" -lt 2 ]; then
+  echo "usage: rust-toolchain <dest> <tar>..." >&2
+  exit 1
+fi
+
+here="$(cd "$(dirname "$0")" && pwd)"
+wrapper="$here/rust-objcopy-wrapper"
+[ -f "$wrapper" ] || { echo "rust-toolchain: missing $wrapper" >&2; exit 1; }
+
+mkdir -p "$1"
+dest="$(realpath "$1")"
+shift
+
+for archive in "$@"; do
+  tar -xf "$archive" -C "$dest" --no-same-owner --strip-components=2 --exclude='*/manifest.in' --exclude='*/share/doc'
+done
+chmod -R u+w "$dest"
+
+[ -x "$dest/bin/rustc" ] && [ -x "$dest/bin/cargo" ] || {
+  echo "rust-toolchain: unpacked toolchain in $dest is missing rustc or cargo" >&2
+  exit 1
+}
+
+# Inspect host rust-objcopy when present (Rust 1.84+): if its loader path misses libLLVM,
+# supply the relative link inside that toolchain only where needed, keeping working layouts
+# intact. Then wrap rust-objcopy to translate KILNKIT placeholders into Mac linker strip flags.
+# Releases before 1.84 have no rust-objcopy and are accepted as-is.
+for tool in "$dest"/lib/rustlib/*/bin/rust-objcopy; do
+  [ -f "$tool" ] || continue
+  if ! env -i "$tool" --version >/dev/null 2>&1; then
+    rpath="$(readelf -d "$tool" | sed -n 's/^.*(\(RUNPATH\|RPATH\)).*: \[\(.*\)\].*/\2/p' | head -n1)"
+    if [ -n "$rpath" ]; then
+      bin_dir="$(dirname "$tool")"
+      target_dir=""
+      IFS=: read -r -a entries <<< "$rpath"
+      for entry in "${entries[@]}"; do
+        cand="${entry//\$ORIGIN/$bin_dir}"
+        cand="${cand//\$\{ORIGIN\}/$bin_dir}"
+        [ -d "$cand" ] || continue
+        cand="$(realpath "$cand")"
+        case "$cand" in
+          "$dest"/lib/rustlib/*) target_dir="$cand"; break ;;
+        esac
+      done
+      if [ -n "$target_dir" ]; then
+        while IFS= read -r dep; do
+          [ -n "$dep" ] || continue
+          if [ -f "$dest/lib/$dep" ] && [ ! -e "$target_dir/$dep" ] && [ ! -L "$target_dir/$dep" ]; then
+            ln -s "$(realpath --relative-to="$target_dir" "$dest/lib/$dep")" "$target_dir/$dep"
+          fi
+        done < <(readelf -d "$tool" | sed -n 's/^.*(NEEDED).*Shared library: \[\(libLLVM[^]]*\)\].*/\1/p')
+      fi
+    fi
+  fi
+  env -i "$tool" --version >/dev/null
+  mv "$tool" "$tool.real"
+  cp "$wrapper" "$tool"
+  chmod 0755 "$tool"
+  env -i "$tool" --version >/dev/null
+done

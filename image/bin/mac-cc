@@ -2,6 +2,8 @@
 # C for the Mac: zig's clang with zig's own headers, so Apple's SDK is not needed.
 # zig's checks in debug code do not link on the Mac, so they are off.
 # Zig 0.17.0 drops a 0-byte a.o into cwd on --version probes, so run them in /tmp.
+# -idirafter /opt/kiln/mac-include supplies compatibility stubs (such as <sys/syscall.h> for
+# jemalloc) only when Zig's own Darwin headers do not provide the header.
 set -euo pipefail
 args=(); skip=0
 for a in "$@"; do
@@ -19,4 +21,4 @@ if [ "${#args[@]}" = 1 ] && [ "${args[0]}" = --version ]; then
   /opt/zig/zig cc -target aarch64-macos.11.0 -fno-sanitize=undefined "${args[@]}"
   exit $?
 fi
-exec /opt/zig/zig cc -target aarch64-macos.11.0 -fno-sanitize=undefined "${args[@]}"
+exec /opt/zig/zig cc -target aarch64-macos.11.0 -fno-sanitize=undefined -idirafter /opt/kiln/mac-include "${args[@]}"

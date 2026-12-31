@@ -1,5 +1,13 @@
 namespace kiln.choose
 
+/// 20 s: prefers a worker that already has the Rust release over one that must download it
+/// (measured on 30 December 2026, 24-core x86-64 Linux: Rust 1.95.0 install took 4.6–6.0 s
+/// end-to-end across 3 fresh runs — 1.5–2.9 s download, 3.0 s unpack/prepare, 0.1 s empty-crate
+/// check; 153–163 MB takes ~16 s at 100 Mbit/s and up to 19 s on a cold CDN). Never added when
+/// comparing a worker against the asking machine itself, so a worker still fetches the release
+/// for a team.
+pub const DOWNLOAD_PENALTY_SECONDS: f64 = 20.0
+
 /// A machine that could do a build, as the server knows it at this moment.
 @derive(Show)
 pub struct Machine {
@@ -11,6 +19,10 @@ pub struct Machine {
     pub closed: str = ""
     pub image: str = ""
     pub rusts: Vec<str> = []
+    /// Oldest stable Rust release this worker downloads on demand, or "" when it downloads none.
+    pub rust_from: str = ""
+    /// Releases this worker could not provide in the last 5 minutes, and why.
+    pub rust_failed: Vec<kiln.wire.RustFailed> = []
     pub targets: Vec<str> = []
     pub cores: u64
     /// How many processes want a core, over the last minute.
@@ -57,12 +69,34 @@ fn describe_closed(closed: str) -> str {
     }
 }
 
+fn needs_download(m: Machine, needs: Needs) -> bool {
+    !m.is_client && !m.rusts.contains(needs.rust)
+}
+
 /// Why a machine cannot do a build, or "".
 fn refusal(m: Machine, needs: Needs) -> str {
     if m.is_client { return "" }
     if !m.closed.is_empty() { return "${m.name} ${describe_closed(m.closed)}" }
     if !m.image.starts_with("${needs.image}-") { return "${m.name} does not have image ${needs.image}" }
-    if !m.rusts.contains(needs.rust) { return "${m.name} does not have Rust ${needs.rust}" }
+    if !m.rusts.contains(needs.rust) {
+        if m.rust_from.is_empty() {
+            return "${m.name} does not have Rust ${needs.rust}"
+        }
+        let .Some(wanted) = kiln.rust_release.parse(needs.rust) else {
+            return "${m.name} does not have Rust ${needs.rust}, and downloads only stable releases"
+        }
+        let .Some(min_rel) = kiln.rust_release.parse(m.rust_from) else {
+            return "${m.name} does not have Rust ${needs.rust}"
+        }
+        if !wanted.is_at_least(min_rel) {
+            return "${m.name} does not have Rust ${needs.rust}, and downloads ${min_rel.text()} and later"
+        }
+        for f in m.rust_failed {
+            if f.rust == needs.rust {
+                return "${m.name} could not get Rust ${needs.rust}: ${f.why}"
+            }
+        }
+    }
     if !m.targets.contains(needs.target) { return "${m.name} does not support target ${needs.target}" }
     ""
 }
@@ -76,6 +110,12 @@ fn is_better(a: Machine, b: Machine) -> bool {
     if a.finish_seconds == b.finish_seconds { busyness(a) < busyness(b) } else { a.finish_seconds < b.finish_seconds }
 }
 
+fn is_better_worker(a: Machine, b: Machine, needs: Needs) -> bool {
+    let af = a.finish_seconds + (if needs_download(a, needs) { DOWNLOAD_PENALTY_SECONDS } else { 0.0 })
+    let bf = b.finish_seconds + (if needs_download(b, needs) { DOWNLOAD_PENALTY_SECONDS } else { 0.0 })
+    if af == bf { busyness(a) < busyness(b) } else { af < bf }
+}
+
 /// The least busy machine among those that `choose` may pick. The log names it, to compare.
 pub fn least_busy(needs: Needs, machines: Vec<Machine>) -> Choice {
     let same = machines.clone()
@@ -83,9 +123,9 @@ pub fn least_busy(needs: Needs, machines: Vec<Machine>) -> Choice {
     choose(needs, same)
 }
 
-/// Picks the machine for a build. A build stays at its home, where it compiles only what changed. It leaves a home
-/// that cannot take it, or where it would wait for longer than it takes from nothing, when another machine should finish
-/// it sooner. A build without a home goes where it should be finished first.
+/// Picks the machine for a build. A build stays at its home when that home already has the Rust
+/// version and does not wait too long. Between workers, one that must download the release counts as
+/// finishing 20 s later; against the asking machine, the download does not count.
 pub fn choose(needs: Needs, machines: Vec<Machine>) -> Choice {
     let able: Vec<Machine> = []
     let refusals: Vec<str> = []
@@ -98,19 +138,26 @@ pub fn choose(needs: Needs, machines: Vec<Machine>) -> Choice {
         return .Nowhere(if refusals.is_empty() { "No workers are online" } else { std.text.join(refusals, "; ") })
     }
 
-    let best: Option<Machine> = .None
+    let best_worker: Option<Machine> = .None
+    let client_machine: Option<Machine> = .None
     for m in able {
         if needs.home is .Some(home) {
-            if m.name == home {
+            if m.name == home && !needs_download(m, needs) {
                 let waits_too_long = if needs.fresh_seconds is .Some(fresh) { m.wait_seconds > fresh } else { false }
                 if !waits_too_long { return if m.is_client { .Here("This machine already holds the warm build folder") } else { .On(m.name.clone()) } }
             }
         }
-        if best is .Some(b) { if !is_better(m, b) { continue } }
-        best = .Some(m.clone())
+        if m.is_client {
+            client_machine = .Some(m.clone())
+        } else {
+            if best_worker is .Some(b) { if !is_better_worker(m, b, needs) { continue } }
+            best_worker = .Some(m.clone())
+        }
     }
-    match best {
-        .Some(b) => if b.is_client { .Here("This machine is expected to finish faster") } else { .On(b.name) }
-        .None => .Nowhere("No workers are online")
+    match (best_worker, client_machine) {
+        (.Some(w), .Some(c)) => if is_better(c, w) { .Here("This machine is expected to finish faster") } else { .On(w.name) }
+        (.Some(w), .None) => .On(w.name)
+        (.None, .Some(_)) => .Here("This machine is expected to finish faster")
+        (.None, .None) => .Nowhere("No workers are online")
     }
 }

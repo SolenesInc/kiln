@@ -82,3 +82,67 @@ test "a build leaves a home that is off, or where it waits longer than a build f
     assert choose(at_home("a", .Some(60.0)), [full.clone(), worker("b", 70.0)]) == .On("a")
     assert choose(at_home("a", .None), [full.clone(), worker("b", 8.0)]) == .On("a")
 }
+
+fn downloader(name: str, rusts: Vec<str>, finish_seconds: f64) -> Machine {
+    Machine {
+        name: name.clone()
+        image: "ubuntu-24.04-1"
+        rusts: rusts.clone()
+        rust_from: "1.70.0"
+        targets: [LINUX.clone()]
+        cores: 16
+        load: 0.0
+        finish_seconds
+    }
+}
+
+test "refusal distinguishes older workers, non-stable, pre-1.70, and recently failed releases" {
+    let cases: Vec<(str, Machine, Choice)> = [
+        ("1.95.0", worker("old", 10.0), .Nowhere("old does not have Rust 1.95.0"))
+        ("1.95.0", downloader("box", ["1.100.0"], 10.0), .On("box"))
+        ("1.70.0", downloader("box", ["1.100.0"], 10.0), .On("box"))
+        ("1.69.0", downloader("box", ["1.100.0"], 10.0), .Nowhere("box does not have Rust 1.69.0, and downloads 1.70.0 and later"))
+        ("1.102.0-nightly", downloader("box", ["1.100.0"], 10.0), .Nowhere("box does not have Rust 1.102.0-nightly, and downloads only stable releases"))
+        ("1.101.0-beta.2", downloader("box", ["1.100.0"], 10.0), .Nowhere("box does not have Rust 1.101.0-beta.2, and downloads only stable releases"))
+        ("1.95.0", {
+            let m = downloader("box", ["1.100.0"], 10.0)
+            m.rust_failed = [kiln.wire.RustFailed { rust: "1.95.0", why: "HTTP 404" }]
+            m
+        }, .Nowhere("box could not get Rust 1.95.0: HTTP 404"))
+        // A release already installed on the worker is accepted even if it would otherwise be non-stable.
+        ("1.102.0-nightly", downloader("box", ["1.102.0-nightly"], 10.0), .On("box"))
+    ]
+    for (rust, m, want) in cases {
+        let n = Needs { image: "ubuntu-24.04", rust: rust.clone(), target: LINUX.clone() }
+        assert choose(n, [m.clone()]) == want
+    }
+}
+
+test "choose prefers a worker with the release by 20 s, drops home stickiness without it, and omits 20 s vs client" {
+    let n = Needs { image: "ubuntu-24.04", rust: "1.95.0", target: LINUX.clone() }
+    let cases: Vec<(Needs, Vec<Machine>, Choice)> = [
+        // Between two workers: `has` (25 s) beats `dl` (10 s + 20 s = 30 s).
+        (n.clone(), [downloader("dl", ["1.100.0"], 10.0), downloader("has", ["1.95.0"], 25.0)], .On("has"))
+        // Between two workers: `dl` (5 s + 20 s = 25 s) beats `has` (30 s).
+        (n.clone(), [downloader("dl", ["1.100.0"], 5.0), downloader("has", ["1.95.0"], 30.0)], .On("dl"))
+        // Against the asking machine: download penalty does NOT count, so `dl` (8 s) beats client (10 s).
+        (n.clone(), [downloader("dl", ["1.100.0"], 8.0), client(10.0)], .On("dl"))
+        // Against the asking machine: client (7 s) still beats `dl` (8 s) on raw expected finish.
+        (n.clone(), [downloader("dl", ["1.100.0"], 8.0), client(7.0)], .Here("This machine is expected to finish faster"))
+        // Home keeps the build only when it already has the version; after a Rust upgrade, `has` beats `home`.
+        (
+            Needs { image: "ubuntu-24.04", rust: "1.95.0", target: LINUX.clone(), home: .Some("home"), fresh_seconds: .Some(60.0) },
+            [downloader("home", ["1.100.0"], 10.0), downloader("has", ["1.95.0"], 25.0)],
+            .On("has")
+        )
+        // When `home` DOES have the version, home stickiness wins even over a faster worker.
+        (
+            Needs { image: "ubuntu-24.04", rust: "1.95.0", target: LINUX.clone(), home: .Some("home"), fresh_seconds: .Some(60.0) },
+            [downloader("home", ["1.95.0"], 90.0), downloader("other", ["1.95.0"], 5.0)],
+            .On("home")
+        )
+    ]
+    for (need, machines, want) in cases {
+        assert choose(need, machines) == want
+    }
+}

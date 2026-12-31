@@ -56,10 +56,12 @@ fn learn_build(mut db: bsqlite.Database, worker: str, e: kiln.wire.Ended, now: i
     let _ = db.exec_params("DELETE FROM learned WHERE at < ?1", [n(now - LOG_MS)])?
 }
 
+fn compiled_mode(mode: str, rust: str) -> str { "$mode@$rust" }
+
 fn add_compiled(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, c: kiln.wire.Crate, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = "INSERT INTO compiled(machine, name, id, mode, target, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET at = excluded.at"
-    let _ = db.exec_params(sql, [t(machine), t(c.name), t(c.id), t(wants.mode), t(wants.target), n(now)])?
-    // The files of a crate are there for every mode and target.
+    let _ = db.exec_params(sql, [t(machine), t(c.name), t(c.id), t(compiled_mode(wants.mode, wants.rust)), t(wants.target), n(now)])?
+    // The files of a crate are there for every mode, target, and Rust version.
     if !c.files.is_empty() { let _ = db.exec_params(sql, [t(machine), t(c.name), t(c.files), t("files"), t(""), n(now)])? }
 }
 
@@ -86,7 +88,7 @@ fn expect(mut db: bsqlite.Database, client: str, wants: kiln.wire.Ask, home: str
         let own: u64 = 0
         let lacks: u64 = 0
         for c in wants.crates {
-            if !has_compiled(mut db, store, c.name, c.id, wants.mode, wants.target)? { crates.push(times.lookup(c.name) ?? kiln.estimate.first_guess_ms(wants.mode, c.size)) }
+            if !has_compiled(mut db, store, c.name, c.id, compiled_mode(wants.mode, wants.rust), wants.target)? { crates.push(times.lookup(c.name) ?? kiln.estimate.first_guess_ms(wants.mode, c.size)) }
             if c.files.is_empty() { continue }
             own += c.size
             if !has_compiled(mut db, store, c.name, c.files, "files", "")? { lacks += c.size }

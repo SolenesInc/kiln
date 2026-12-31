@@ -112,7 +112,9 @@ if target_os == "linux":
         ("image/bin/mac-cc", 0o755, read_bytes(os.path.join(repo, "image/bin/mac-cc"))),
         ("image/bin/mac-cxx", 0o755, read_bytes(os.path.join(repo, "image/bin/mac-cxx"))),
         ("image/bin/mac-link", 0o755, read_bytes(os.path.join(repo, "image/bin/mac-link"))),
+        ("image/bin/rust-key.gpg", 0o644, read_bytes(os.path.join(repo, "image/bin/rust-key.gpg"))),
         ("image/bin/rust-objcopy-wrapper", 0o755, read_bytes(os.path.join(repo, "image/bin/rust-objcopy-wrapper"))),
+        ("image/bin/rust-toolchain", 0o755, read_bytes(os.path.join(repo, "image/bin/rust-toolchain"))),
         ("image/build.sh", 0o755, read_bytes(os.path.join(repo, "image/build.sh"))),
         ("image/ubuntu-24.04.lock", 0o644, read_bytes(os.path.join(repo, "image/ubuntu-24.04.lock"))),
     ]
@@ -1076,5 +1078,32 @@ printf 'keep-this-key\n' > "$kh/key"
 rm -rf "$prefix"
 [ "$(cat "$kh/key")" = "keep-this-key" ] || fail "KILN_HOME key was lost"
 ok "removing install prefix leaves KILN_HOME keys untouched"
+
+# 13. install.sh, read from a pipe as `curl | sh` does. The stub marks that it ran and hands `update` to the real kiln.
+idir="$work/install"
+mkdir -p "$idir/home" "$idir/tmp"
+make_archive "$idir/$asset" "0.2.0" "SCRIPT:#!/bin/sh
+[ \"\$1\" != update ] || { : > '$idir/ran'; exec '$kiln' \"\$@\"; }
+echo 'kiln 0.2.0'
+"
+printf '%s  %s\n' "$(sha256_of "$idir/$asset")" "$asset" > "$idir/SHA256SUMS"
+run_installer() { env -i HOME="$idir/home" TMPDIR="$idir/tmp" PATH="$PATH" KILN_DOWNLOAD_URL="file://$idir" sh 2>&1; }
+
+head -c "$(($(wc -c < "$repo/install.sh") - 6))" "$repo/install.sh" | run_installer > "$idir/out" || true
+[ ! -s "$idir/out" ] && [ ! -e "$idir/home/.local" ] || fail "a cut off install.sh did something: $(cat "$idir/out")"
+ok "install.sh that breaks off during the download runs nothing"
+
+cp "$idir/$asset" "$idir/good"
+printf 'x' >> "$idir/$asset"
+if out="$(run_installer < "$repo/install.sh")"; then fail "install.sh accepted a changed archive: $out"; fi
+printf '%s\n' "$out" | grep -qF "does not match its checksum" || fail "install.sh does not explain the changed archive: $out"
+[ ! -e "$idir/ran" ] && [ ! -e "$idir/home/.local" ] || fail "install.sh ran or installed a changed archive"
+ok "install.sh refuses a changed archive before running anything from it"
+
+mv "$idir/good" "$idir/$asset"
+out="$(run_installer < "$repo/install.sh")" || fail "install.sh failed: $out"
+[ "$("$idir/home/.local/share/kiln/bin/kiln" --version)" = "kiln 0.2.0" ] || fail "install.sh installed the wrong kiln: $out"
+[ -z "$(ls -A "$idir/tmp")" ] || fail "install.sh left files behind: $(ls -A "$idir/tmp")"
+ok "install.sh installs the release for this platform and cleans up"
 
 printf 'update-contract (%s/%s): %d checks passed\n' "$os_name" "$arch_name" "$pass"

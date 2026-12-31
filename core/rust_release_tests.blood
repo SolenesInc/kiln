@@ -1,0 +1,114 @@
+namespace kiln.rust_release
+
+test "Release parser accepts stable 1.minor.patch versions and formats from numbers" {
+    let valid: Vec<(str, u64, u64, str, str, str)> = [
+        ("1.0.0", 0, 0, "1.0.0", "rust-1.0.0", "channel-rust-1.0.0.toml")
+        ("1.69.0", 69, 0, "1.69.0", "rust-1.69.0", "channel-rust-1.69.0.toml")
+        ("1.70.0", 70, 0, "1.70.0", "rust-1.70.0", "channel-rust-1.70.0.toml")
+        ("1.84.1", 84, 1, "1.84.1", "rust-1.84.1", "channel-rust-1.84.1.toml")
+        ("1.95.0", 95, 0, "1.95.0", "rust-1.95.0", "channel-rust-1.95.0.toml")
+        ("1.99.1", 99, 1, "1.99.1", "rust-1.99.1", "channel-rust-1.99.1.toml")
+        ("1.100.0", 100, 0, "1.100.0", "rust-1.100.0", "channel-rust-1.100.0.toml")
+        ("1.1000.25", 1000, 25, "1.1000.25", "rust-1.1000.25", "channel-rust-1.1000.25.toml")
+    ]
+    for (raw, want_minor, want_patch, want_text, want_folder, want_manifest) in valid {
+        let .Some(r) = parse(raw) else { assert false; return }
+        assert r.minor() == want_minor
+        assert r.patch() == want_patch
+        assert r.text() == want_text
+        assert r.folder_name() == want_folder
+        assert r.manifest_name() == want_manifest
+    }
+}
+
+test "Release parser refuses non-stable, malformed, and traversal strings" {
+    let invalid: Vec<str> = [
+        ""
+        "stable"
+        "beta"
+        "nightly"
+        "nightly-2026-12-30"
+        "1.102.0-nightly"
+        "1.101.0-beta.2"
+        "1.95.0-dev"
+        "1.95.0+meta"
+        "1.95"
+        "1.95.0.1"
+        "1"
+        "2.0.0"
+        "0.70.0"
+        "01.70.0"
+        "1.070.0"
+        "1.70.00"
+        "1.-1.0"
+        "1.95.0 "
+        " 1.95.0"
+        "1.95.0\n"
+        "../../x"
+        "1.95.0/../.."
+        "1.95.0/x"
+        "1.95.0?x"
+        "1.95.0#x"
+        "1.9999999999.0"
+    ]
+    for raw in invalid {
+        assert parse(raw).is_none()
+    }
+}
+
+test "Release ordering and oldest threshold (1.70.0)" {
+    let min = oldest()
+    assert min.text() == "1.70.0"
+    let cases: Vec<(str, bool)> = [
+        ("1.0.0", false)
+        ("1.68.0", false)
+        ("1.69.9", false)
+        ("1.70.0", true)
+        ("1.70.1", true)
+        ("1.95.0", true)
+        ("1.100.0", true)
+    ]
+    for (raw, want) in cases {
+        let .Some(r) = parse(raw) else { assert false; return }
+        assert r.is_at_least(min) == want
+    }
+    let .Some(r95) = parse("1.95.0") else { assert false; return }
+    let .Some(r100) = parse("1.100.0") else { assert false; return }
+    let .Some(r95_1) = parse("1.95.1") else { assert false; return }
+    assert r95.cmp(r100) == .Less
+    assert r100.cmp(r95) == .Greater
+    assert r95.cmp(r95_1) == .Less
+    assert r95.cmp(r95) == .Equal
+    assert version_cmp("1.95.0", "1.100.0") == .Less
+}
+
+test "MinorChannel parser accepts 1.minor and refuses invalid strings" {
+    let .Some(c) = parse_minor_channel("1.95") else { assert false; return }
+    assert c.minor() == 95
+    assert c.text() == "1.95"
+    assert c.manifest_name() == "channel-rust-1.95.toml"
+    for bad in ["", "1", "1.95.0", "2.0", "01.95", "1.095", "stable", "nightly", "1.95/.."] {
+        assert parse_minor_channel(bad).is_none()
+    }
+}
+
+test "parse_rust_server accepts default, https mirrors, and loopback http; refuses unsafe URLs" {
+    assert parse_rust_server("") == .Some("https://static.rust-lang.org")
+    assert parse_rust_server("  ") == .Some("https://static.rust-lang.org")
+    assert parse_rust_server("https://mirror.example.com/") == .Some("https://mirror.example.com")
+    assert parse_rust_server("https://mirror.example.com/rust/") == .Some("https://mirror.example.com/rust")
+    assert parse_rust_server("http://127.0.0.1:8080/") == .Some("http://127.0.0.1:8080")
+    assert parse_rust_server("http://localhost:9000") == .Some("http://localhost:9000")
+    for bad in [
+        "http://static.rust-lang.org"
+        "http://10.0.0.1:8080"
+        "http://127.0.0.1:80@evil.example"
+        "https://user:pass@mirror.example.com"
+        "https://mirror.example.com?q=1"
+        "https://mirror.example.com#frag"
+        "file:///etc/passwd"
+        "https://"
+    ] {
+        assert parse_rust_server(bad).is_none()
+    }
+}

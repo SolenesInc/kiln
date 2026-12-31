@@ -45,3 +45,36 @@ test "every sandbox command disables nested user namespaces and applies per-buil
         }
     }
 }
+
+fn contains_subseq(args: Vec<str>, sub: Vec<str>) -> bool {
+    if sub.len() > args.len() { return false }
+    for i in 0..=(args.len() - sub.len()) {
+        let matched = true
+        for j in 0..sub.len() {
+            if args[i + j] != sub[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "sandbox mounts /opt from tmpfs with kiln, zig, and only the selected toolchain read-only" {
+    let p_img = Places { image: "/img", rust: "1.100.0", source: "/home/src", root: "/src", cargo: "/cargo" }
+    let cmd_img = fetch_command(p_img, "/src/Cargo.toml", .Normal)
+    assert contains_subseq(cmd_img, [
+        "--tmpfs", "/opt"
+        "--ro-bind", "/img/opt/kiln", "/opt/kiln"
+        "--ro-bind", "/img/opt/zig", "/opt/zig"
+        "--ro-bind", "/img/opt/rust-1.100.0", "/opt/rust-1.100.0"
+        "--remount-ro", "/opt"
+    ])
+    let p_ext = Places { image: "/img", rust: "1.95.0", rust_dir: "/worker/toolchains/img/rust-1.95.0", source: "/home/src", root: "/src", cargo: "/cargo" }
+    let cmd_ext = metadata_command(p_ext, "/src", .None, .Normal)
+    assert contains_subseq(cmd_ext, [
+        "--tmpfs", "/opt"
+        "--ro-bind", "/img/opt/kiln", "/opt/kiln"
+        "--ro-bind", "/img/opt/zig", "/opt/zig"
+        "--ro-bind", "/worker/toolchains/img/rust-1.95.0", "/opt/rust-1.95.0"
+        "--remount-ro", "/opt"
+    ])
+}

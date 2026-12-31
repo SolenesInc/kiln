@@ -32,6 +32,8 @@ struct Job {
     state: str
     code: u8
     why: str
+    /// What the worker is doing before cargo starts (e.g. downloading a Rust release), or "".
+    doing: str = ""
     /// The clients that wait for this build, by ticket, and when each last asked.
     clients: Map<str, i64>
     ended_at: i64
@@ -137,6 +139,7 @@ fn open(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, client: str, g:
     if !blocked_pre.is_empty() { fail Refusal { status: 409, why: closed_phrase(blocked_pre) } }
     if kiln.wire.key(body) != g.address.key { fail Refusal { status: 403, why: "ticket is for a different build request" } }
     let r = kiln.wire.parse_request(body, s.allow_http_fetch)?
+    if can_provide_rust(s, r.rust) is .Err(why) { fail Refusal { status: 400, why } }
     let pieces = missing(s, g.address.zone, r)
     let now = now_ms()
     let dir = build_dir(s, g.build)
@@ -230,6 +233,7 @@ fn progress(state: std.sync.Shared<std.sync.Mutex<State>>, s: Setup, g: kiln.wir
         messages_next
         code: job.code
         why: job.why.clone()
+        doing: job.doing.clone()
     }
 }
 
@@ -361,10 +365,19 @@ layer Api(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64
 
 fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kiln: $text") }
 
-fn run_job(s: Setup, id: u64, g: kiln.wire.Grant, kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>, fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>, stop: () -> bool from { stop }) -> (End, i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn run_job(
+    s: Setup
+    id: u64
+    g: kiln.wire.Grant
+    kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
+    fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
+    stop: () -> bool from { stop }
+    tell: (str) -> () from { tell }
+) -> (End, i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let request = try { stored_request(s, id)? } catch { _ => return (.Broken("worker lost the stored build request"), 0) }
     say("building #$id: cargo ${std.text.join(request.args, " ")} for ${request.target} in ${request.dir}")
-    build(s, Work { id, address: g.address.clone(), home: g.home.clone(), request, own_machine: g.own_machine }, kit_cache, fetch_locks, stop)
+    build(s, Work { id, address: g.address.clone(), home: g.home.clone(), request, own_machine: g.own_machine }, kit_cache, fetch_locks, tc_state, stop, tell)
 }
 
 /// Starts a build, unless another one works in its home. The server sends one at a time there, but it may have
@@ -410,6 +423,7 @@ fn run_one_build(
     state: std.sync.Shared<std.sync.Mutex<State>>
     kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
     fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
     wake: std.sync.Channel<u64>
     s: Setup
     server: Server
@@ -432,9 +446,11 @@ fn run_one_build(
     let (end, worked, warm_key): (End, i64, str) = if should_stop(state, id) {
         (End.Stopped, 0, "")
     } else if warm_job is .Some(wj) {
-        run_warm_job(job_setup, server, wj, kit_cache, fetch_locks, { => should_stop(state, id) })
+        run_warm_job(job_setup, server, wj, kit_cache, fetch_locks, tc_state, { => should_stop(state, id) })
     } else {
-        let (e, ms) = run_job(job_setup, id, job.grant, kit_cache, fetch_locks, { => should_stop(state, id) })
+        let (e, ms) = run_job(job_setup, id, job.grant, kit_cache, fetch_locks, tc_state, { => should_stop(state, id) }, { what =>
+            std.sync.Shared.with_mutex(state, { mut st => let _ = st.jobs.modify(id, { mut j => j.doing = what.clone() }) })
+        })
         (e, ms, "")
     }
     say("finished #$id in ${now_ms() - began} ms: $end (cargo $worked ms)")
@@ -447,25 +463,29 @@ fn run_one_build(
             (.None, false)
         }
         let blocked_reason = if ignore_cpu { st.hard_closed.clone() } else { st.closed.clone() }
-        let (moved, stop_why) = if end == .Stopped {
-            if recorded_stop is .Some(r) {
-                r
-            } else {
-                match cancelled {
-                    .Some(true) => (true, "preempted by a higher-priority build")
-                    .Some(false) => (false, "superseded by a newer commit")
-                    .None => if !blocked_reason.is_empty() { (true, closed_phrase(blocked_reason)) } else { (false, "client stopped polling") }
+        let (moved, stop_why) = match end {
+            .Moved(why) => (true, why.clone())
+            .Stopped => {
+                if recorded_stop is .Some(r) {
+                    r
+                } else {
+                    match cancelled {
+                        .Some(true) => (true, "preempted by a higher-priority build")
+                        .Some(false) => (false, "superseded by a newer commit")
+                        .None => if !blocked_reason.is_empty() { (true, closed_phrase(blocked_reason)) } else { (false, "client stopped polling") }
+                    }
                 }
             }
-        } else {
-            (false, "")
+            _ => (false, "")
         }
         let end_why = ""
         let _ = st.jobs.modify(id, { mut j =>
+            j.doing = ""
             match end {
                 .Done => j.state = "done"
                 .Skipped => j.state = "done"
                 .Failed(code) => { j.state = "failed"; j.code = code; end_why = "cargo exited with status $code" }
+                .Moved(why) => { j.state = "moved"; j.why = why.clone(); end_why = why.clone() }
                 .Broken(why) => { j.state = "broken"; j.why = why.clone(); end_why = why.clone() }
                 .Stopped => {
                     j.state = if moved { "moved" } else { "broken" }
@@ -496,6 +516,9 @@ fn run_one_build(
         let gone = prune(s, { home => std.sync.Shared.with_mutex(state, { mut st => discard_home(st, s, home) }) })?
         std.sync.Shared.with_mutex(state, { mut st => for a in gone { st.dropped.push(a.clone()) } })
     } catch { std.sys.IoError { path, kind } => say("could not prune cache at $path ($kind)") }
+    try {
+        prune_toolchains(s, tc_state)?
+    } catch { std.sys.IoError { path, kind } => say("could not prune toolchains at $path ($kind)") }
     std.sync.Shared.with_mutex(state, { mut st => st.pruning = false })
 }
 
@@ -506,6 +529,7 @@ fn dispatch_builds(
     state: std.sync.Shared<std.sync.Mutex<State>>
     kit_cache: std.sync.Shared<std.sync.Mutex<KitCache>>
     fetch_locks: std.sync.Shared<std.sync.Mutex<FetchLocks>>
+    tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>
     line: std.sync.Channel<u64>
     wake: std.sync.Channel<u64>
     s: Setup
@@ -526,7 +550,7 @@ fn dispatch_builds(
             while !still.is_empty() {
                 if (try still.pop_linear()).ok() is .Some(t) { active.push_linear(move t) }
             }
-            active.push_linear(fork { run_one_build(id, state, kit_cache, fetch_locks, wake, s, server) })
+            active.push_linear(fork { run_one_build(id, state, kit_cache, fetch_locks, tc_state, wake, s, server) })
         }
     }
 }
@@ -575,7 +599,7 @@ fn check_refs_loop(state: std.sync.Shared<std.sync.Mutex<State>>, refs_ch: std.s
 }
 
 /// Tells the server every few seconds, and at once after each build, what this worker does.
-fn report(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64>, refs_sink: std.sync.Sink<kiln.wire.CheckRef>, wake: std.sync.Channel<u64>, s: Setup, server: Server, url: str, rusts: Vec<str>, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn report(state: std.sync.Shared<std.sync.Mutex<State>>, tc_state: std.sync.Shared<std.sync.Mutex<ToolchainsState>>, line: std.sync.Sink<u64>, refs_sink: std.sync.Sink<kiln.wire.CheckRef>, wake: std.sync.Channel<u64>, s: Setup, server: Server, url: str, cgroup: str) needs { http.Client, kiln.machine.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let answered = false
     let failed = ""
     let cores = kiln.machine.Native.cores().to_u64()
@@ -616,7 +640,9 @@ fn report(state: std.sync.Shared<std.sync.Mutex<State>>, line: std.sync.Sink<u64
         let beat = kiln.wire.Beat {
             url: url.clone()
             image: s.image_id.clone()
-            rusts: rusts.clone()
+            rusts: available_rusts(s)
+            rust_from: if s.can_download_rust { kiln.rust_release.OLDEST_TEXT.clone() } else { "" }
+            rust_failed: recent_failures(tc_state, now)
             targets: ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
             cores
             places: s.places
@@ -709,6 +735,7 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
     // Builds of an earlier run ended with it. Their ids are not known any more.
     std.sys.Fs.remove_tree("${s.folder}/builds")?
     clean_fetch_temps(s.folder)
+    clean_toolchains(s)
     let state = std.sync.Shared.new_mutex(State {
         permits: Map.new()
         jobs: Map.new()
@@ -736,6 +763,8 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
     defer std.sync.Shared.release_mutex(move kit_cache)
     let fetch_locks = std.sync.Shared.new_mutex(FetchLocks.new())
     defer std.sync.Shared.release_mutex(move fetch_locks)
+    let tc_state = std.sync.Shared.new_mutex(ToolchainsState.new())
+    defer std.sync.Shared.release_mutex(move tc_state)
     let line: std.sync.Channel<u64> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move line)
     let sink = line.sink()
@@ -758,11 +787,11 @@ pub fn serve(s: Setup, server: Server, address: u32, port: u16, url: str, rusts:
             }
         }
         defer std.tasks.Task.cancel(move mbx_proxy)
-        let builds = fork { dispatch_builds(state, kit_cache, fetch_locks, line, wake, build_setup, server) }
+        let builds = fork { dispatch_builds(state, kit_cache, fetch_locks, tc_state, line, wake, build_setup, server) }
         defer std.tasks.Task.cancel(move builds)
         let ref_checker = fork { check_refs_loop(state, refs_ch, wake, s) }
         defer std.tasks.Task.cancel(move ref_checker)
-        let reports = fork { report(state, report_sink, refs_sink, wake, s, server, url, rusts, cgroup) }
+        let reports = fork { report(state, tc_state, report_sink, refs_sink, wake, s, server, url, cgroup) }
         defer std.tasks.Task.cancel(move reports)
         provide { Api(state, sink, s, server) } {
             say("worker listening on $url (image ${s.image_id})")

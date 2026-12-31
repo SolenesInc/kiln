@@ -677,3 +677,72 @@ test "own-machine preemption has no livelock with remote landings, protects byst
         assert exp_workstation < 0.90
     }
 }
+
+test "beat preserves rust_from and rust_failed (F9) and compiled crates are tracked per Rust version (F10)" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-rust-store-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 1_200_000)?
+        defer db.close()
+
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+
+        // Worker reports rust_from = "1.70.0" and one failed release; beat() must preserve both.
+        let b = test_beat(1, "", "", [], [], [])
+        b.rust_from = "1.70.0"
+        b.rust_failed = [kiln.wire.RustFailed { rust: "1.94.0", why: "HTTP 404" }]
+        b.results = .Some([])
+        let _ = beat(mut db, w, b, 1_200_000)?
+
+        let st = status(mut db, 1_200_100)?
+        assert st.workers.len() == 1
+        assert st.workers[0].beat.rust_from == "1.70.0"
+        assert st.workers[0].beat.rust_failed.len() == 1 && st.workers[0].beat.rust_failed[0].rust == "1.94.0"
+
+        // Asking for downloadable 1.95.0 succeeds; asking for failed 1.94.0 or nightly refuses with reason.
+        let ask95 = test_ask("rust-95", "/wt-r", "user")
+        ask95.rust = "1.95.0"
+        let t95 = ask(mut db, c, ask95, "tk-95", 1_200_200)?
+        assert t95.state == "yours" && t95.worker == "box"
+        leave(mut db, c, t95.ask.to_i64(), 1_200_250)?
+
+        let ask94 = test_ask("rust-94", "/wt-r", "user")
+        ask94.rust = "1.94.0"
+        let t94 = ask(mut db, c, ask94, "tk-94", 1_200_300)?
+        assert t94.state == "none" && t94.why == "box could not get Rust 1.94.0: HTTP 404"
+
+        let ask_nightly = test_ask("rust-n", "/wt-r", "user")
+        ask_nightly.rust = "1.102.0-nightly"
+        let tn = ask(mut db, c, ask_nightly, "tk-n", 1_200_350)?
+        assert tn.state == "none" && tn.why == "box does not have Rust 1.102.0-nightly, and downloads only stable releases"
+
+        // F10: crate compiled under 1.100.0 is NOT treated as compiled under 1.95.0.
+        let ask100 = test_ask("f10-100", "/wt-f10", "user")
+        ask100.rust = "1.100.0"
+        ask100.crates = [kiln.wire.Crate { name: "heavy", id: "1.0.0", size: 500_000 }]
+        let t100 = ask(mut db, c, ask100.clone(), "tk-f10-100", 1_200_400)?
+        let g100 = grant(mut db, w, "tk-f10-100")?
+        let b_done = test_beat(1, "", "", [], [kiln.wire.Ended { build: g100.build, kept: true, ms: 5000 }], [])
+        b_done.rust_from = "1.70.0"
+        let _ = beat(mut db, w, b_done, 1_201_000)?
+
+        // Same crate on 1.100.0 -> already compiled (compiling == 0.0).
+        let ask100_again = test_ask("f10-100-b", "/wt-f10", "user")
+        ask100_again.rust = "1.100.0"
+        ask100_again.crates = [kiln.wire.Crate { name: "heavy", id: "1.0.0", size: 500_000 }]
+        let t100_b = ask(mut db, c, ask100_again, "tk-f10-100b", 1_201_100)?
+        leave(mut db, c, t100_b.ask.to_i64(), 1_201_110)?
+        let runs_same = log(mut db, 1_201_120)?.runs
+        assert runs_same[runs_same.len() - 1].machines[0].compiling == 0.0
+
+        // Same crate on 1.95.0 -> must compile again (compiling > 0.0)!
+        let ask95_b = test_ask("f10-95-b", "/wt-f10", "user")
+        ask95_b.rust = "1.95.0"
+        ask95_b.crates = [kiln.wire.Crate { name: "heavy", id: "1.0.0", size: 500_000 }]
+        let t95_b = ask(mut db, c, ask95_b, "tk-f10-95b", 1_201_200)?
+        leave(mut db, c, t95_b.ask.to_i64(), 1_201_210)?
+        let runs_diff = log(mut db, 1_201_220)?.runs
+        assert runs_diff[runs_diff.len() - 1].machines[0].compiling > 0.0
+    }
+}

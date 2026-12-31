@@ -140,7 +140,8 @@ cmd_publish() {
   local lin="$dir/kiln-linux-x86_64.tar.gz"
   local mac="$dir/kiln-macos-arm64.tar.gz"
   local sums="$dir/SHA256SUMS"
-  [ -f "$lin" ] && [ -f "$mac" ] && [ -f "$sums" ] || die "publish: missing verified assets in $dir"
+  local installer="$dir/install.sh"
+  [ -f "$lin" ] && [ -f "$mac" ] && [ -f "$sums" ] && [ -f "$installer" ] || die "publish: missing verified assets in $dir"
 
   # Re-verify tag ref has not moved before creating or modifying any draft.
   cmd_verify_tag_ref --repo "$repo" --tag "$tag" --commit "$commit"
@@ -177,11 +178,18 @@ else:
   body="$(cat <<EOF
 Native release packages for kiln ${tag}.
 
+Install the latest release, or update to it:
+
+\`\`\`sh
+curl -fsSL https://github.com/${repo}/releases/latest/download/install.sh | sh
+\`\`\`
+
 ### Assets
 
 - \`kiln-linux-x86_64.tar.gz\` — Linux x86_64 client, \`cargo\` wrapper, and worker build-image recipe
 - \`kiln-macos-arm64.tar.gz\` — macOS arm64 client and \`cargo\` wrapper
 - \`SHA256SUMS\` — SHA-256 checksums for both archives
+- \`install.sh\` — downloads, verifies and installs the archive for your platform
 
 ### Checksums
 
@@ -249,30 +257,33 @@ EOF
   upload_asset "$lin" "application/gzip"
   upload_asset "$mac" "application/gzip"
   upload_asset "$sums" "text/plain; charset=utf-8"
+  upload_asset "$installer" "text/plain; charset=utf-8"
 
   # Verify the exact uploaded asset list and byte sizes on the draft before publishing.
-  local lin_sz mac_sz sums_sz
+  local lin_sz mac_sz sums_sz installer_sz
   lin_sz="$(wc -c < "$lin" | tr -d ' ')"
   mac_sz="$(wc -c < "$mac" | tr -d ' ')"
   sums_sz="$(wc -c < "$sums" | tr -d ' ')"
+  installer_sz="$(wc -c < "$installer" | tr -d ' ')"
 
   local rel_json
   rel_json="$(gh api "repos/${repo}/releases/${draft_id}")"
   python3 -c '
 import json, sys
-lin_sz, mac_sz, sums_sz = [int(x) for x in sys.argv[1:4]]
+lin_sz, mac_sz, sums_sz, installer_sz = [int(x) for x in sys.argv[1:5]]
 rel = json.load(sys.stdin)
 if not rel.get("draft"):
     sys.exit("publish-release.sh: expected release to remain a draft prior to final verification")
 want = {
     "SHA256SUMS": sums_sz,
+    "install.sh": installer_sz,
     "kiln-linux-x86_64.tar.gz": lin_sz,
     "kiln-macos-arm64.tar.gz": mac_sz,
 }
 got = {a["name"]: a["size"] for a in rel.get("assets", [])}
 if len(rel.get("assets", [])) != len(want) or got != want:
     sys.exit(f"publish-release.sh: draft assets mismatch: got {got!r}, expected {want!r}")
-' "$lin_sz" "$mac_sz" "$sums_sz" <<< "$rel_json"
+' "$lin_sz" "$mac_sz" "$sums_sz" "$installer_sz" <<< "$rel_json"
 
   # Final moving-ref check immediately before making the release visible.
   cmd_verify_tag_ref --repo "$repo" --tag "$tag" --commit "$commit"
