@@ -423,6 +423,7 @@ strip_components = 2              # optional; default 0
   - Compilation variables (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_PROFILE_*`, `CARGO_TARGET_*_RUSTFLAGS`) and names listed in `kiln.toml`'s `env` enter the build request.
   - Cargo workspace `[env]` entries are resolved on the client from the invocation directory when running `cargo run` or `cargo test` (matching Cargo's precedence without sending host environment values to the worker).
   - `CARGO_INCREMENTAL` stays local to your client and does not enter the cache key.
+  - `env!("CARGO_MANIFEST_DIR")` compiles to a path below `/src`, which does not exist on your computer. A test that opens files next to its crate must read the variable when it runs, with `std::env::var("CARGO_MANIFEST_DIR")`: `cargo test` and `cargo run` set it to the real folder. `include_str!` and `include_bytes!` need no change.
   - `CARGO_BUILD_TARGET` triggers local fallback (pass `--target <triple>` instead).
   - Your personal `~/.cargo/config.toml` never leaves your machine. Put shared build flags in the repository's `.cargo/config.toml`.
   - Control routing with `KILN=local` (force local Cargo), `KILN=remote` (always ask a worker), `KILN_PRIORITY=landing` (run ahead of normal and warm builds), `KILN_HOME` (override `~/.kiln`), and `KILN_SERVER` (override saved server URL).
