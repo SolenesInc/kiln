@@ -1,0 +1,1 @@
+The benchmark page no longer says that kiln stops with an error on delta and nextest. Releases after 0.3.2 build both on your Mac once the Linux worker fails, which works but saves no time. The measured tables are unchanged.
