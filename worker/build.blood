@@ -356,40 +356,41 @@ fn build_steps(
 @derive(std.Json)
 struct Message { reason: str }
 
-/// Classifies a nonzero build exit as `.Broken` (worker cannot run this build, so the client
-/// falls back to local Cargo) or `.Failed` (project error). On Mac cross-builds, when Cargo
-/// recorded no Rust compile error and a failed build script printed Clang's `fatal error: ... not found`,
-/// returns `.Broken` so the Mac client builds locally with Apple's SDK.
+/// Classifies a nonzero build exit as `.Broken` (the worker cannot run this build, so the client falls back to local
+/// Cargo) or `.Failed` (the project's own error). A Mac cross-build is `.Broken` in two cases:
+/// - rustc refused inline assembly. A proc macro or build script that asks which machine it runs on writes assembly for
+///   the worker, and writes the right one on the Mac. Other errors beside it do not matter: the Mac shows those again.
+/// - A build script failed, and rustc reported no error. Build scripts see the worker's C headers and tools instead of
+///   Apple's.
+/// A project that is wrong by itself in one of these ways fails on the Mac too, and says the same there.
 pub fn classify_build_failure(target: str, code: u8, log: str, messages: str) -> End {
     if log.starts_with("bwrap: ") || log.starts_with("chrt: ") || log.starts_with("nice: ") {
         return .Broken("sandbox failed to start: ${last_line(log)}")
     }
     if target != "aarch64-apple-darwin" { return .Failed(code) }
+    let rust_error = false
     for line in messages.lines() {
-        if line.contains("\"reason\":\"compiler-message\"") && line.contains("\"level\":\"error") { return .Failed(code) }
+        if !line.contains("\"reason\":\"compiler-message\"") || !line.contains("\"level\":\"error") { continue }
+        if refuses_assembly(line) { return .Broken("rustc refused inline assembly in the Mac cross-build") }
+        rust_error = true
     }
-    let lines = kiln.wire.strip_ansi(log).lines()
-    for line in lines {
-        if !line.starts_with(" ") && !line.starts_with("\t") && line.starts_with("error: could not compile ") {
-            return .Failed(code)
-        }
+    if rust_error { return .Failed(code) }
+    let script = ""
+    for line in kiln.wire.strip_ansi(log).lines() {
+        if line.starts_with("error: could not compile ") { return .Failed(code) }
+        if script.is_empty() && line.starts_with(SCRIPT_FAILED) { script = line[SCRIPT_FAILED.len()..line.len()] }
     }
-    let in_build_err = false
-    for line in lines {
-        let unindented = !line.is_empty() && !line.starts_with(" ") && !line.starts_with("\t")
-        if unindented {
-            in_build_err = line.starts_with("error: failed to run custom build command for ")
-                || (in_build_err && line == "Caused by:")
-            continue
-        }
-        if in_build_err && (try line.find("fatal error: ")).ok() is .Some(at) {
-            let msg = line[at..line.len()].trim()
-            if msg.ends_with(" not found") {
-                return .Broken("Mac cross-build has no Apple SDK: $msg")
-            }
-        }
-    }
-    .Failed(code)
+    if script.is_empty() { return .Failed(code) }
+    .Broken("the build script of $script failed in the Mac cross-build")
+}
+
+const SCRIPT_FAILED: str = "error: failed to run custom build command for "
+
+/// Whether a compiler error is about inline assembly: a register that the target does not have, or text that its
+/// assembler does not take. The quotes are part of the JSON, so text inside a message does not match.
+fn refuses_assembly(line: str) -> bool {
+    line.contains("\"file_name\":\"<inline asm>\"")
+        || (line.contains("\"message\":\"invalid register ") && line.contains(": unknown register"))
 }
 
 @derive(std.Json)

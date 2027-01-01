@@ -634,8 +634,8 @@ E
 rm -rf "$JEM_P" "$T/cc-args"
 ok "Mac project depending on tikv-jemalloc-sys compiles through a worker"
 
-# Missing Apple SDK header on a Mac cross-build falls back to local Cargo with a clear reason,
-# while ordinary Rust errors, C syntax errors, and logged header probes fail at once.
+# A build script that fails on a Mac cross-build, such as on a missing Apple SDK header, falls back to local Cargo with
+# a clear reason, while ordinary Rust errors fail at once.
 APPLE_P="$T/mac-apple-hdr"
 mkdir -p "$APPLE_P/src"
 (
@@ -657,12 +657,13 @@ E
   printf 'fn main() { println!("local-ok"); }\n' >src/main.rs
   cargo_mac build --bin applehdr
 )
-has "Building on box"; has "Building locally."; has "CoreFoundation/CoreFoundation.h"; has "Apple SDK"
+has "Building on box"; has "Building locally."; has "CoreFoundation/CoreFoundation.h"; has 'the build script of `applehdr v0.1.0'
 
-# Ordinary C syntax error in build script -> fails at once without local fallback.
-printf 'not_a_type broken = ;\n' >"$APPLE_P/src/need_apple.c"
+# A build script that is wrong by itself runs again locally, and its error is the last word there too.
+printf 'fn main() { panic!("wrong everywhere"); }\n' >"$APPLE_P/build.rs"
 fails bash -c 'cd "$1" && KILN_HOME="$2" PATH="$3" cargo build --bin applehdr >"$4" 2>&1' _ "$APPLE_P" "$T/client" "$T/bin:$T/mac-bin:$plain_path" "$T/out"
-has "Building on box"; lacks "Building locally."
+has "Building on box"; has "Building locally."
+sed -i '1,/Building locally\./d' "$T/out"; has "wrong everywhere"
 
 # Failing Apple header probe that build.rs logs as warnings and ignores + ordinary Rust compile error -> fails at once.
 cat >"$APPLE_P/build.rs" <<'E'
@@ -688,7 +689,59 @@ printf 'compile_error!("fatal error: '\''CoreFoundation/CoreFoundation.h'\'' fil
 fails bash -c 'cd "$1" && KILN_HOME="$2" PATH="$3" cargo build --bin applehdr >"$4" 2>&1' _ "$APPLE_P" "$T/client" "$T/bin:$T/mac-bin:$plain_path" "$T/out"
 has "Building on box"; has "CoreFoundation/CoreFoundation.h"; lacks "Building locally."
 rm -rf "$APPLE_P"
-ok "missing Apple SDK header falls back to local Cargo with a clear reason while ordinary project errors fail at once"
+ok "a failed Mac build script falls back to local Cargo with a clear reason while Rust errors fail at once"
+
+# zlib 1.1.12 hides fdopen behind a macro, which zig's Mac headers do not survive. dandavison/delta builds it.
+ZLIB_P="$T/mac-zlib"
+mkdir -p "$ZLIB_P/src"
+(
+  cd "$ZLIB_P"; git init -q .
+  printf '/target/\n' >.gitignore
+  printf 'image = "ubuntu-24.04"\n' >kiln.toml
+  printf '[package]\nname = "maczlib"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nlibz-sys = { version = "=1.1.12", features = ["static"] }\n' >Cargo.toml
+  printf 'fn main() { assert!(!unsafe { libz_sys::zlibVersion() }.is_null()); println!("zlib-ok"); }\n' >src/main.rs
+  cargo_mac run
+)
+has "Building on box"; has "Building locally."; has 'the build script of `libz-sys v1.1.12`'; has "zlib-ok"
+rm -rf "$ZLIB_P"
+ok "a Mac build whose C code does not compile with zig's headers falls back to local Cargo"
+
+# A proc macro that writes assembly for the machine it runs on, as usdt's does for cargo-nextest.
+ASM_P="$T/mac-asm"
+mkdir -p "$ASM_P/src" "$ASM_P/probe/src"
+(
+  cd "$ASM_P"; git init -q .
+  printf '/target/\n' >.gitignore
+  printf 'image = "ubuntu-24.04"\n' >kiln.toml
+  printf '[package]\nname = "macasm"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nprobe = { path = "probe" }\n' >Cargo.toml
+  printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n' >probe/Cargo.toml
+  cat >probe/src/lib.rs <<'E'
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn fire(_: TokenStream) -> TokenStream {
+    let register = if cfg!(target_arch = "x86_64") { "rdi" } else { "x0" };
+    format!("unsafe {{ std::arch::asm!(\"nop\", in(\"{register}\") 1u64) }}").parse().unwrap()
+}
+#[proc_macro]
+pub fn note(_: TokenStream) -> TokenStream {
+    let text = if cfg!(target_os = "linux") { ".pushsection .note.probe, \\\"\\\", \\\"note\\\"\\n.popsection" } else { "nop" };
+    format!("unsafe {{ std::arch::asm!(\"{text}\") }}").parse().unwrap()
+}
+E
+  printf 'fn main() { probe::fire!(); println!("asm-ok"); }\n' >src/main.rs
+  cargo_mac run
+)
+has "Building on box"; has "Building locally."; has "rustc refused inline assembly"; has "asm-ok"
+# Text that the Mac's assembler does not take, with no register in it.
+printf 'fn main() { probe::note!(); println!("note-ok"); }\n' >"$ASM_P/src/main.rs"
+(cd "$ASM_P"; cargo_mac run)
+has "Building on box"; has "Building locally."; has "rustc refused inline assembly"; has "note-ok"
+# A tool that reads the JSON messages of this build, which succeeds, sees no error in them.
+echo '// again' >>"$ASM_P/src/main.rs"
+(cd "$ASM_P"; cargo_mac build --message-format=json)
+has "Building on box"; has "Building locally."; has '"success":true'; lacks '"level":"error"'
+rm -rf "$ASM_P"
+ok "a Mac build with the worker's own assembly in it falls back to local Cargo"
 
 # Client-local KILN_MAC_LINK_SECTCREATE: never sent in Request, re-links locally from Kept kit when section file changes, fails loudly when missing.
 printf 'sync-v1\n' >"$T/sync.section"

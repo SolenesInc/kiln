@@ -24,7 +24,7 @@ Joining an existing team server? Start with [Set up kiln on your machine](docs/c
 
 **No private network is required.** Your computer and the workers only need to reach the kiln server over HTTPS. When both machines can reach each other directly (over encrypted UDP or on a private network), files move straight between them. When firewalls or NATs block a direct connection, files pass through the server encrypted end to end, and the server cannot read them.
 
-If kiln cannot build something, your own Cargo does.
+If kiln cannot build something, your own Cargo does. For example, when a build script or inline assembly in a Mac build fails on the Linux worker, kiln says so and builds the project on your Mac. An ordinary compile error in Rust code is reported right away, without a second build.
 
 ## What you need to run kiln
 

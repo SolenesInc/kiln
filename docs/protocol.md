@@ -300,10 +300,9 @@ sequenceDiagram
   sends `POST /v1/asks/{ask}/lost`, and goes on with the worker that the answer names (printing a new route line
   when the next worker takes over). The person who typed the command does nothing. See "Another worker" below.
 - `failed`: cargo ended with an error. The client exits with cargo's status. Only successful builds are kept.
-- `broken`: the worker could not run the build, for example because a crate could not be downloaded or because a
-  Mac cross-build's build script failed with Clang's `fatal error: ... not found` while Cargo recorded no Rust
-  compile error (ordinary Rust errors and C syntax errors still end as `failed`). The client explains why and
-  builds locally.
+- `broken`: the worker could not run the build, for example because a crate could not be downloaded, or because a
+  Mac cross-build failed in a way that only the worker may cause (see "Failures that only the worker may cause"
+  below). The client explains why and builds locally.
 
 Every kiln-owned Cargo status line uses the Cargo status format (`Kiln` padded to 12 columns, bold green when
 color is enabled, suppressed by `--quiet`). `Kiln Building on <worker>` and `Kiln Using cached build from <worker>`
@@ -815,9 +814,20 @@ linked Mach-O outputs while still invalidating on tampering, mode changes, or mi
 compiled by zig (`image/bin/mac-cc` and `image/bin/mac-cxx`, isolating `--version` probes in `/tmp`, passing
 `-idirafter /opt/kiln/mac-include` for compatibility stubs such as a minimal `<sys/syscall.h>` used by `jemalloc`
 after disabling deprecated macOS `syscall(2)`, and defining `_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=1` for
-C++), without Apple's headers. When a Mac build script fails with Clang's `fatal error: ... not found` (and Cargo
-recorded no Rust compile error), the worker reports `broken` with that line so the Mac client falls back to local
-Cargo cleanly.
+C++), without Apple's headers.
+
+**Failures that only the worker may cause (`classify_build_failure` in `worker/build.blood`).** Build scripts and
+proc macros run on the x86-64 Linux worker, so a project that builds on a Mac can fail there. The worker reports
+`broken`, and the client builds with its own Cargo, in two cases:
+
+- A build script failed and rustc reported no error. zig's C headers are not Apple's, so C code can fail to compile
+  only there.
+- rustc refused inline assembly, because of an unknown register or because the assembler does not take the text. A
+  proc macro such as `usdt`'s writes assembly for the machine that it runs on.
+
+A project that is wrong by itself in one of these ways runs a second time and prints its error there too. Every other
+Rust compile error ends as `failed` and is never built twice, because people make those all day. With
+`--message-format=json`, the client holds error messages until the worker's build ends, and drops them on `broken`.
 
 **Allowed Mac linker options (`core/mac_link.blood`).** The client never passes unknown options, compiler flags,
 `-L`/`-F` search paths, raw host paths, `@response` files, or non-object source files (`IN/*.c`, etc.) to `cc`.

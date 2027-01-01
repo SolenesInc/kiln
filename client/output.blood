@@ -196,7 +196,7 @@ pub fn format_short_diagnostic(o: Output, cm: CompilerMsg) -> str {
 
 /// Processes one complete JSON line from cargo's stdout (`messages`).
 /// When `emit_artifacts` is false (during a live build before binaries are placed on disk),
-/// non-diagnostic JSON lines are appended to `deferred` instead of written to stdout immediately.
+/// non-diagnostic JSON lines, and errors in the `json` format, are appended to `deferred` instead of written to stdout immediately.
 pub fn Output.handle_message_line(
     o: Output
     line: str
@@ -227,7 +227,9 @@ pub fn Output.handle_message_line(
             }
             .Json => {
                 let out_line = o.rewrite_json_line(line)
-                o.write_stdout("$out_line\n")
+                // The build may still go to the local cargo. A tool that reads these must not see an error from a worker then.
+                let is_error = (try std.json.decode<CompilerMsg>(line)).ok() is .Some(cm) && cm.message.level.starts_with("error")
+                if is_error && !emit_artifacts { deferred.push(out_line) } else { o.write_stdout("$out_line\n") }
             }
         }
         return
@@ -243,7 +245,7 @@ pub fn Output.handle_message_line(
     }
 }
 
-/// Emits deferred non-diagnostic JSON lines (after binaries are placed on disk, or on compile failure).
+/// Emits deferred JSON lines (after binaries are placed on disk, or on compile failure).
 pub fn Output.flush_deferred(o: Output, deferred: Vec<str>) needs { std.sys.Stdio } {
     for line in deferred {
         o.write_stdout("$line\n")
