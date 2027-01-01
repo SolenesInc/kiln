@@ -2,6 +2,9 @@
 # What a change must pass before it lands: kiln builds, and keeps its promises end to end.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A newer blood on the machine refuses an older pin unless the version is named.
+pin="$(awk -F'"' '/^ *toolchain:/ { print $2; exit }' package.blood)"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-${pin:?gate: package.blood pins no toolchain}}"
 folder="${KILN_GATE_FOLDER:-kiln-gate}"        # in the home folder of the machine that runs the last test
 blood check
 blood test
