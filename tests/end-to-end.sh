@@ -2435,6 +2435,9 @@ bash "$here/tests/tunnel-e2e.sh" "$kiln" "$images"
 # CI read-only proxy, reader role, and client CI pickup (C57, C58, C59, C60).
 bash "$here/tests/ci-proxy-e2e.sh" "$kiln" "$images"
 
+# Many new projects at once, on a server with a day of earlier builds.
+bash "$here/tests/burst-e2e.sh" "$kiln" "$images"
+
 mkdir -p "$T/incr-bin"
 cat >"$T/incr-bin/cargo" <<SH
 #!/bin/sh

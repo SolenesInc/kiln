@@ -8,6 +8,12 @@ const LEFT_MS: i64 = 30_000
 /// How long the client whose turn it is may take to reach the worker, before the next one gets the turn.
 const OPEN_MS: i64 = 30_000
 const DAY_MS: i64 = 86_400_000
+/// Each request looks for builds that finished without an ask no further back than this. Workers report every 3 s, so
+/// each build is seen about 20 times. A start of the server looks at all of them.
+const JUST_FINISHED_MS: i64 = 60_000
+/// How many asks a request drops at once. A restart gives all asks the same time, so a day later they all end together:
+/// 8,897 of them took 350 ms in one request (1 January 2027), and 200 take 12 ms. The next requests drop the others.
+const OLD_ASKS: i64 = 200
 /// A machine's load is an average over a minute, so a build counts beside it for that long.
 const LOAD_MS: i64 = 60_000
 /// How long a worker that a client could not reach is not offered to that client again. Each try costs the client
@@ -31,6 +37,38 @@ pub struct Machine { pub name: str, pub role: str, pub zone: str, pub net: str =
 fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
 
 fn n(i: i64) -> bsqlite.OwnedVal { .Int(i) }
+
+/// Deletes what `find` finds: the columns of each row are the parameters of `delete`, which has to name its rows with `=`.
+/// For `<`, `IN` or a subquery, bsqlite's DELETE reads every row of the table, and for builds that includes each ask's
+/// text. With the 8,854 builds of one day (150 MB, 1 January 2027) that took 43 ms for each request, and this takes 5 us.
+fn delete_found(mut db: bsqlite.Database, find: str, params: Vec<bsqlite.OwnedVal>, delete: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(find, params)?
+    for i in 0..rows.len() {
+        let key: Vec<bsqlite.OwnedVal> = []
+        for c in 0..rows.columns.len() { key.push(if rows.cell(i, c) is .Some(v) && v.as_i64() is .Some(number) { n(number) } else { t(text_at(rows, i, c)) }) }
+        let _ = db.exec_params(delete, key)?
+    }
+}
+
+/// Drops those of the builds that `find` finds which no ask refers to.
+fn drop_unasked(mut db: bsqlite.Database, find: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(find, params)?
+    for i in 0..rows.len() {
+        let id = n(int_at(rows, i, 0))
+        if !db.query_params("SELECT 1 FROM asks WHERE build = ?1", [id.clone()])?.is_empty() { continue }
+        let _ = db.exec_params("DELETE FROM builds WHERE id = ?1", [id])?
+    }
+}
+
+fn drop_finished(mut db: bsqlite.Database, since: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    drop_unasked(mut db, "SELECT id FROM builds WHERE state IN ('held', 'ended', 'lost') AND since >= ?1", [n(since)])?
+}
+
+/// Deletes an ask, and its build when that is finished and nobody else asked for it.
+fn drop_ask(mut db: bsqlite.Database, ask: i64, build: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM asks WHERE id = ?1", [n(ask)])?
+    drop_unasked(mut db, "SELECT id FROM builds WHERE id = ?1 AND state IN ('held', 'ended', 'lost')", [n(build)])?
+}
 
 fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
     if rows.cell(row, column) is .Some(c) { c.as_str() ?? "" } else { "" }
@@ -71,6 +109,8 @@ pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs {
         "CREATE INDEX IF NOT EXISTS compiled_at ON compiled(at)"
         "CREATE INDEX IF NOT EXISTS asks_ticket ON asks(ticket)"
         "CREATE INDEX IF NOT EXISTS asks_build ON asks(build)"
+        "CREATE INDEX IF NOT EXISTS asks_polled ON asks(polled_at)"
+        "CREATE INDEX IF NOT EXISTS builds_state_since ON builds(state, since)"
         "CREATE INDEX IF NOT EXISTS builds_state_worker ON builds(state, worker)"
         "CREATE INDEX IF NOT EXISTS builds_warm ON builds(warm_id, state)"
     ] {
@@ -97,6 +137,7 @@ pub fn open_store(path: str, scratch: str, now: i64) -> bsqlite.Database needs {
     let _ = db.exec_params("UPDATE workers SET beat_at = ?1", [n(now)])?
     let _ = db.exec_params("UPDATE asks SET polled_at = ?1", [n(now)])?
     let _ = db.exec_params("UPDATE builds SET since = ?1 WHERE state = 'yours'", [n(now)])?
+    drop_finished(mut db, 0)?
     db
 }
 
@@ -206,6 +247,7 @@ pub fn revoke(mut db: bsqlite.Database, name: str, now: i64) -> kiln.wire.Named 
     ] {
         let _ = db.exec_params(sql, [t(name)])?
     }
+    drop_finished(mut db, 0)?
     settle(mut db, now)?
     kiln.wire.Named { name: name.clone() }
 }
@@ -215,8 +257,13 @@ pub fn revoke(mut db: bsqlite.Database, name: str, now: i64) -> kiln.wire.Named 
 /// builds when a higher-priority build is waiting for a place. Every request does this first, so the server
 /// needs no timer.
 pub fn settle(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
-    let _ = db.exec_params("DELETE FROM asks WHERE polled_at < ?1 AND build IN (SELECT id FROM builds WHERE state IN ('waiting', 'coalesced'))", [n(now - LEFT_MS)])?
-    let _ = db.exec("DELETE FROM builds WHERE warm_id = 0 AND state IN ('waiting', 'yours', 'coalesced') AND id NOT IN (SELECT build FROM asks)")?
+    delete_found(
+        mut db
+        "SELECT id, ?1 FROM builds WHERE state IN ('waiting', 'coalesced')"
+        [n(now - LEFT_MS)]
+        "DELETE FROM asks WHERE build = ?1 AND polled_at < ?2"
+    )?
+    drop_unasked(mut db, "SELECT id FROM builds WHERE warm_id = 0 AND state IN ('waiting', 'yours', 'coalesced')", [])?
     let _ = db.exec_params("UPDATE builds SET state = 'lost', why = 'Client did not connect to the worker within 30 s' WHERE warm_id = 0 AND state = 'yours' AND since < ?1", [n(now - OPEN_MS)])?
     let stale_warm = db.query_params("SELECT id, warm_id, warm_commit FROM builds WHERE warm_id > 0 AND state = 'yours' AND since < ?1", [n(now - OPEN_MS)])?
     for i in 0..stale_warm.len() {
@@ -248,9 +295,10 @@ pub fn settle(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { b
     resolve_coalesced(mut db, now)?
     give_turns(mut db, now)?
     preempt_workers(mut db, now)?
-    let _ = db.exec_params("DELETE FROM asks WHERE polled_at < ?1", [n(now - DAY_MS)])?
+    let old = db.query_params("SELECT id, build FROM asks WHERE polled_at < ?1 LIMIT ?2", [n(now - DAY_MS), n(OLD_ASKS)])?
+    for i in 0..old.len() { drop_ask(mut db, int_at(old, i, 0), int_at(old, i, 1))? }
     let _ = db.exec_params("DELETE FROM reader_tickets WHERE created_at < ?1", [n(now - READER_TICKET_MS)])?
-    let _ = db.exec("DELETE FROM builds WHERE state IN ('held', 'ended', 'lost') AND id NOT IN (SELECT build FROM asks)")?
+    drop_finished(mut db, now - JUST_FINISHED_MS)?
     // Until now a build of a client's own counted beside its load. From here on, its crates count as compiled there.
     let here = db.query_params("SELECT id, machine, ask FROM builds WHERE state = 'here' AND since < ?1", [n(now - LOAD_MS)])?
     for i in 0..here.len() {
@@ -525,7 +573,7 @@ fn machines_for(mut db: bsqlite.Database, machine: str, wants: kiln.wire.Ask, lo
         } else {
             w_closed
         }
-        let coming = db.query_params("SELECT count(*) FROM builds WHERE worker = ?1 AND priority <= ?3 AND (state IN ('waiting', 'yours') OR state = 'building' AND since >= ?2)", [t(w.name), n(now - LOAD_MS), n(prio)])?
+        let coming = db.query_params("SELECT count(*) FROM builds WHERE worker = ?1 AND priority <= ?3 AND state IN ('waiting', 'yours', 'building') AND (state <> 'building' OR since >= ?2)", [t(w.name), n(now - LOAD_MS), n(prio)])?
         out.push(kiln.choose.Machine {
             name: w.name.clone()
             closed
@@ -795,7 +843,8 @@ pub fn turn_of(mut db: bsqlite.Database, m: Machine, ask: i64, now: i64) -> kiln
 }
 
 pub fn leave(mut db: bsqlite.Database, m: Machine, ask: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error, Refusal } {
-    let _ = db.exec_params("DELETE FROM asks WHERE id = ?1 AND machine = ?2", [n(ask), t(m.name)])?
+    let rows = db.query_params("SELECT build FROM asks WHERE id = ?1 AND machine = ?2", [n(ask), t(m.name)])?
+    if !rows.is_empty() { drop_ask(mut db, ask, int_at(rows, 0, 0))? }
     settle(mut db, now)?
 }
 

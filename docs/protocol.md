@@ -629,6 +629,14 @@ read-only `POST /v1/find` grants), results, and unreached reasons (`unreached.wh
 each request in one transaction. A backup job may copy the file while the server runs, so the server waits up to 5 s
 for the write lock. After a restart, it counts all the times above from its start.
 
+The server answers one request at a time, the health check too. So a request that changes or reads the queue must not
+read what adds up over a day: a finished build stays as long as an ask for it, up to a day after its last poll, and
+has about 17 kB. Each request looks only at builds that are not finished, at those that finished in the last minute,
+and at asks that are a day old, 200 at a time. bsqlite uses an index in a `DELETE` only for `=`. For `<`, `IN` and
+subqueries it reads the whole table, so the server finds such rows with a `SELECT` and deletes them by their keys.
+Measured on 1 January 2027 on a copy of a live database with 8,854 builds: a poll went from 107 ms to 1.4 ms, and a
+new ask from 349 ms to 6 ms.
+
 A worker's results are the files in `zones/<zone>/results/<image>/<key>`. A result appears by one rename,
 after all its pieces. The worker reports every result when it starts, so the server's index follows the disk.
 The worker removes the pieces that were unused longest when they pass `--results-gb`, then the results that

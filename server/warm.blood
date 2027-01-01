@@ -174,14 +174,14 @@ pub fn record_refs_seen(mut db: bsqlite.Database, refs: Vec<kiln.wire.RefSeen>, 
             [t(r.repo), t(r.r#ref), t(r.commit), n(now)]
         )?
         // Newest commit only: drop queued older warm builds and cancel running older ones.
-        let _ = db.exec_params(
-            "DELETE FROM builds WHERE warm_id IN (SELECT id FROM warm_refs WHERE repo = ?1 AND ref = ?2) AND warm_commit <> ?3 AND state = 'waiting'"
-            [t(r.repo), t(r.r#ref), t(r.commit)]
-        )?
-        let _ = db.exec_params(
-            "UPDATE builds SET preempted = 2 WHERE warm_id IN (SELECT id FROM warm_refs WHERE repo = ?1 AND ref = ?2) AND warm_commit <> ?3 AND state IN ('yours', 'building')"
-            [t(r.repo), t(r.r#ref), t(r.commit)]
-        )?
+        let refs_of = db.query_params("SELECT id FROM warm_refs WHERE repo = ?1 AND ref = ?2", [t(r.repo), t(r.r#ref)])?
+        for i in 0..refs_of.len() {
+            let older = [n(int_at(refs_of, i, 0)), t(r.commit)]
+            let _ = db.exec_params("DELETE FROM builds WHERE warm_id = ?1 AND warm_commit <> ?2 AND state = 'waiting'", older)?
+            for state in ["yours", "building"] {
+                let _ = db.exec_params("UPDATE builds SET preempted = 2 WHERE warm_id = ?1 AND warm_commit <> ?2 AND state = '$state'", older)?
+            }
+        }
     }
 }
 

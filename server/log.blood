@@ -66,8 +66,13 @@ fn learn_build(mut db: bsqlite.Database, worker: str, e: kiln.wire.Ended, now: i
     let work = int_at(rows, 0, 2)
     // Shorter builds are mostly cargo's own work, not that of crates.
     if int_at(rows, 0, 1) == 1 && work >= 1000 && e.ms >= 1000 { learn(mut db, "pace/$worker", known_pace(mut db, worker, now)?, e.ms.to_f64() / work.to_f64(), now)? }
-    let _ = db.exec_params("DELETE FROM compiled WHERE at < ?1", [n(now - LOG_MS)])?
-    let _ = db.exec_params("DELETE FROM runs WHERE at < ?1", [n(now - LOG_MS)])?
+    delete_found(
+        mut db
+        "SELECT machine, name, id, mode, target FROM compiled WHERE at < ?1"
+        [n(now - LOG_MS)]
+        "DELETE FROM compiled WHERE machine = ?1 AND name = ?2 AND id = ?3 AND mode = ?4 AND target = ?5"
+    )?
+    delete_found(mut db, "SELECT build FROM runs WHERE at < ?1", [n(now - LOG_MS)], "DELETE FROM runs WHERE build = ?1")?
     let _ = db.exec_params("DELETE FROM learned WHERE at < ?1", [n(now - LOG_MS)])?
 }
 

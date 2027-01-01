@@ -1039,3 +1039,58 @@ test "reader role joins, finds held/building/none without mutating server state,
         assert rev_grant.is_none()
     }
 }
+
+test "a finished build stays while an ask needs it, and goes with the last one or after a day" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-finished-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 1_000_000)?
+        defer db.close()
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let d = Machine { name: "desk", role: "client", zone: "own" }
+        let _ = beat(mut db, w, test_beat(4, "", "", [], [], []), 1_000_000)?
+
+        // Two clients share one build, and a third build loses its only client while it runs.
+        let shared_c = ask(mut db, c, test_ask("shared", "/wt", "user"), "ticket-c", 1_000_100)?
+        let _ = ask(mut db, d, test_ask("shared", "/wt", "user"), "ticket-d", 1_000_100)?
+        let left = ask(mut db, c, test_ask("left", "/wt2", "user"), "ticket-left", 1_000_100)?
+        let shared = grant(mut db, w, "ticket-c")?.build
+        let alone = grant(mut db, w, "ticket-left")?.build
+        assert grant(mut db, w, "ticket-d")?.build == shared
+        let _ = beat(mut db, w, test_beat(4, "", "", [shared, alone], [], []), 1_000_200)?
+        leave(mut db, c, left.ask.to_i64(), 1_000_300)?
+        let ended: Vec<kiln.wire.Ended> = [kiln.wire.Ended { build: shared, kept: true }, kiln.wire.Ended { build: alone, kept: true }]
+        let _ = beat(mut db, w, test_beat(4, "", "", [], ended, []), 1_000_400)?
+        assert int_at(db.query("SELECT count(*) FROM builds")?, 0, 0) == 1
+
+        // The other client can still fetch the result, until a day after it last asked.
+        leave(mut db, c, shared_c.ask.to_i64(), 1_000_500)?
+        assert grant(mut db, w, "ticket-d")?.build == shared
+        settle(mut db, 1_000_100 + DAY_MS)?
+        assert grant(mut db, w, "ticket-d")?.build == shared
+        settle(mut db, 1_000_101 + DAY_MS)?
+        assert (try grant(mut db, w, "ticket-d")).ok() is .None
+        assert int_at(db.query("SELECT count(*) FROM builds")?, 0, 0) == 0
+    }
+}
+
+test "a waiting client that stops asking for 30 s leaves the queue, and one that asks stays" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("kiln-left-")? } catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_store("${tmp.path()}/kiln.sqlite", tmp.path(), 1_000_000)?
+        defer db.close()
+        let w = Machine { name: "box", role: "worker", zone: "own" }
+        let c = Machine { name: "laptop", role: "client", zone: "own" }
+        let _ = beat(mut db, w, test_beat(1, "", "", [], [], []), 1_000_000)?
+        let _ = ask(mut db, c, test_ask("runs", "/wt1", "user"), "ticket-runs", 1_000_000)?
+        let runs = grant(mut db, w, "ticket-runs")?.build
+        let gone = ask(mut db, c, test_ask("gone", "/wt2", "user"), "ticket-gone", 1_000_000)?
+        let stays = ask(mut db, c, test_ask("stays", "/wt3", "user"), "ticket-stays", 1_000_000)?
+        let _ = beat(mut db, w, test_beat(1, "", "", [runs], [], []), 1_020_000)?
+        assert turn_of(mut db, c, stays.ask.to_i64(), 1_020_000)?.ahead == 2
+        assert turn_of(mut db, c, stays.ask.to_i64(), 1_030_001)?.ahead == 1
+        assert (try turn_of(mut db, c, gone.ask.to_i64(), 1_030_002)).ok() is .None
+    }
+}
