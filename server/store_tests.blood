@@ -162,6 +162,12 @@ test "warm refs build newest commit only, supersede older commits, yield to land
         let refs = list_warm_refs(mut db)?
         assert refs.len() == 1 && refs[0].status == "ready" && refs[0].built_commit == c2
 
+        // A check that fails once is no longer reported after the next check finds the same commit.
+        record_refs_seen(mut db, [kiln.wire.RefSeen { repo: "file:///repo.git", r#ref: "main", error: "remote unreachable" }], 304_100)?
+        assert list_warm_refs(mut db)?[0].error == "remote unreachable"
+        record_refs_seen(mut db, [kiln.wire.RefSeen { repo: "file:///repo.git", r#ref: "main", commit: c2.clone() }], 304_200)?
+        assert list_warm_refs(mut db)?[0].error.is_empty()
+
         let client_ask = test_ask("canonical-commit-2-request", "/client/wt-any", "user")
         assert client_ask.key == warm_key
         let turn = ask(mut db, c, client_ask, "ticket-hit", 305_000)?

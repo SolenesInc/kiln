@@ -170,7 +170,7 @@ pub fn record_refs_seen(mut db: bsqlite.Database, refs: Vec<kiln.wire.RefSeen>, 
         }
         if !kiln.wire.is_git_sha(r.commit) { continue }
         let _ = db.exec_params(
-            "UPDATE warm_refs SET commit_sha = ?3, checked_at = ?4, error = CASE WHEN commit_sha <> ?3 OR status = 'error' THEN '' ELSE error END WHERE repo = ?1 AND ref = ?2"
+            "UPDATE warm_refs SET commit_sha = ?3, checked_at = ?4, error = CASE WHEN commit_sha <> ?3 OR status IN ('ready', 'error') THEN '' ELSE error END WHERE repo = ?1 AND ref = ?2"
             [t(r.repo), t(r.r#ref), t(r.commit), n(now)]
         )?
         // Newest commit only: drop queued older warm builds and cancel running older ones.
