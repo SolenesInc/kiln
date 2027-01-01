@@ -6,6 +6,10 @@ You and your agents still type `cargo`. In projects with a `kiln.toml` file, kil
 
 Builds run in a sandbox on x86-64 Linux workers, which build for both Linux and Apple silicon Macs.
 
+![kiln saves time in two ways. Reuse: when somebody already built the same commit, kiln takes 1.4 to 4.9 seconds where Cargo takes 7.7 to 170 and mbx 2.9 to 122. A faster worker: when nobody built it yet, you gain only if the worker is faster than your computer. The worker measured here is not, so Cargo wins or ties first builds and wins one-line edits.](docs/benchmark.svg)
+
+See [Benchmarks](docs/benchmarks.md) for the method and all numbers.
+
 Joining an existing team server? Start with [Set up kiln on your machine](docs/client-setup.md).
 
 ## How it works
