@@ -44,7 +44,7 @@ curl -fsSL https://files.example.com/kiln/install.sh | KILN_DOWNLOAD_URL=https:/
 
 ### Option C: Build from source
 
-If you have the pinned Blood compiler (`0.0.26`) installed:
+If you have the pinned Blood compiler (`0.0.30`) installed, and on a Mac Apple Clang 17 or newer (`clang --version`):
 
 ```sh
 git clone https://github.com/SolenesInc/kiln.git ~/kiln

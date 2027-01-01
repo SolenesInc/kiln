@@ -11,10 +11,10 @@ dest="$1"
 pkg="${2:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/package.blood}"
 [ -f "$pkg" ] || die "missing $pkg"
 
-# Pinned Blood toolchain checksums from https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
-PINNED_BLOOD_VERSION="0.0.26"
-SHA_LINUX_X86_64="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
-SHA_MACOS_ARM64="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+# Pinned Blood toolchain checksums from https://github.com/anomalyco/blood/releases/download/v0.0.30/SHA256SUMS.txt
+PINNED_BLOOD_VERSION="0.0.30"
+SHA_LINUX_X86_64="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+SHA_MACOS_ARM64="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
 
 pkg_toolchain="$(awk '
   /^[[:space:]]*toolchain:[[:space:]]*"[^"]*"[[:space:]]*$/ {

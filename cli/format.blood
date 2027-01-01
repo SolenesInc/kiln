@@ -19,7 +19,7 @@ pub struct Options {
 pub fn Options.is_narrow(o: Options) -> bool { o.width < NARROW_WIDTH }
 
 /// Detects stdout TTY status, color preference (`NO_COLOR`, `CLICOLOR=0`, `TERM=dumb`), and terminal width.
-pub fn detect_options() -> Options needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+pub fn detect_options() -> Options needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Tty } {
     let tty = std.sys.Stdio.is_tty(1)
     let no_color = !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
         || (std.sys.Env.var("CLICOLOR") ?? "") == "0"

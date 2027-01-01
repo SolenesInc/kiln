@@ -3,8 +3,8 @@
 kiln is released under the MIT License (see [LICENSE](LICENSE)).
 
 Compiled `bin/kiln` binaries statically link the Blood standard library and locked Blood packages
-(`bsqlite`, `html`, `http`, `schedule`, `tls`, `tls.io`, `toml`), and compiled `bin/kiln-net`
-binaries statically link the locked Rust crates listed below from `net/Cargo.lock`. Each entry
+(`bsqlite`, `crypto`, `html`, `http`, `jwt`, `schedule`, `tls`, `tls.io`, `toml`), and compiled
+`bin/kiln-net` binaries statically link the locked Rust crates listed below from `net/Cargo.lock`. Each entry
 lists the applicable upstream license and notices.
 
 Note: Linux release archives also include the worker build-image recipe (`image/build.sh`,
@@ -14,8 +14,8 @@ Zig (MIT), and `mr-boxington` (MIT) directly from their upstream URLs.
 
 ## Blood Standard Library and Packages — MIT License
 
-kiln builds with Blood and links the Blood standard library and locked packages (`bsqlite`, `html`,
-`http`, `schedule`, `tls`, `tls.io`, `toml`).
+kiln builds with Blood and links the Blood standard library and locked packages (`bsqlite`, `crypto`,
+`html`, `http`, `jwt`, `schedule`, `tls`, `tls.io`, `toml`).
 
 - Copyright (c) 2026 Anomaly
 - Licensed under the MIT License (text below)
@@ -24,7 +24,8 @@ kiln builds with Blood and links the Blood standard library and locked packages 
 ## Unicode Character Database — Unicode License V3
 
 Unicode character data and property tables in Blood's `std/unicode.blood` and
-`std/url/idna/data.blood` are Copyright © 1991-2026 Unicode, Inc.
+`std/url/idna/data.blood`, and the normalization tables in `std/text/norm_data.blood`, are Copyright ©
+1991-2026 Unicode, Inc.
 
 - Licensed under the Unicode License V3 (text below)
 - Source: <https://www.unicode.org/license.txt>

@@ -242,7 +242,7 @@ fn read_saved_team_pub(folder: str) -> str needs { std.sys.Fs } {
     if kiln.team.is_public_key(raw) { raw } else { "" }
 }
 
-fn status_cmd(verbose: bool) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+fn status_cmd(verbose: bool) needs { http.Client, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
     let url = server_url()?
     let key = status_key()?
     let folder = home()
@@ -254,7 +254,7 @@ fn status_cmd(verbose: bool) needs { http.Client, std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Prints every choice of the last week: human summary, verbose breakdown, or unchanged raw JSON.
-priv fn show_log(mode: kiln.cli.LogMode) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+priv fn show_log(mode: kiln.cli.LogMode) needs { http.Client, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
     let url = server_url()?
     let key = status_key()?
     let folder = home()
@@ -623,7 +623,7 @@ fn serve_ci_proxy(a: kiln.cli.CiProxyArgs) needs { http.Client, std.sys.Env, std
     })?
 }
 
-fn warm_list_cmd(verbose: bool) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+fn warm_list_cmd(verbose: bool) needs { http.Client, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
     let url = server_url()?
     let key = status_key()?
     let folder = home()
@@ -755,7 +755,7 @@ fn update_cmd(source: kiln.update.Source, prefix: Option<str>) needs { std.sys.E
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { provide { kiln.remote.Roots, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(kiln.remote.config()), kiln.machine.Native } {
+    provide { std.sys.Host } { provide { std.os.Libc, kiln.remote.Roots, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Reactor(kiln.remote.config()), kiln.machine.Native } {
         let args = std.os.args()
         try {
             match kiln.cli.parse_command(args)? {

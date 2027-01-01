@@ -134,9 +134,8 @@ pub fn verify_token_with_key(token: str, key: RsaKey, policy: OidcPolicy, now_se
         leeway: CLOCK_LEEWAY_SECONDS
         require_exp: true
         require_iss: true
-        require_aud: true
         issuer: .Some(policy.issuer.clone())
-        audience: .Some(policy.audience.clone())
+        audience: .Contains(policy.audience.clone())
     }
     let verified = try {
         jwt.verify_with(token, allowed, validation, jwt.MAX_EXTERNAL_SIG_BYTES, { hdr, signing_input, sig =>
