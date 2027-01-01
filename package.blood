@@ -1,6 +1,6 @@
 Package {
     name: "kiln"
-    version: "0.3.3"
+    version: "0.3.4"
     entry: "kiln.main"
     toolchain: "0.0.26"
     deps: [
