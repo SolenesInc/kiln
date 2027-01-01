@@ -755,7 +755,7 @@ fn update_cmd(source: kiln.update.Source, prefix: Option<str>) needs { std.sys.E
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { provide { std.os.Libc, kiln.remote.Roots, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Reactor(kiln.remote.config()), kiln.machine.Native } {
+    provide { std.sys.Host } { provide { std.os.Libc, kiln.remote.Roots, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(kiln.remote.config()), kiln.machine.Native } {
         let args = std.os.args()
         try {
             match kiln.cli.parse_command(args)? {

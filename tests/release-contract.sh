@@ -1155,4 +1155,27 @@ expect_fail "kiln-net-notices.py --check refuses uncovered SPDX license" "uncove
   "$notices_script" --check --manifest "$work/notices-fixture/Cargo.toml" \
   --notices "$work/notices-fixture/THIRD-PARTY-NOTICES.md"
 
+# 9. CPU floor: AVX code may come from AWS-LC's archives and from nowhere else.
+if [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ]; then
+  mkdir -p "$work/cpu"
+  printf 'int widen(int x) { __asm__ volatile("vzeroupper"); return x; }\n' > "$work/cpu/avx.c"
+  printf 'int widen(int x);\nint main(void) { return widen(0); }\n' > "$work/cpu/main.c"
+  (
+    cd "$work/cpu"
+    cc -c avx.c main.c
+    ar rcs libanomaly_awslc_crypto.a avx.o
+    ar rcs libother.a avx.o
+    cc main.o libanomaly_awslc_crypto.a -Wl,-Map=aws.map -o aws
+    cc main.o libother.a -Wl,-Map=other.map -o other
+    strip aws other
+  )
+  "$rel" check-cpu-floor "$work/cpu/aws" "$work/cpu/aws.map" | grep -q "0 AVX/BMI instructions outside AWS-LC; 1 inside" \
+    || fail "check-cpu-floor did not accept AVX code from AWS-LC"
+  ok "check-cpu-floor accepts AVX code from AWS-LC"
+  expect_fail "check-cpu-floor refuses AVX code from anything else" "1 AVX/BMI instructions outside AWS-LC" \
+    "$rel" check-cpu-floor "$work/cpu/other" "$work/cpu/other.map"
+  expect_fail "check-cpu-floor refuses AVX code when the map names no archive" "1 AVX/BMI instructions outside AWS-LC" \
+    "$rel" check-cpu-floor "$work/cpu/aws" /dev/null
+fi
+
 printf 'release-contract: %d checks passed\n' "$pass"

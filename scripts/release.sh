@@ -9,6 +9,7 @@
 #   verify-archive   --archive <tar.gz> --os <linux|macos> --arch <x86_64|arm64> --version <X.Y.Z>
 #                    [--checksum-file <file>] [--repo-root <dir>] [--expected-image-id <id>]
 #                    [--execute] [--require-developer-id]
+#   check-cpu-floor  <linux binary> <GNU ld map>
 #   notarize-archive --archive <tar.gz> --notary-key <p8> --notary-key-id <id> --notary-issuer <uuid>
 #                    [--checksum-file <file>] [--info-file <file>]
 #   aggregate        --dir <artifacts-dir> --version <X.Y.Z> --out <dir>
@@ -368,6 +369,50 @@ else:
 PY
 }
 
+# kiln must start on any x86-64 processor. AWS-LC carries AVX and BMI code that it uses only after it asks the processor,
+# so such an instruction is fine inside AWS-LC's archives and nowhere else. The linker's map says what came from them.
+# A map that this cannot read names no archive, and then every such instruction counts.
+cmd_check_cpu_floor() {
+  [ $# -eq 2 ] || die "usage: $prog check-cpu-floor <linux binary> <GNU ld map>"
+  need_cmd objdump
+  need_cmd python3
+  python3 - "$1" "$2" <<'PY' || die "Linux binary is not baseline x86-64"
+import bisect, re, subprocess, sys
+
+binary, map_path = sys.argv[1:]
+placed = re.compile(r"\s0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(?:.*/)?libanomaly_awslc_(?:crypto|ssl)\.a\(")
+beyond_baseline = re.compile(r"v[a-z0-9]+|andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx")
+
+ranges = []
+for line in open(map_path, encoding="utf-8", errors="replace"):
+    m = placed.search(line)
+    if m and int(m[1], 16) and int(m[2], 16):
+        ranges.append((int(m[1], 16), int(m[1], 16) + int(m[2], 16)))
+ranges.sort()
+starts = [r[0] for r in ranges]
+
+inside, outside = 0, []
+with subprocess.Popen(["objdump", "-d", "--no-show-raw-insn", binary], stdout=subprocess.PIPE, text=True) as dump:
+    for line in dump.stdout:
+        address, tab, code = line.partition(":\t")
+        words = [w for w in code.split() if not w.startswith("{")]  # objdump may print an encoding hint first
+        if not tab or not words or not beyond_baseline.fullmatch(words[0]):
+            continue
+        at = int(address, 16)
+        i = bisect.bisect_right(starts, at) - 1
+        if i >= 0 and at < ranges[i][1]:
+            inside += 1
+        else:
+            outside.append(line.strip())
+if dump.returncode:
+    sys.exit(f"objdump failed on {binary}")
+if outside:
+    print("\n".join(outside[:5]), file=sys.stderr)
+    sys.exit(f"{len(outside)} AVX/BMI instructions outside AWS-LC (expected none)")
+print(f"CPU ISA floor: x86-64 baseline (0 AVX/BMI instructions outside AWS-LC; {inside} inside, used after a CPUID check)")
+PY
+}
+
 inspect_binary_floor() {
   local bin="$1" os="$2" arch="$3" require_dev_id="${4:-0}" kind="${5:-kiln}"
   printf '== Binary inspection (%s, %s/%s) ==\n' "$kind" "$os" "$arch"
@@ -421,30 +466,7 @@ inspect_binary_floor() {
     printf 'ELF ABI note: %s\n' "${abi:-none}"
 
     if [ "$kind" = "kiln" ]; then
-      need_cmd objdump
-      local non_base
-      non_base="$(objdump -d "$bin" | awk '
-        /^[[:space:]]*[0-9a-f]+:/ {
-          # Extract mnemonic column (after raw hex bytes, separated by tab)
-          n = split($0, cols, "\t")
-          if (n >= 3) {
-            split(cols[3], op, /[[:space:]]+/)
-            m = op[1]
-            if (m ~ /^v[a-z0-9]+$/ || m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx)$/) {
-              count++
-              if (count <= 5) print cols[3]
-            }
-          }
-        }
-        END { print "COUNT=" (count + 0) }
-      ')"
-      local non_base_count
-      non_base_count="$(printf '%s\n' "$non_base" | awk -F= '/^COUNT=/ {print $2}')"
-      if [ "${non_base_count:-0}" -ne 0 ]; then
-        printf '%s\n' "$non_base" >&2
-        die "Linux binary contains $non_base_count AVX/BMI instructions (expected baseline x86-64)"
-      fi
-      printf 'CPU ISA floor: x86-64 baseline (SSE2; 0 AVX/AVX2/BMI instructions)\n'
+      printf 'CPU ISA floor: not checked here (package checks it with the linker map)\n'
     else
       printf 'CPU ISA floor: x86-64 baseline (Rust target-cpu=x86-64; runtime CPUID dispatch in crypto/SIMD crates)\n'
     fi
@@ -742,7 +764,7 @@ cmd_package() {
     need_cmd strip
     # Append -Wl,-z,nopack-relative-relocs after Blood's own link flags so the binary does not emit
     # DT_RELR (which requires glibc 2.36+ / GLIBC_ABI_DT_RELR). BLOOD_CPU=generic handles the
-    # baseline x86-64 ISA floor (verified to emit 0 AVX/BMI instructions by inspect_binary_floor).
+    # baseline x86-64 ISA floor, which cmd_check_cpu_floor checks with the linker's map.
     # Name the shim without a "clang" prefix so Blood does not inject lld-specific flags behind it.
     build_cc="$work/cc/kiln-cc"
     cat > "$build_cc" <<EOF
@@ -759,7 +781,7 @@ for a in "\$@"; do
   esac
 done
 if [ "\$probe_v" = 1 ] && [ "\$probe_only" = 1 ]; then exec "$cc_resolved" "\$@"; fi
-exec "$cc_resolved" "\$@" -Wl,-z,nopack-relative-relocs
+exec "$cc_resolved" "\$@" -Wl,-z,nopack-relative-relocs -Wl,-Map="$work/kiln.map"
 EOF
     chmod 0755 "$build_cc"
     build_cpu="generic"
@@ -838,6 +860,7 @@ EOF
   else
     strip -x "$work/kiln"
     strip "$work/kiln-net"
+    cmd_check_cpu_floor "$work/kiln" "$work/kiln.map"
   fi
 
   local built_ver
@@ -1128,13 +1151,14 @@ cmd_aggregate() {
 }
 
 subcmd="${1:-}"
-[ -n "$subcmd" ] || die "usage: scripts/release.sh <validate-tag|package|verify-archive|notarize-archive|aggregate> [options]"
+[ -n "$subcmd" ] || die "usage: scripts/release.sh <validate-tag|package|verify-archive|check-cpu-floor|notarize-archive|aggregate> [options]"
 shift
 case "$subcmd" in
   validate-tag) cmd_validate_tag "$@" ;;
   package) cmd_package "$@" ;;
   verify-archive) cmd_verify_archive "$@" ;;
+  check-cpu-floor) cmd_check_cpu_floor "$@" ;;
   notarize-archive) cmd_notarize_archive "$@" ;;
   aggregate) cmd_aggregate "$@" ;;
-  *) die "unknown subcommand '$subcmd' (expected validate-tag, package, verify-archive, notarize-archive, or aggregate)" ;;
+  *) die "unknown subcommand '$subcmd' (expected validate-tag, package, verify-archive, check-cpu-floor, notarize-archive, or aggregate)" ;;
 esac
