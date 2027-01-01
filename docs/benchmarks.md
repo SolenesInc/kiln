@@ -60,9 +60,9 @@ Four new worktrees each get a different one-line change and start together. The 
 
 On nushell, kiln's four builds filled the one worker, so kiln and mbx took about the same time.
 
-## Projects that did not build
+## Projects that did not build on the worker
 
-We tried six projects. kiln could not build two of them for a Mac, [delta](https://github.com/dandavison/delta) (`a132f82`) and [nextest](https://github.com/nextest-rs/nextest) (`1ac34fc`). It stopped with an error instead of building them on the Mac. Cargo and mbx build both. We left them out of the tables because there is no kiln time to show.
+We tried six projects. Two of them, [delta](https://github.com/dandavison/delta) (`a132f82`) and [nextest](https://github.com/nextest-rs/nextest) (`1ac34fc`), do not build for a Mac on kiln's Linux worker. Cargo and mbx build both on the Mac. The kiln version that we measured stopped with an error, so there is no kiln time to show and we left them out of the tables. Releases after 0.3.2 build such a project on your Mac after the worker fails. That works, but saves no time.
 
 ## Method
 
